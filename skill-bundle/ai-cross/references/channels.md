@@ -6,23 +6,27 @@
 
 ## 派发脚本 `dispatch.py`（审与干活优先用它，2026-10-05 六条通道真机跑通）
 
+示例使用 macOS / Linux 的 `python3`，Windows 用 `python`。
+
 ```bash
 # 审：审查者只收到固定模板加原始材料
-python <本skill目录>/references/dispatch.py review --host <宿主名> --file <原始材料> [--kind code]          # 只出方案，不发送
-python <本skill目录>/references/dispatch.py review --host <宿主名> --file <原始材料> [--kind code] --go     # 用户同意后发送
+python3 <本skill目录>/references/dispatch.py review --host <宿主名> --file <原始材料> [--kind code]          # 只出方案，不发送
+python3 <本skill目录>/references/dispatch.py review --host <宿主名> --file <原始材料> [--kind code] --go     # 用户同意后发送
 # 干活：任务文本原样发给执行者
-python <本skill目录>/references/dispatch.py run --host <宿主名> --task-file <任务文本> [--file <参考材料>]     # 只出方案，不发送
-python <本skill目录>/references/dispatch.py run --host <宿主名> --task-file <任务文本> --go                  # 用户同意后发送
+python3 <本skill目录>/references/dispatch.py run --host <宿主名> --task-file <任务文本> [--file <参考材料>]     # 只出方案，不发送
+python3 <本skill目录>/references/dispatch.py run --host <宿主名> --task-file <任务文本> --go                  # 用户同意后发送
 # 冒烟并记进 manifest
-python <本skill目录>/references/dispatch.py smoke --all | --entry <条目>
+python3 <本skill目录>/references/dispatch.py smoke --all | --entry <条目>
 # 入口：这次走引擎、先盘点，还是按 manifest 派发
-python <本skill目录>/references/dispatch.py start --host <宿主名>
+python3 <本skill目录>/references/dispatch.py start --host <宿主名>
 # 记下用户的裁决（没装 aicross 时用它；装了用 aicross adopt --verdict-file）
-python <本skill目录>/references/dispatch.py verdict --verdict-file <裁决表> [--project <项目目录>] [--run <派发目录名>]
+python3 <本skill目录>/references/dispatch.py verdict --verdict-file <裁决表> [--project <项目目录>] [--run <派发目录名>]
 ```
 
-- **参数与 `aicross dispatch` 对齐的部分**：`run` 的任务文本用 `--text-file`（旧写法 `--task-file` 照认）；`review --kind` 除 `code` / `general` 外也认引擎的任务类型，`frontend`、`backend` 按 `code`，`writing`、`data`、`docs`、`other` 按 `general`；`--host` 认 `claude` 与 `claude-code`。`review` 里不成文件的原始材料用 `--material-file`（旧写法 `--text-file` 照认，含义与 `run` 的任务文本不同）。`start` 只把 `claude-code`、`kimi-code` 换算成引擎的名字，其余宿主名原样交给 `aicross config show --host`，引擎不认就按其他退出码处理。
+- **参数与 `aicross dispatch` 对齐的部分**：`run` 的任务文本用 `--text-file`（旧写法 `--task-file` 照认）；`review --kind` 除 `code` / `general` 外也认引擎的任务类型，`frontend`、`backend` 按 `code`，`writing`、`data`、`docs`、`other` 按 `general`；`--host` 认 `claude` 与 `claude-code`。`review` 里不成文件的原始材料用 `--material-file`（旧写法 `--text-file` 照认，含义与 `run` 的任务文本不同）。`start` 把 `claude-code`、`kimi-code`、`antigravity`、`gemini-cli` 分别换算成 `claude`、`kimi`、`agy`、`gemini`，其余宿主名原样交给 `aicross config show --host`，引擎不认就按其他退出码处理。
 - `start` 的判断顺序：当前会话带 `AI_CROSS_PEER=1` → 只作答；`aicross config show --host <主 agent>` 退出码 0 且至少有一个模式配了人选 → 走引擎并列出各模式的人选；命令不存在 → 看 manifest；其他退出码或该宿主尚未配人选 → 打印原因后看 manifest；没有 manifest 退出码 3。
+- `run --model <ID>` 或单路 `review --model <ID>` 仅替换本次模型，不改 manifest；多路审查会报错。Codex 缓存 `~/.codex/models_cache.json` 存在时校验 slug；开场行标「点名模型」。
+- `--thinking off|low|mid|high|xhigh`：`xhigh` 为「超高」，Codex 与 pi 传 `xhigh`；pi 沿用本地支持表检查，不支持时停止调用；其他通道按 `high` 处理。
 - `verdict` 把裁决表原样存成该次派发目录的 `裁决.md`，认表的规则与引擎相同（表格行里某一格正好是「改」「不改」「以后不再报」）。它不写 `track/outcomes.jsonl`，那份记录只有引擎写。
 
 `review` 派的是审查者，`run` 派的是执行者（默认执行者或 `--entry` 点名的），两者不能互换。`run` 与 `review` 的区别只有三处：prompt 是任务文本原样而不是冻结模板；不加 claude 的 `--restricted` 与 pi 的 `--no-context-files`；留痕里 `role` 记「执行」、`visibility` 记「共享」。执行者交回的是文字，落盘与跑测试由宿主做。不带 `--read-dir` 时 pi、claude 与 cc-switch 桥没有工具；codex 在空目录里以只读沙箱运行，改不了文件但按路径读得到本机文件；kimi 在固定目录里运行，没有只读档（2026-11-15 真机：让三条通道读目录外的一个文件，codex 与 kimi 读到了，pi 没有读到；让 kimi 在目录外新建一个文件，建成了）。选中 kimi 时，脚本在派发前后各取一次项目目录的 git 状态，有变化就在「注意」里列出文件；项目不在 git 里、改动在项目目录外或落在被忽略的文件上时看不到。两条命令同时收尾时，manifest 的读改写由 `manifest.lock` 串行。
@@ -108,7 +112,7 @@ codex / kimi / pi 的等价开关尚未逐个测出（pi 模板里的 `--no-cont
 
 ```bash
 # 取每个家族最新的 slug
-python -c "import json,os;ms=json.load(open(os.path.expanduser('~/.codex/models_cache.json')))['models'];[print(m['priority'],m['slug'],'|',m['description']) for m in ms if m.get('visibility')=='list']"
+python3 -c "import json,os;ms=json.load(open(os.path.expanduser('~/.codex/models_cache.json')))['models'];[print(m['priority'],m['slug'],'|',m['description']) for m in ms if m.get('visibility')=='list']"
 # 低档：快速琐事
 codex exec -m <最新 luna> -c model_reasoning_effort="low" -s read-only \
   --skip-git-repo-check "[任务]"
@@ -173,7 +177,7 @@ AGY="$LOCALAPPDATA/agy/bin/agy.exe"   # 以 manifest 记录的路径为准
 "$AGY" --model gemini-3.8-flash-low --output-format json --print="一句话任务"
 
 # 多行材料只能走 stdin 的 NDJSON（一行一条消息）
-python -c "import json,io;io.open('in.ndjson','w',encoding='utf-8',newline='\n').write(json.dumps({'event':'user','message':{'role':'user','content':open('material.txt',encoding='utf-8').read()}},ensure_ascii=False)+'\n')"
+python3 -c "import json,io;io.open('in.ndjson','w',encoding='utf-8',newline='\n').write(json.dumps({'event':'user','message':{'role':'user','content':open('material.txt',encoding='utf-8').read()}},ensure_ascii=False)+'\n')"
 cat in.ndjson | "$AGY" --model gemini-3.8-flash-high --print-timeout 5m \
   --input-format stream-json --output-format stream-json
 ```
@@ -245,7 +249,7 @@ AI_CROSS_PEER=1 pi --provider zai-coding-cn --model glm-4.7 -p --no-tools \
 只对 **Anthropic 协议端点**有效（GLM/Kimi/DeepSeek-anthropic 等）；GPT 走 codex、Gemini 走 gemini，不要硬塞进 claude CLI。覆写是否成功盖过 OAuth 因 CLI 版本而异，接入时务必冒烟测试确认走到了第三方端点。
 
 **⚠️ 冒烟判据必须是「回答的是不是它」，不是「有没有回答」（2026-07-09 实测，血泪）**：GLM 的 Anthropic 兼容端点对**格式合法但它不提供**的模型名（如任何 Anthropic 官方 ID、`haiku`/`sonnet`/`opus` 别名）**不报错，而是静默用 `glm-4.7` 应答**；只有完全无法解析的名字才吃 400。后果：你以为在用 opus 档，其实拿到的是最便宜模型的回答，全程零报错。
-- **冒烟不能只看"有回复"**——必须直接打 `{base}/v1/messages`，比对**响应体的 `model` 字段**与请求是否一致；不一致即静默降级，结论记入 manifest（`inventory.py set --smoke`）。现成工具：`python <本skill目录>/references/verify_model.py --provider "<cc-switch里的名字>"`（只读 cc-switch 取端点，逐档打端点比对真身；也可 `--models "a,b,c"` 测指定 ID）。**连官方文档给的 ID 也要过这一关**——实测出现过文档说可用、该账号却 400 的情况（如某些 1M 长上下文版按套餐开通）。
+- **冒烟不能只看"有回复"**——必须直接打 `{base}/v1/messages`，比对**响应体的 `model` 字段**与请求是否一致；不一致即静默降级，结论记入 manifest（`inventory.py set --smoke`）。现成工具：`python3 <本skill目录>/references/verify_model.py --provider "<cc-switch里的名字>"`（只读 cc-switch 取端点，逐档打端点比对真身；也可 `--models "a,b,c"` 测指定 ID）。**连官方文档给的 ID 也要过这一关**——实测出现过文档说可用、该账号却 400 的情况（如某些 1M 长上下文版按套餐开通）。
 - CLI 的 `modelUsage` 记的是**请求值**不是服务端返回值，**不能**用来判断真身。
 
 **已验证（claude 2.1.204 实测，2026-07-08）**：子进程覆写 `ANTHROPIC_BASE_URL`+token 时，CLI 明确以注入 auth 源**优先于 claude.ai 登录**（会打印一行提示说明这点）；实测宿主会话登录、`~/.claude/settings.json`（env 保持 `{}`）、宿主进程环境三者均不受影响；被重定向的子进程与走官方订阅的子进程可**并发共存、互不干扰**。隔离是操作系统进程级的，前提是覆写只按子进程传、不写全局配置（见上条铁律）。
@@ -272,7 +276,7 @@ ANTHROPIC_BASE_URL=https://api.kimi.com/coding/ ANTHROPIC_API_KEY=$KIMI_CODING_K
 
 **⚠️ API 错误可能伪装成正常回答**：`claude -p` 在 API 报错时（如 529 过载、或 400「模型 ID 不存在」）**仍可能 exit 0**，并把错误文本塞进 `result` 字段。必须用 `--output-format json` 并检查 `is_error` / `api_error_status`，否则会把 `"API Error: 400..."` 当成模型答案交付。`cc_switch.py` 现已**始终**走 json 并在**任何**模式下校验（错误时 exit 8、stdout 为空），不再只在 `--usage` 分支检查。自己写命令模板时务必同样处理——纯文本直连时也要看响应体是不是 error。
 
-**若 key 已在 cc-switch 里**：优先用 `python <本skill目录>/references/cc_switch.py exec --provider "<名字>" --tier haiku|sonnet|opus --task "..."`——它只读取 token 注入子进程、绝不回显进上下文，档位→模型映射也直接取 cc-switch 里用户配的实时值（免手填模型 ID），并默认加只读护栏（见下）。这是 B 类用户的首选派发方式。
+**若 key 已在 cc-switch 里**：优先用 `python3 <本skill目录>/references/cc_switch.py exec --provider "<名字>" --tier haiku|sonnet|opus --task "..."`——它只读取 token 注入子进程、绝不回显进上下文，档位→模型映射也直接取 cc-switch 里用户配的实时值（免手填模型 ID），并默认加只读护栏（见下）。这是 B 类用户的首选派发方式。
 
 ### 只读护栏：`claude -p` 用 `--tools`，不是 `--permission-mode`
 
@@ -365,7 +369,7 @@ cat file.txt | aichat -m <provider>:<model> "总结要点"   # 长文本走 stdi
 
 ## aicross 引擎通道（可选；装了 aicross 就优先走这条，2026-10-01 端到端实测）
 
-aicross 是 ai-cross 的桌面配套程序，安装包在 GitHub Release（安装时把自己加进当前用户 PATH）；命令 `aicross` 不存在就跳过本节。用户在它的窗口里探测本机模型、选默认模式和每个位置的人选；派发时它在本机后台执行整条流水线：拉起各家 CLI、盲审隔离、真身核对、记录（`<项目>/.aicross/runs/`）、修正轮、红绿核对、额度切备选。**派发不需要打开窗口**，skill 只负责提议、发起和读结果。
+aicross 是 ai-cross 的桌面配套程序，安装包在 GitHub Release；入口先查 PATH。macOS 安装包不修改 PATH，入口还依次检查 `~/.local/bin/aicross`、`/opt/homebrew/bin/aicross`、`/usr/local/bin/aicross`、`/Applications/aicross.app/Contents/MacOS/aicross`、`~/Applications/aicross.app/Contents/MacOS/aicross`，要求文件可执行；不在 PATH 时，后续命令用入口输出的完整路径。全部未找到时跳过本节。用户在它的窗口里探测本机模型、选默认模式和每个位置的人选；派发时它在本机后台执行整条流水线：拉起各家 CLI、盲审隔离、真身核对、记录（`<项目>/.aicross/runs/`）、修正轮、红绿核对、额度切备选。**派发不需要打开窗口**，skill 只负责提议、发起和读结果。
 
 ### 按窗口配置派发
 
@@ -458,7 +462,7 @@ aicross recover <run_id> [--rollback]   # 引擎中断后核对；--rollback 恢
 
 **过期检测（TTL + 冒烟）**：manifest 每个条目的冒烟日期就是新鲜度，`inventory.py show` 与 `pick` 的输出会标出**超过 30 天**未验证的条目（「派发前先冒烟」）。遇到就先跑该档最便宜冒烟；第三方 Anthropic 兼容端点还必须过 `verify_model.py` 真身核对（防静默降级），通过后 `inventory.py set --smoke <条目>=ok` 刷新日期再派。失败才进入上面的漂移处理流程。原则：**自动化的是"发现过期"，改配置必须用户确认**——端点会谎报（静默降级实测在案），唯一可信的更新依据是冒烟，自动改写配置只会把谎报固化进配置。
 
-**免费续期与漂移预警（usage_probe）**：`python <本skill目录>/references/usage_probe.py --days 30` 聚合本机各 CLI 用量日志（只出元数据）。两个用法：①**官方 CLI** 条目若在近 7 天日志里成功出现过，可视作新鲜、免冒烟续期（claude 日志的 model 是响应侧值；第三方端点仍必须 verify_model）；②日志里出现了 manifest/本文件**没有**的模型 ID（如 CLI 升级换了默认模型），就是漂移信号——冒烟确认后走"更新模型清单"流程。实测首跑即抓到 codex 主用模型已从 gpt-5.5 代漂移到 gpt-5.6 代（2026-07-17）。
+**免费续期与漂移预警（usage_probe）**：`python3 <本skill目录>/references/usage_probe.py --days 30` 聚合本机各 CLI 用量日志（只出元数据）。两个用法：①**官方 CLI** 条目若在近 7 天日志里成功出现过，可视作新鲜、免冒烟续期（claude 日志的 model 是响应侧值；第三方端点仍必须 verify_model）；②日志里出现了 manifest/本文件**没有**的模型 ID（如 CLI 升级换了默认模型），就是漂移信号——冒烟确认后走"更新模型清单"流程。实测首跑即抓到 codex 主用模型已从 gpt-5.5 代漂移到 gpt-5.6 代（2026-07-17）。
 
 **用户说「更新模型 / 升级清单」**：重跑盘点流程（`setup.md` 第 1–3 步：`inventory.py detect` → 用户确认改动 → `save` → 冒烟）；没有事实源的通道查文档或问用户，并刷新本文件里对应的 ID 和日期。
 

@@ -4,14 +4,14 @@ ai-cross 的派发脚本：按 manifest 的默认人选做盲审、把活派给�
 
   review --host NAME (--file PATH ... | --text-file PATH) [--kind general|code]
          [--author VENDOR|none] [--n N] [--entry ID ...] [--tier low|mid|high]
-         [--thinking off|low|mid|high] [--project DIR] [--timeout 秒] [--json] [--full] [--go]
+         [--thinking off|low|mid|high|xhigh] [--model ID] [--project DIR] [--timeout 秒] [--json] [--full] [--go]
       让别家审：审查者只收到冻结模板加原始材料，看不到任务背景与我方结论。
       不带 --go：只列出打算派给谁、发什么材料、脱敏命中几处，什么都不发送。
       带 --go：每个审查者各在一个空目录里跑，材料走 stdin；各路只显示「会出错」一节，整篇在记录里（--full 整篇显示）；
                结果连同任务全文写进 <项目>/.aicross/runs/<派发>/，成功的条目顺带刷新冒烟日期。
 
   run --host NAME --text-file PATH [--file PATH ...] [--read-dir DIR] [--entry ID] [--tier low|mid|high]
-      [--thinking off|low|mid|high] [--project DIR] [--timeout 秒] [--json] [--go]
+      [--thinking off|low|mid|high|xhigh] [--model ID] [--project DIR] [--timeout 秒] [--json] [--go]
       让别家干活：把任务文本原样发给执行者（默认取 manifest 的默认执行者），--file 附参考材料。
       执行者只交回文字，落盘与跑测试由宿主做；pi、claude 没有工具，codex 读得到本机文件，
       kimi 没有只读档。同样不带 --go 只出方案。
@@ -36,6 +36,7 @@ import json
 import os
 import re
 import shutil
+import shlex
 import subprocess
 import sys
 import threading
@@ -44,6 +45,8 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+
+PYTHON_COMMAND = "python" if os.name == "nt" else "python3"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -74,7 +77,7 @@ READ_TOOLS = "Read,Grep,Glob"  # claude 的只读工具白名单：能读能搜�
 KIMI_UTF16_PROMPT_LIMIT = 24000   # kimi -p 超过 24,000 个 UTF-16 码元时写工作区任务文件，命令行只传单行指路句
 ANSWER_CAP = 12000        # 打印给宿主的每路回答上限，全文在留痕文件里
 TIER_TEXT = {"low": "低档", "mid": "中档", "high": "高档"}
-THINK_TEXT = {"off": "关", "low": "低", "mid": "中", "high": "高", None: "通道固定"}
+THINK_TEXT = {"off": "关", "low": "低", "mid": "中", "high": "高", "xhigh": "超高", None: "通道固定"}
 BILLING_TEXT = {"subscription": "订阅内", "per-call": "按次计费", "unknown": "计费未标"}
 KNOWN_ALIASES = {"deepseek-v4-flash": "deepseek-flash"}  # 厂商公开的统一路由，不算换模型
 
@@ -98,6 +101,11 @@ def redact(text):
         if n:
             hits[name] = n
     return text, hits
+
+
+def write_utf8(path, text):
+    """Write UTF-8 without newline translation, including on Python 3.9."""
+    return Path(path).write_bytes(text.encode("utf-8"))
 
 
 def read_text(path):
@@ -374,7 +382,7 @@ CODEX_BLIND_OFF = ["apps", "plugins", "browser_use", "computer_use", "in_app_bro
 
 def call_codex(pick, prompt, cwd, timeout, thinking, blind=True, tools=False):
     out = base_result()
-    effort = {"off": "low", "low": "low", "mid": "medium", "high": "high"}[thinking]
+    effort = {"off": "low", "low": "low", "mid": "medium", "high": "high", "xhigh": "xhigh"}[thinking]
     out["thinking"] = "low" if thinking == "off" else thinking  # codex 没有关思考，最低是 low
     harden, env_extra = [], None
     if blind and pick.get("isolation") == "full":
@@ -568,7 +576,7 @@ def call_kimi(pick, prompt, cwd, timeout, thinking, blind=True, tools=False):
             return out
         long_task = len(prompt.encode("utf-16-le")) // 2 > KIMI_UTF16_PROMPT_LIMIT
         if long_task:
-            (workdir / "KIMI_TASK.md").write_text(prompt, encoding="utf-8", newline="\n")
+            write_utf8(workdir / "KIMI_TASK.md", prompt)
             cli_prompt = "完整任务在 KIMI_TASK.md，先读完再按其要求完成。"
         else:
             cli_prompt = prompt
@@ -577,7 +585,7 @@ def call_kimi(pick, prompt, cwd, timeout, thinking, blind=True, tools=False):
         if blind and pick.get("isolation") == "full":
             # 盘点时判定能完整隔离：agent 文件不引用默认提示词，指令文件、技能、插件都不注入
             agent_file = workdir.parent / f"kimi-blind-agent-{os.getpid()}.md"
-            agent_file.write_text(kimi_blind_agent(long_task), encoding="utf-8", newline="\n")
+            write_utf8(agent_file, kimi_blind_agent(long_task))
             cmd += ["--agent-file", str(agent_file)]
         try:
             out["exit_code"], out["raw"], out["stderr"], err = run_process(cmd, str(workdir), timeout)
@@ -608,7 +616,7 @@ def call_kimi(pick, prompt, cwd, timeout, thinking, blind=True, tools=False):
 def call_pi(pick, prompt, cwd, timeout, thinking, blind=True, tools=False):
     out = base_result()
     out["thinking"] = thinking
-    level = {"off": "off", "low": "low", "mid": "medium", "high": "high"}[thinking]
+    level = {"off": "off", "low": "low", "mid": "medium", "high": "high", "xhigh": "xhigh"}[thinking]
     supported = pi_supported_thinking(pick)
     if supported is not None and level not in supported:
         out["error"] = (f"Pi 模型 {pick['model']} 不支持 {level} 思考；支持 {', '.join(supported)}。"
@@ -742,11 +750,7 @@ def call_agy(pick, prompt, cwd, timeout, thinking, blind=True, tools=False):
             scratch = inventory.data_root() / "scratch"
             scratch.mkdir(parents=True, exist_ok=True)
             settings_path = scratch / f"agy-readonly-{uuid.uuid4().hex}.json"
-            settings_path.write_text(
-                json.dumps({"permissions": {"deny": list(AGY_READONLY_DENY)}}, ensure_ascii=False),
-                encoding="utf-8",
-                newline="\n",
-            )
+            write_utf8(settings_path, json.dumps({"permissions": {"deny": list(AGY_READONLY_DENY)}}, ensure_ascii=False))
             cmd.extend(["--settings", str(settings_path)])
         if tools:
             sent_prompt = f"{prompt}\n\n{AGY_READONLY_NOTE}" if agy_1_5 else prompt
@@ -760,7 +764,7 @@ def call_agy(pick, prompt, cwd, timeout, thinking, blind=True, tools=False):
                 sent_prompt = prompt
                 if agy_1_5 and blind and len(prompt.encode("utf-8")) > AGY_INLINE_LIMIT:
                     # 材料改走文件时，模板里那句「不要使用任何工具」与「先读 REQUEST.md」相抵，换成只许读这一个文件
-                    (slot_dir / "REQUEST.md").write_text(prompt.replace(NO_TOOLS, NO_TOOLS_FILE), encoding="utf-8", newline="\n")
+                    write_utf8(slot_dir / "REQUEST.md", prompt.replace(NO_TOOLS, NO_TOOLS_FILE))
                     sent_prompt = f"完整任务与待审材料在当前目录的 REQUEST.md，请先完整读取后再按其要求作答。\n\n{AGY_READONLY_NOTE}"
                 line = json.dumps({"event": "user", "message": {"role": "user", "content": sent_prompt}}, ensure_ascii=False) + "\n"
                 out["exit_code"], out["raw"], out["stderr"], err = run_process(cmd, str(slot_dir), timeout + 30, line)
@@ -840,6 +844,8 @@ def record_usage(pick, out, project, run_id):
 def call(pick, prompt, cwd, timeout, thinking, prompt_file, blind=True, tools=False, project=None, run_id=None):
     """跑一路并补齐状态。返回的 dict 里 status 为 ok / error / timeout / skipped / identity_mismatch。"""
     runner = runner_for(pick)
+    if thinking == "xhigh" and pick["channel"].split(":", 1)[0] not in ("codex", "pi"):
+        thinking = "high"
     started = datetime.now().astimezone()
     t0 = time.time()
     if runner is None:
@@ -880,7 +886,7 @@ def runs_root(project):
     base.mkdir(parents=True, exist_ok=True)
     ignore = base / ".gitignore"
     if not ignore.exists():
-        ignore.write_text("runs/\n", encoding="utf-8", newline="\n")
+        write_utf8(ignore, "runs/\n")
     with _MIGRATE_LOCK:  # 多路并行写记录时只迁一次，失败的提示也只出一次
         first = str(base) not in _MIGRATED
         _MIGRATED.add(str(base))
@@ -963,7 +969,7 @@ def migrate_legacy(project):
                 target, n = folder / path.name, 2
                 while target.exists():  # 从不覆盖已有记录
                     target, n = folder / f"{path.name}-{n}", n + 1
-                target.write_text(rewritten, encoding="utf-8", newline="")
+                write_utf8(target, rewritten)
                 path.unlink()
         for path in leftovers:
             _move(path, runs / "旧记录" / path.name)
@@ -1045,9 +1051,9 @@ def write_trace(project, stamp, pick, out, prompt, materials, redacted, workdir,
     if out["stderr"].strip():
         lines += ["## stderr", "", out["stderr"].strip(), ""]
     path = folder / f"{name}.md"
-    path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+    write_utf8(path, "\n".join(lines))
     if out["raw"].strip() and out["raw"].strip() != out["answer"].strip():
-        (folder / f"{name}.raw.txt").write_text(out["raw"], encoding="utf-8", newline="\n")  # 通道的原始事件流
+        write_utf8(folder / f"{name}.raw.txt", out["raw"])  # 通道的原始事件流
     return path
 
 
@@ -1088,7 +1094,8 @@ def size_text(n):
 
 
 def route_line(picks, thinking, role, what):
-    return f"- [ai-cross] {role} → {'、'.join(who(p) for p in picks)} ｜ {knobs(picks, thinking)} ｜ {what}"
+    named = " ｜ 点名模型" if any(p.get("model_override") for p in picks) else ""
+    return f"- [ai-cross] {role} → {'、'.join(who(p) for p in picks)} ｜ {knobs(picks, thinking)} ｜ {what}{named}"
 
 
 SECTION = re.compile(r"^[#*\s\d.、一二三四五六七八九十（）()]*(会出错|建议)[*：:\s]*$")
@@ -1123,6 +1130,28 @@ def select(args, data):
             "no_author": no_author}
 
 
+def override_model(picks, model):
+    """Override this dispatch only; keep the manifest and selected entry unchanged."""
+    if model is None:
+        return picks
+    if len(picks) != 1:
+        inventory.fail("--model 只支持单路派发；review 请用 --n 1 或只指定一个 --entry。")
+    model = model.strip()
+    if not model:
+        inventory.fail("--model 不能为空。")
+    pick = dict(picks[0], model=model, model_override=True)
+    if pick["channel"].split(":", 1)[0] == "codex":
+        cache = Path.home() / ".codex" / "models_cache.json"
+        if cache.is_file():
+            try:
+                models = json.loads(cache.read_text(encoding="utf-8")).get("models", [])
+            except (OSError, ValueError, AttributeError):
+                inventory.fail("Codex 模型缓存读不出来，请刷新缓存后重试。")
+            if not any(m.get("slug") == model for m in models):
+                inventory.fail(f"Codex 模型缓存中没有 {model}，请核对模型 ID。")
+    return [pick]
+
+
 def independence(pick, author_vendor, no_author=False):
     """独立性标注（与 aicross 引擎同一口径）：盲、隔离完整、与被审方不同厂商，三条都满足才算独立。"""
     reasons = []
@@ -1141,7 +1170,7 @@ def cmd_review(args):
     project = Path(args.project) if args.project else guess_project(args.file)
     prompt, materials, hits = build_prompt(args.kind, args.file, args.text_file, project)
     chosen = select(args, data)
-    picked, notes = chosen["picked"], chosen["notes"]
+    picked, notes = override_model(chosen["picked"], getattr(args, "model", None)), chosen["notes"]
     size = len(prompt.encode("utf-8"))
     redacted = sum(hits.values())
     reminder = inventory.check_reminder(data)  # 检查新模型的提醒留给 show 与 pick，不进每次派发
@@ -1178,7 +1207,7 @@ def cmd_review(args):
         if names.count(key) > 1:
             p["trace_tag"] = "-" + p["id"]
     prompt_file = run_dir / "prompt.txt"
-    prompt_file.write_text(prompt, encoding="utf-8", newline="\n")
+    write_utf8(prompt_file, prompt)
 
     def one(pick):
         workdir = run_dir / pick["id"]  # 每路一个空目录：读不到项目里的指令文件与历史输出
@@ -1203,7 +1232,7 @@ def cmd_review(args):
             inventory.mark_smoke(data, entry_id, "ok")
         for entry_id, reason in failed.items():
             inventory.mark_failure(data, entry_id, reason)
-    if ok or failed:
+    if (ok or failed) and not any(p.get("model_override") for p in picked):
         inventory.update_manifest(record)
     moved = changed_files(before, project) if any(p["channel"].split(":", 1)[0] == "kimi" for p in picked) else None
     if moved:
@@ -1293,7 +1322,7 @@ def cmd_run(args):
         known = "、".join(e["id"] for e in data["entries"])
         inventory.fail(f"还没有默认执行者。用 --entry <条目> 点名这一次派给谁，或先 "
                        f"inventory.py set --executor <条目>:low 设成默认。可选条目：{known}", 1)
-    pick = inventory.describe(entry, tier)
+    pick = override_model([inventory.describe(entry, tier)], getattr(args, "model", None))[0]
     notes = []
     if pick["vendor"] == inventory.host_vendor_of(args.host, notes):
         notes.append(f"执行者与宿主同厂商（{pick['vendor']}）；宿主有内部通道时，用内部通道更省。")
@@ -1343,7 +1372,7 @@ def cmd_run(args):
     workdir = run_dir / pick["id"]
     workdir.mkdir(parents=True)
     prompt_file = run_dir / "prompt.txt"
-    prompt_file.write_text(prompt, encoding="utf-8", newline="\n")
+    write_utf8(prompt_file, prompt)
     if read_dir:  # 只读模式：在用户指定的目录里跑，工具收窄到只读
         workdir = read_dir
     out = call(pick, prompt, str(workdir), args.timeout, args.thinking, str(prompt_file),
@@ -1351,7 +1380,7 @@ def cmd_run(args):
     trace = write_trace(project, stamp, pick, out, prompt, materials, redacted, workdir, "执行", blind=False)
     out["trace"] = trace.relative_to(project).as_posix()
     shutil.rmtree(run_dir, ignore_errors=True)
-    if out["status"] == "ok":
+    if out["status"] == "ok" and not pick.get("model_override"):
         inventory.update_manifest(lambda data: inventory.mark_smoke(data, pick["id"], "ok"))
     moved = changed_files(before, project) if base == "kimi" else None
     if moved:
@@ -1387,7 +1416,21 @@ def cmd_run(args):
 # ---------- start：入口 ----------
 
 # 只做别名换算；其余宿主名原样交给引擎，认不认由 aicross config show 的退出码说了算
-ENGINE_HOSTS = {"claude-code": "claude", "kimi-code": "kimi"}
+ENGINE_HOSTS = {"claude-code": "claude", "kimi-code": "kimi", "antigravity": "agy", "gemini-cli": "gemini"}
+
+
+def find_aicross_exe():
+    path = shutil.which("aicross")
+    if path:
+        return path
+    if sys.platform == "darwin":
+        for candidate in ("~/.local/bin/aicross", "/opt/homebrew/bin/aicross", "/usr/local/bin/aicross",
+                          "/Applications/aicross.app/Contents/MacOS/aicross",
+                          "~/Applications/aicross.app/Contents/MacOS/aicross"):
+            path = Path(candidate).expanduser()
+            if path.is_file() and os.access(path, os.X_OK):
+                return str(path)
+    return None
 
 
 def engine_host(host):
@@ -1406,7 +1449,7 @@ def _mode_has_seat(mode):
 def engine_config(host):
     """装了 aicross 且这个宿主有配置时返回 (配置, None)；没装返回 (None, None)；装了但读不了或未配置返回 (None, 原因)。"""
     name = engine_host(host)
-    path = shutil.which("aicross")
+    path = find_aicross_exe()
     if not name or not path:
         return None, None
     try:
@@ -1443,6 +1486,9 @@ def cmd_start(args):
         return
     config, problem = engine_config(args.host)
     if config is not None:
+        path = find_aicross_exe()
+        if path and not shutil.which("aicross"):
+            print(f"aicross 不在 PATH 上，后续命令请使用完整路径：{shlex.quote(path)}")
         default = config.get("defaultMode")
         print(f"走 aicross 引擎：已安装，宿主 {engine_host(args.host)} 有配置。不用盘点，也不看 manifest。")
         for mode in config.get("modes") or []:
@@ -1464,9 +1510,9 @@ def cmd_start(args):
     inventory.print_manifest(inventory.load_manifest())
     host = args.host
     print(f"\n下一步（都先不带 --go 看方案，再加 --go 发出；点名派给谁用 --entry <条目>）：\n"
-          f"  审（盲审、第二意见、让别家看看）：python {ref}/dispatch.py review --host {host} --file <原始材料> [--kind code]\n"
-          f"  干活（把任务派出去做）：python {ref}/dispatch.py run --host {host} --text-file <任务文本> [--read-dir <项目目录>]\n"
-          f"  用户裁决后：python {ref}/dispatch.py verdict --verdict-file <裁决表>")
+          f"  审（盲审、第二意见、让别家看看）：{PYTHON_COMMAND} {ref}/dispatch.py review --host {host} --file <原始材料> [--kind code]\n"
+          f"  干活（把任务派出去做）：{PYTHON_COMMAND} {ref}/dispatch.py run --host {host} --text-file <任务文本> [--read-dir <项目目录>]\n"
+          f"  用户裁决后：{PYTHON_COMMAND} {ref}/dispatch.py verdict --verdict-file <裁决表>")
 
 
 # ---------- verdict：记下用户的裁决 ----------
@@ -1513,7 +1559,7 @@ def cmd_verdict(args):
     if folder is None or not folder.is_dir():
         inventory.fail(f"找不到派发目录（{runs}{'/' + args.run if args.run else ''}）。用 --project 指定项目，--run 指定派发目录名。", 1)
     path = folder / "裁决.md"
-    path.write_text(text + "\n", encoding="utf-8", newline="\n")
+    write_utf8(path, text + "\n")
     print("已记录裁决：" + "，".join(f"{word} {n} 件" for word, n in counts.items()) + f" → {path}")
 
 
@@ -1568,7 +1614,7 @@ def cmd_smoke(args):
             provider = pick["channel"].split(":", 1)[1]
             ref = HERE.replace(os.sep, "/")
             print(f"提示  {pick['id']} 是第三方端点，另跑一次真身核对："
-                  f"python {ref}/verify_model.py --provider \"{provider}\" --models \"{models}\"")
+                  f"{PYTHON_COMMAND} {ref}/verify_model.py --provider \"{provider}\" --models \"{models}\"")
             verdict[pick["id"]] = ""  # 每个条目只提示一次
     failed = [i for i, reason in verdict.items() if reason]
     if not verdict:
@@ -1594,7 +1640,8 @@ def main():
     r.add_argument("--n", type=int, help="派几家（默认 1；宿主厂商不确定或没有要回避的厂商时 2）")
     r.add_argument("--entry", action="append", help="点名审查者（manifest 条目名，可重复）")
     r.add_argument("--tier", choices=inventory.TIERS, help="档位，默认 high")
-    r.add_argument("--thinking", choices=["off", "low", "mid", "high"], default="high",
+    r.add_argument("--model", help="仅本次点名模型 ID，不修改 manifest；review 只支持单路")
+    r.add_argument("--thinking", choices=["off", "low", "mid", "high", "xhigh"], default="high",
                    help="推理强度，只对 codex 与 pi 生效；默认 high")
     r.add_argument("--project", help="记录写进哪个项目目录的 .aicross/runs/（默认当前目录）")
     r.add_argument("--timeout", type=int, default=480, help="每路最长等多少秒")
@@ -1610,7 +1657,8 @@ def main():
                    help="让执行者进这个目录自己读文件（只读：能读能搜，不能改）；支持 claude / codex / pi / cc-switch 与 agy 1.5.0+")
     x.add_argument("--entry", help="点名执行者（manifest 条目名）；不写就用默认执行者")
     x.add_argument("--tier", choices=inventory.TIERS, help="档位；默认用设默认执行者时定的档，点名时默认 low")
-    x.add_argument("--thinking", choices=["off", "low", "mid", "high"], default="low",
+    x.add_argument("--model", help="仅本次点名模型 ID，不修改 manifest；review 只支持单路")
+    x.add_argument("--thinking", choices=["off", "low", "mid", "high", "xhigh"], default="low",
                    help="推理强度，只对 codex 与 pi 生效；默认 low，链式或多步任务用 mid 以上")
     x.add_argument("--project", help="记录写进哪个项目目录的 .aicross/runs/（默认当前目录）")
     x.add_argument("--timeout", type=int, default=480)

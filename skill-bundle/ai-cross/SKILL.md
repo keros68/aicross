@@ -2,7 +2,7 @@
 name: ai-cross
 description: 多模型分工与跨厂商交叉验证 skill：把任务派给合适的模型分工执行，用不同厂商的模型互相核查关键产出，按档位分层派发以节省订阅额度。适用场景：用户要求派发任务、分层执行、多模型协作、对关键产出做交叉验证、盘点或接入可用模型，或提到 dispatch、派工；也包括日常说法：让别的模型或另一家看看、换个模型审一下、要个第二意见、找别家复查、多找几家对一下。不适用场景：没提到其他模型的普通任务（只说"帮我检查一下"不算，没有派发需求时不要触发）、没有 shell 执行能力的纯聊天宿主。
 metadata:
-  version: 1.30.9
+  version: 1.31.0
 ---
 
 # ai-cross — 多模型分工与跨厂商交叉验证
@@ -18,8 +18,10 @@ metadata:
 **先跑入口命令，照它的输出走**（`<宿主名>` 是你自己：`claude-code` / `codex` / `kimi` / `antigravity` / `pi`，其他宿主照实写名字）：
 
 ```
-python <本skill目录>/references/dispatch.py start --host <宿主名>
+python3 <本skill目录>/references/dispatch.py start --host <宿主名>
 ```
+
+示例使用 macOS / Linux 的 `python3`；Windows 用 `python`。支持 Python 3.9 及以上。
 
 它判断这次走哪条路，并给出下一步的命令：
 
@@ -33,6 +35,10 @@ python <本skill目录>/references/dispatch.py start --host <宿主名>
 没有 Python 跑不了脚本时，读 `~/.aicross/skill/manifest.md`（手工清单，写法见 setup.md「兜底」）。
 
 **用户点名了某个模型**（"让 claude 5.5 看看"）：模型名不等于程序名，同一个模型可能经 pi、Antigravity 等别的程序跑。走引擎时先跑 `aicross resources find <名字>`；按清单派发时在清单的全部条目里找，用 `--entry <条目名>`（形如 `codex.openai`）。**只查了名字相同的那个程序就说"没有"不算数。**
+
+按清单派发时，`run` 或单路 `review` 可加 `--model <ID>` 仅覆写本次模型，不改 manifest；多路 `review` 不支持。Codex 有本地模型缓存时会校验 slug。开场行标「点名模型」。`--thinking` 支持 `off / low / mid / high / xhigh`，`xhigh` 显示「超高」；Codex、pi 使用 `xhigh`，pi 按本地支持表检查，其他通道按 `high` 处理。
+
+入口先从 PATH 找引擎；macOS 还依次检查 `~/.local/bin/aicross`、`/opt/homebrew/bin/aicross`、`/usr/local/bin/aicross`、`/Applications/aicross.app/Contents/MacOS/aicross`、`~/Applications/aicross.app/Contents/MacOS/aicross`。不在 PATH 时，后续引擎命令用入口输出的完整路径。
 
 **先分清是让别家「审」还是让别家「干活」，两件事两条命令，不能混用**（都不要自己拼各家 CLI 的命令）：
 

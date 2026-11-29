@@ -76,6 +76,18 @@ class DBase(Base):
 
 
 class TestReview(DBase):
+    def test_model_override_rejects_multiple_reviewers_and_preserves_manifest(self):
+        code, _, err = self.review(n=2, model="custom-model")
+        self.assertEqual(code, 2)
+        self.assertIn("单路", err)
+        self.assertEqual(self.calls, [])
+        before = inventory.manifest_path().read_bytes()
+        code, out, err = self.review({"--provider": (0, pi_out(model="custom-model"), "")},
+                                    entry=["pi-zai-coding-cn.zhipu"], model="custom-model", go=True)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(inventory.manifest_path().read_bytes(), before)
+        self.assertIn("custom-model", out)
+
     def test_without_go_sends_nothing(self):
         code, out, _ = self.review()
         self.assertEqual(code, 0)
@@ -675,6 +687,23 @@ class TestRun(DBase):
         with self.fake(outputs or {}):
             return self.call(dispatch.cmd_run, **args)
 
+    def test_named_model_is_sent_and_manifest_is_unchanged(self):
+        before = inventory.manifest_path().read_bytes()
+        with mock.patch.object(Path, "home", return_value=self.home):
+            code, out, err = self.run_task({"exec": (0, CODEX_OUT, "")}, entry="codex.openai",
+                                           model="custom-model", thinking="xhigh", go=True)
+        self.assertEqual(code, 0, err)
+        cmd = self.calls[0][0]
+        self.assertEqual(cmd[cmd.index("-m") + 1], "custom-model")
+        self.assertIn('model_reasoning_effort="xhigh"', cmd)
+        self.assertEqual(inventory.manifest_path().read_bytes(), before)
+        self.assertIn("custom-model", self.traces()[0].read_text(encoding="utf-8"))
+        with mock.patch.object(Path, "home", return_value=self.home):
+            code, out, err = self.run_task(entry="codex.openai", model="custom-model", thinking="xhigh")
+        self.assertEqual(code, 0, err)
+        self.assertIn("点名模型", out)
+        self.assertIn("超高", out)
+
     def test_needs_an_executor(self):
         code, _, err = self.run_task(go=True)
         self.assertEqual((code, self.calls), (1, []))
@@ -913,7 +942,7 @@ class TestStartAndVerdict(DBase):
         self.assertIn("默认审查顺序", out)                          # 引擎用不了，改按 manifest
 
     def test_engine_config_is_none_without_aicross_or_for_unknown_hosts(self):
-        with mock.patch.object(dispatch.shutil, "which", return_value=None):
+        with mock.patch.object(dispatch, "find_aicross_exe", return_value=None):
             self.assertEqual(dispatch.engine_config("claude-code"), (None, None))
         with mock.patch.object(dispatch.shutil, "which", return_value="/x/aicross"):
             done = mock.Mock(returncode=1, stdout="", stderr="主 agent 未配置\n更多")
@@ -992,3 +1021,67 @@ class TestStartAndVerdict(DBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMacAndModelCompatibility(DBase):
+    def test_write_utf8_preserves_line_endings(self):
+        path = self.home / "utf8.txt"
+        dispatch.write_utf8(path, "中文\r\nLF\n")
+        self.assertEqual(path.read_bytes(), "中文\r\nLF\n".encode("utf-8"))
+
+    def test_engine_search_order_and_executable_requirement(self):
+        local = self.home / ".local/bin/aicross"
+        app = self.home / "Applications/aicross.app/Contents/MacOS/aicross"
+        for path in (local, app):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        app.chmod(0o755)
+        with mock.patch.object(dispatch.sys, "platform", "darwin"), \
+             mock.patch.dict(os.environ, {"HOME": str(self.home)}), \
+             mock.patch.object(dispatch.shutil, "which", return_value=None), \
+             mock.patch.object(Path, "is_file", lambda path: path in (local, app)):
+            self.assertEqual(dispatch.find_aicross_exe(), str(app))
+            local.chmod(0o755)
+            self.assertEqual(dispatch.find_aicross_exe(), str(local))
+            with mock.patch.object(dispatch.shutil, "which", return_value="/path/aicross"):
+                self.assertEqual(dispatch.find_aicross_exe(), "/path/aicross")
+            with mock.patch.object(dispatch.sys, "platform", "linux"):
+                self.assertIsNone(dispatch.find_aicross_exe())
+
+    def test_start_prints_quoted_full_path_and_host_aliases(self):
+        config = {"modes": [{"stages": [[{"effective": {"agent": "codex", "model": "m"}}]]}]}
+        with mock.patch.object(dispatch, "engine_config", return_value=(config, None)), \
+             mock.patch.object(dispatch, "find_aicross_exe", return_value="/Applications/My App/aicross"), \
+             mock.patch.object(dispatch.shutil, "which", return_value=None):
+            code, out, _ = self.call(dispatch.cmd_start, host="antigravity")
+        self.assertEqual(code, 0)
+        self.assertIn("'/Applications/My App/aicross'", out)
+        self.assertEqual(dispatch.engine_host("antigravity"), "agy")
+        self.assertEqual(dispatch.engine_host("gemini-cli"), "gemini")
+
+    def test_codex_model_cache_validates_slug_without_mutating_pick(self):
+        pick = {"channel": "codex", "model": "original"}
+        with mock.patch.object(Path, "home", return_value=self.home):
+            self.assertEqual(dispatch.override_model([pick], "custom")[0]["model"], "custom")
+            cache = self.home / ".codex/models_cache.json"
+            cache.parent.mkdir()
+            cache.write_text(json.dumps({"models": [{"slug": "allowed"}]}), encoding="utf-8")
+            self.assertEqual(dispatch.override_model([pick], "allowed")[0]["model"], "allowed")
+            with self.assertRaises(SystemExit):
+                dispatch.override_model([pick], "unknown")
+        self.assertEqual(pick["model"], "original")
+
+    def test_pi_xhigh_checks_supported_levels_and_other_channels_use_high(self):
+        pick = {"id": "pi.test", "channel": "pi:test", "model": "custom"}
+        with mock.patch.object(dispatch, "pi_supported_thinking", return_value=["low", "high"]):
+            result = dispatch.call_pi(pick, "task", str(self.home), 5, "xhigh")
+        self.assertIn("不支持 xhigh", result["error"])
+        with mock.patch.object(dispatch, "pi_supported_thinking", return_value=["xhigh"]), \
+             mock.patch.object(dispatch, "run_process", return_value=(0, pi_out(model="custom"), "", None)) as run:
+            dispatch.call_pi(pick, "task", str(self.home), 5, "xhigh")
+        cmd = run.call_args[0][0]
+        self.assertEqual(cmd[cmd.index("--thinking") + 1], "xhigh")
+        with mock.patch.object(dispatch, "call_claude", return_value=dispatch.base_result()) as run, \
+             mock.patch.object(dispatch, "record_usage"):
+            dispatch.call({"channel": "claude", "model": "m"}, "task", str(self.home), 5, "xhigh", "p")
+        self.assertEqual(run.call_args[0][4], "high")
