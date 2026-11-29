@@ -205,7 +205,7 @@ fn host_display_name(id: &str) -> &'static str {
 pub(crate) fn unknown_host_message(host: &str, detected: &[String]) -> String {
     if detected.is_empty() {
         return format!(
-            "未知 host：{host}；本机还没有检测到主 agent，先在资源页点「探测」或运行 aicross resources detect"
+            "未知 host：{host}；本机还没有检测到主 agent，先在本机模型页点「探测」或运行 aicross resources detect"
         );
     }
     format!("未知 host：{host}；检测到：{}", detected.join("、"))

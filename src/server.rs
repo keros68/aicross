@@ -223,6 +223,37 @@ async fn model_note_set(model: String, tags: Vec<String>, note: String) -> Resul
     .map_err(|error| format!("保存标注失败：{error}"))?
 }
 
+/// macOS 命令行接入状态（`cli_link::status_at` 的结构）。
+#[tauri::command]
+async fn cli_link_status() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(crate::cli_link::status)
+        .await
+        .map_err(|error| format!("读取命令行状态失败：{error}"))?
+}
+
+/// 把 `~/.local/bin/aicross` 链接到本程序；返回新状态。
+#[tauri::command]
+async fn cli_link_install() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(crate::cli_link::install)
+        .await
+        .map_err(|error| format!("接入命令行失败：{error}"))?
+}
+
+#[tauri::command]
+async fn config_set_review_mode(
+    host: Option<String>,
+    mode: String,
+) -> Result<serde_json::Value, String> {
+    let root = crate::paths::aicross_root()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = resolve_window_host(&root, host, true)?;
+        crate::console_cli::config_set_review_mode_at(&root, &host, &mode)
+            .map_err(|(_, message)| message)
+    })
+    .await
+    .map_err(|error| format!("写入配置任务失败：{error}"))?
+}
+
 /// stage、index 从 1 开始数（与命令行一致）；seat 是 modes.json 的人选对象。
 #[tauri::command]
 async fn config_set_default_mode(
@@ -728,6 +759,9 @@ pub fn start_ui(pending_open: Option<String>) -> anyhow::Result<()> {
             model_track,
             model_note_set,
             config_set_default_mode,
+            config_set_review_mode,
+            cli_link_status,
+            cli_link_install,
             config_set_seat,
             config_set_count,
             config_set_focus,

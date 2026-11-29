@@ -348,6 +348,10 @@ pub(crate) fn preset_remove_at(root: &Path, home: &Path, id: &str) -> Result<Val
             default_hosts.push(host_id.clone());
             changed = true;
         }
+        if section.review_mode.trim() == id {
+            section.review_mode.clear();
+            changed = true;
+        }
         let names: Vec<String> = section
             .slash_commands
             .iter()

@@ -559,7 +559,11 @@ version 1 的旧格式不做迁移（从未发布过）：宽松读取当空配�
   为「不在资源库」）与 `source`（`预设` / `位置` / `角色` / `未指定`）。
 - `config set-default-mode <模式> [--host <h>]` 认别名与预设 id（与
   `--preset` 同一个解析）；不存在退出 2，stderr 列出可选的 id 与名称；写入后
-  输出 `{ "defaultMode": …, "modes": […] }`。
+  输出 `{ "defaultMode": …, "reviewMode": …, "modes": […] }`。
+- `config set-review-mode <模式> [--host <h>]`：审（盲审、第二意见）用的模式，
+  解析与报错同上，写入 modes.json 的 `reviewMode`，不改默认模式。`config show`
+  的 `reviewMode` 是实际生效的值：设过且预设存在就用它；否则默认模式是盲审或
+  评审时用默认模式，再否则盲审模式。删除该自定义模式时一并清空。
 - `config set-count <模式> <数量> [--host <h>]`：设定上表可调角色的位置数量，
   别名解析同上；模式不存在、模式不可调、数量越界都退出 2（越界时给出范围，
   如「只认 1–4」）；写入后输出该模式那一项（同 `config show` 的 `modes[i]`）。

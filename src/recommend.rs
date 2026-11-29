@@ -797,7 +797,7 @@ fn unfilled_reason(
     unverified_total: usize,
 ) -> String {
     let base = if pool.is_empty() {
-        "候选池为空：先探测资源，第三方模型要先冒烟通过".to_string()
+        "候选池为空：先探测本机模型，第三方模型要先冒烟通过".to_string()
     } else if is_reviewer_role(role) {
         if host_vendor_known {
             format!("无可用人选：需不同于主 agent 厂商 {host_vendor}，且同阶段不重复")
@@ -1046,7 +1046,7 @@ pub(crate) fn recommend_at_home(
 
 fn need_host_message(detected: &[String]) -> String {
     if detected.is_empty() {
-        return "需要 --host；本机没有检测到的主 agent，先在资源页探测".to_string();
+        return "需要 --host；本机没有检测到的主 agent，先在本机模型页探测".to_string();
     }
     format!("需要 --host，可选：{}", detected.join("、"))
 }

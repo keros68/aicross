@@ -3,6 +3,7 @@
 mod agent_catalog;
 mod blind_slot;
 mod channels;
+mod cli_link;
 mod console_cli;
 mod dispatch;
 mod engine;

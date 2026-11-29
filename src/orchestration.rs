@@ -565,6 +565,10 @@ pub struct HostModes {
     pub vendor_override: String,
     #[serde(default)]
     pub default_mode: String,
+    /// 审（盲审、第二意见）用的模式 id；空串表示按默认模式推：默认模式是盲审或
+    /// 评审就用它，否则盲审模式（见 `engine::review_preset_id`）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub review_mode: String,
     #[serde(default)]
     pub seats: IndexMap<String, Vec<Vec<Option<SeatChoice>>>>,
     /// 自定义短命令（TASK-53）；旧文件没有该字段时按空数组处理。

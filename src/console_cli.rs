@@ -173,6 +173,7 @@ fn subcommand_usage(sub: &str) -> &'static str {
             "  aicross config set <键> <值>\n",
             "  aicross config set-role <planning|execution|acceptance> --agent <a> --model <m> [--provider <p>] [--tier <档>] [--thinking 关|低|中|高|超高]\n",
             "  aicross config set-default-mode <模式> [--host <主 agent>]\n",
+            "  aicross config set-review-mode <模式> [--host <主 agent>]\n",
             "  aicross config set-count <模式> <数量> [--host <主 agent>]\n",
             "  aicross config set-focus --mode <模式> --index <序号> --focus <视角> [--host <主 agent>]\n",
             "  aicross config set-seat <模式> <阶段> <位置> --agent <a> --model <m> [选项]\n",
@@ -1306,6 +1307,7 @@ fn run_config_at(
         Some("set-role") => run_config_set_role(root, args, stdout, stderr),
         Some("set") => run_config_set(root, args, acp, stdout, stderr),
         Some("set-default-mode") => run_config_set_default_mode(root, args, stdout, stderr),
+        Some("set-review-mode") => run_config_set_review_mode(root, args, stdout, stderr),
         Some("set-count") => run_config_set_count(root, args, stdout, stderr),
         Some("set-focus") => run_config_set_focus(root, args, stdout, stderr),
         Some("set-seat") => run_config_set_seat(root, args, stdout, stderr),
@@ -1529,6 +1531,14 @@ pub(crate) fn modes_section(root: &Path, host: Option<&str>) -> (String, Vec<Val
         .map(|preset| mode_entry(preset, &roles, section, &default_mode, store.as_ref()))
         .collect();
     (default_mode, list)
+}
+
+/// `config show` 的 `reviewMode`：审用的模式 id（规则见 `engine::review_preset_id`）。
+pub(crate) fn review_mode_id(root: &Path, host: Option<&str>) -> String {
+    let presets = crate::orchestration::raw_presets_from(root);
+    let modes = crate::orchestration::modes_from(root);
+    let section = host.and_then(|host| crate::orchestration::host_section(&modes, host));
+    crate::engine::review_preset_id(section, &presets.presets)
 }
 
 /// `effective.state` 用的资源库；读不了（缺失、损坏）返回 None，展示层
@@ -1773,6 +1783,7 @@ pub(crate) fn config_show_value(root: &Path, host: Option<&str>, acp: &[AdapterR
         "dispatch": crate::engine::load_settings(root),
         "acp": acp,
         "defaultMode": default_mode,
+        "reviewMode": review_mode_id(root, host),
         "modes": modes,
     })
 }
@@ -1814,7 +1825,25 @@ pub(crate) fn config_set_default_mode_at(
         crate::orchestration::save_modes_in(root, &modes).map_err(|message| (1, message))?;
     }
     let (default_mode, list) = modes_section(root, Some(host));
-    Ok(json!({ "defaultMode": default_mode, "modes": list }))
+    Ok(json!({ "defaultMode": default_mode, "reviewMode": review_mode_id(root, Some(host)), "modes": list }))
+}
+
+/// `config set-review-mode <模式>`：审用的模式，规则同 set-default-mode；
+/// 写入 modes.json 的 `reviewMode`，不改默认模式。
+pub(crate) fn config_set_review_mode_at(
+    root: &Path,
+    host: &str,
+    mode: &str,
+) -> Result<Value, (i32, String)> {
+    {
+        let _guard = modes_write_lock(root)?;
+        let (wanted, _) = find_preset(root, mode)?;
+        let mut modes = strict_modes_for_write(root)?;
+        crate::orchestration::host_section_mut(&mut modes, host).review_mode = wanted;
+        crate::orchestration::save_modes_in(root, &modes).map_err(|message| (1, message))?;
+    }
+    let (default_mode, list) = modes_section(root, Some(host));
+    Ok(json!({ "defaultMode": default_mode, "reviewMode": review_mode_id(root, Some(host)), "modes": list }))
 }
 
 /// 按模式名找预设：别名与 id 都认；找不到退出 2 并列出可选的 id 与名称。
@@ -1836,6 +1865,28 @@ fn run_config_set_default_mode(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
+    run_config_set_mode(root, args, stdout, stderr, config_set_default_mode_at, "已写入默认模式")
+}
+
+fn run_config_set_review_mode(
+    root: &Path,
+    args: &[String],
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    run_config_set_mode(root, args, stdout, stderr, config_set_review_mode_at, "已写入审用的模式")
+}
+
+type SetModeFn = fn(&Path, &str, &str) -> Result<Value, (i32, String)>;
+
+fn run_config_set_mode(
+    root: &Path,
+    args: &[String],
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    set: SetModeFn,
+    done: &str,
+) -> i32 {
     if let Some(message) = unknown_option_error_allow_positionals(args, 3, &["--host"]) {
         let _ = writeln!(stderr, "{message}");
         return 2;
@@ -1856,10 +1907,10 @@ fn run_config_set_default_mode(
             return code;
         }
     };
-    match config_set_default_mode_at(root, &host, &mode) {
+    match set(root, &host, &mode) {
         Ok(value) => {
             let _ = writeln!(stdout, "{}", serde_json::to_string(&value).unwrap_or_else(|_| "{}".into()));
-            let _ = writeln!(stderr, "已写入默认模式");
+            let _ = writeln!(stderr, "{done}");
             0
         }
         Err((code, message)) => {
@@ -2745,11 +2796,13 @@ fn place_seat(
             format!("位置超出范围：{} 第 {stage} 阶段共 {node_count} 个位置", preset.name),
         ));
     }
-    // 固定位置只允许同一模型的思考覆盖，tier 与备选沿用节点配置。
+    // 固定位置只允许同一模型的思考覆盖；tier 与备选沿用节点配置，留空表示不改，
+    // 给了不同的值按换人拒绝。
     let node = &preset.stages[stage - 1].nodes[index - 1];
     let fixed = !node.model.trim().is_empty();
     if fixed && (!seat.matches_model(node)
-        || seat.tier != node.tier.as_deref().unwrap_or("") || seat.fallback != node.fallback) {
+        || (!seat.tier.is_empty() && seat.tier != node.tier.as_deref().unwrap_or(""))
+        || (seat.fallback.is_some() && seat.fallback != node.fallback)) {
         return Err((2, format!(
             "{} 第 {stage} 阶段第 {index} 个位置在模式里写定了 {}/{}，不能换人",
             preset.name, node.agent, node.model
@@ -2789,8 +2842,16 @@ fn place_seat(
     let stages = section.seats.entry(wanted.to_string()).or_default();
     // 写盘前按预设形状补齐 null（fix-46-r1 R7），前面的阶段不再落盘为空数组。
     crate::orchestration::shape_seats_to_preset(stages, &preset);
-    if fixed && seat.thinking.is_empty() {
-        stages[stage - 1][index - 1] = None;
+    if fixed {
+        // 只存思考覆盖；思考留空即删掉这条覆盖，回到模式写定的值。
+        stages[stage - 1][index - 1] = (!seat.thinking.is_empty()).then(|| SeatChoice {
+            agent: node.agent.clone(),
+            provider: node.provider.clone(),
+            model: node.model.clone(),
+            thinking: seat.thinking.clone(),
+            origin: crate::orchestration::SEAT_ORIGIN_MANUAL.to_string(),
+            ..SeatChoice::default()
+        });
         return Ok(());
     }
     stages[stage - 1][index - 1] = Some(SeatChoice {
@@ -5573,6 +5634,35 @@ mod tests {
             .map(|node| node["focus"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(focuses, vec!["安全", "性能", "需求覆盖"]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn review_mode_follows_default_until_set_and_survives_default_changes() {
+        let root = fixture_root("review-mode");
+        write_fixture_store(&root);
+        let show = |root: &Path| parse_stdout(&run_config_acp(root, &["aicross", "config", "show", "--host", "claude"], &AcpOps::production()).1);
+        // 没写过：默认模式是经济模式，审用盲审模式。
+        let (code, _, stderr) = run_config_acp(&root, &["aicross", "config", "set-default-mode", "economy", "--host", "claude"], &AcpOps::production());
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(show(&root)["reviewMode"], "builtin-blind");
+        // 默认模式是评审模式时审跟着用它。
+        run_config_acp(&root, &["aicross", "config", "set-default-mode", "builtin-jury", "--host", "claude"], &AcpOps::production());
+        assert_eq!(show(&root)["reviewMode"], "builtin-jury");
+        // 单独设了审用的模式后，改默认模式不影响它。
+        let (code, stdout, stderr) = run_config_acp(&root, &["aicross", "config", "set-review-mode", "builtin-jury", "--host", "claude"], &AcpOps::production());
+        assert_eq!(code, 0, "{stderr}");
+        assert!(stderr.contains("已写入审用的模式"), "{stderr}");
+        assert_eq!(parse_stdout(&stdout)["reviewMode"], "builtin-jury");
+        run_config_acp(&root, &["aicross", "config", "set-default-mode", "builtin-arena", "--host", "claude"], &AcpOps::production());
+        let shown = show(&root);
+        assert_eq!(shown["defaultMode"], "builtin-arena");
+        assert_eq!(shown["reviewMode"], "builtin-jury");
+        // 未知模式退出 2，不写入。
+        let (code, _, stderr) = run_config_acp(&root, &["aicross", "config", "set-review-mode", "ghost", "--host", "claude"], &AcpOps::production());
+        assert_eq!(code, 2);
+        assert!(stderr.contains("模式不存在：ghost"), "{stderr}");
+        assert_eq!(show(&root)["reviewMode"], "builtin-jury");
         let _ = fs::remove_dir_all(root);
     }
 
