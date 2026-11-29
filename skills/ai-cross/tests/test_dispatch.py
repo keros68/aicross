@@ -941,6 +941,21 @@ class TestStartAndVerdict(DBase):
         self.assertIn("主 agent claude 没有配置", out)
         self.assertIn("默认审查顺序", out)                          # 引擎用不了，改按 manifest
 
+    def test_start_marks_review_mode_from_engine(self):
+        seat = {"role": "验证", "effective": {"agent": "pi", "provider": "zai", "model": "glm-5.3", "state": "可用"}}
+        config = {"defaultMode": "builtin-economy", "reviewMode": "builtin-jury", "modes": [
+            {"id": "builtin-economy", "name": "经济模式", "default": True, "stages": [[dict(seat, role="执行")]]},
+            {"id": "builtin-jury", "name": "评审模式", "stages": [[seat]]},
+            {"id": "builtin-blind", "name": "盲审模式", "stages": [[seat]]}]}
+        code, out, _ = self.start(engine=(config, None))
+        self.assertEqual(code, 0)
+        self.assertIn("经济模式（默认）：", out)
+        self.assertIn("评审模式（审用）：", out)
+        self.assertIn("盲审模式：", out)
+        same = dict(config, reviewMode="builtin-economy")
+        _, out, _ = self.start(engine=(same, None))
+        self.assertIn("经济模式（默认，审用）：", out)
+
     def test_engine_config_is_none_without_aicross_or_for_unknown_hosts(self):
         with mock.patch.object(dispatch, "find_aicross_exe", return_value=None):
             self.assertEqual(dispatch.engine_config("claude-code"), (None, None))

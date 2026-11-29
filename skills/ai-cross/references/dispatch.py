@@ -1490,12 +1490,15 @@ def cmd_start(args):
         if path and not shutil.which("aicross"):
             print(f"aicross 不在 PATH 上，后续命令请使用完整路径：{shlex.quote(path)}")
         default = config.get("defaultMode")
+        review = config.get("reviewMode")  # 旧版引擎没有
         print(f"走 aicross 引擎：已安装，宿主 {engine_host(args.host)} 有配置。不用盘点，也不看 manifest。")
         for mode in config.get("modes") or []:
-            if not _mode_has_seat(mode) and mode.get("id") != default:
+            if not _mode_has_seat(mode) and mode.get("id") not in (default, review):
                 continue
             seats = [seat_text(seat) for stage in mode.get("stages") or [] for seat in stage]
-            mark = "（默认）" if mode.get("id") == default or mode.get("default") else ""
+            marks = [word for word, hit in (("默认", mode.get("id") == default or mode.get("default")),
+                                            ("审用", review and mode.get("id") == review)) if hit]
+            mark = f"（{'，'.join(marks)}）" if marks else ""
             print(f"- {mode.get('name', mode.get('id'))}{mark}：{'；'.join(seats) or '没有位置'}")
         print(f"\n下一步：读 {ref}/channels.md「按窗口配置派发」照做。用户点名模型时先跑 aicross resources find <名字>。")
         return

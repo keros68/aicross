@@ -373,11 +373,11 @@ aicross 是 ai-cross 的桌面配套程序，安装包在 GitHub Release；入�
 
 ### 按窗口配置派发
 
-`aicross config show --host <主 agent>` 输出 JSON：`defaultMode` 是默认模式的 id，`modes[]` 每项有 `id`、`name`（如「盲审模式」）、`default`，`stages[][]` 是各阶段的位置，每个位置有 `role`（执行 / 验收 / 验证 …）和 `effective`（实际派给谁：`agent`、`provider`、`model`、`state`），没人选时 `unfilledReason` 写原因。
+`aicross config show --host <主 agent>` 输出 JSON：`defaultMode` 是默认模式的 id，`reviewMode` 是审用的模式 id（用户在开始页审卡里选的；旧版引擎没有这一项），`modes[]` 每项有 `id`、`name`（如「盲审模式」）、`default`，`stages[][]` 是各阶段的位置，每个位置有 `role`（执行 / 验收 / 验证 …）和 `effective`（实际派给谁：`agent`、`provider`、`model`、`state`），没人选时 `unfilledReason` 写原因。
 
 1. **选模式**：看用户要的是审还是干活。
-   - 审（盲审、第二意见、"让别家看看"）：默认模式是盲审模式或评审模式就用它，否则用盲审模式（`--preset blind`）。
-   - 干活：默认模式是共享、经济、擂台、蜂群模式之一就用它，否则用经济模式（`--preset economy`）。
+   - 审（盲审、第二意见、"让别家看看"）：用 `reviewMode`，它与 `defaultMode` 不同时加 `--preset <reviewMode>`。没有 `reviewMode` 时：默认模式是盲审模式或评审模式就用它，否则用盲审模式（`--preset blind`）。
+   - 干活：默认模式不是盲审、评审模式就用它（含自定义模式），否则用经济模式（`--preset economy`）。
    - 干活的任务只要回答、不要对方改文件（分析代码、查原因、对比方案、读文献）：加 `--read-only-task`。不加时，执行位置没有文件改动会记成 `no_changes`（「执行没有产物」），审查不再发出，整次派发以 `failed` 结束。会新建或修改文件的任务不加。
    - 用户这次点名了模式（"这次用擂台模式"），就加 `--preset <模式 id>`。
    - 用默认模式时不加 `--preset`，引擎自己读默认模式。
@@ -389,7 +389,7 @@ aicross 是 ai-cross 的桌面配套程序，安装包在 GitHub Release；入�
    - 能用的有多个：列出来（经哪个 agent、模型编号、状态）请用户挑一个，不替他选。
    - 一个都没有（退出 1）：这时才说资源库里没有；`related` 不空时列出名字相近的供用户改口；用户说装了，请他在 aicross 里重新探测。
    - 选定后只对这一次换人，不改 aicross 的配置：加 `--seat <阶段>.<位置>=<target>`，`target` 原样用 find 输出的；位置看 `config show` 里该模式的 `stages`，换被点名去做的那个角色的位置，可重复。开场那行写明对应关系，如「claude 5.5 → pi · opencode-go/claude-opus-5-5」，用户一眼能看出认没认错。
-   - 换模式就加 `--preset`。用户说"以后都这样"时，请他在窗口里改，或跑 `aicross config set-seat` / `set-default-mode`（写入前在对话里确认）。
+   - 换模式就加 `--preset`。用户说"以后都这样"时，请他在窗口里改，或跑 `aicross config set-seat` / `set-default-mode` / `set-review-mode`（写入前在对话里确认）。
 5. **任务类型与使用记录**：每次派发都带 `--kind <类型>`，按任务内容在 前端 `frontend` / 后端 `backend` / 文案 `writing` / 数据分析 `data` / 文档 `docs` / 其他 `other` 里选一个，拿不准写 `other`。引擎在派发结束时按类型记下执行位置的结果（一次通过、修正后通过、未通过、失败），给以后选人用。
    - 发之前跑 `aicross stats --kind <类型>`，看 `kinds[0]`：`ranked` 是这一类上样本够的模型按通过率排序（`passRate` 0–100），`tagged` 是用户标了擅长这一类的模型；模型写作 `agent:provider:model`，`usable` 为 false 的不考虑。
    - 执行位置的人选在 `ranked` 里，且有一个可用模型的 `passRate` 高出 20 以上；或人选不在 `tagged` 里而 `tagged` 里有可用模型：开场那行后加一句提示，如「前端任务里 pi · opencode-go/claude-opus-5-5 通过率 85%，当前人选 60%，要不要这次换它」。用户同意才加 `--seat` 换，只对这一次。两条都不满足就不提。
