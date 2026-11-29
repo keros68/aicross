@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { downloadProgressText, popoverStatus, triggerView, type AppUpdateModel } from '../app-update-view';
+import { downloadProgressText, popoverStatus, shortVersion, triggerView, type AppUpdateModel } from '../app-update-view';
 
 function baseModel(overrides: Partial<AppUpdateModel> = {}): AppUpdateModel {
   return {
@@ -87,5 +87,21 @@ describe('顶栏版本与更新入口（TASK-88）', () => {
     expect(downloadProgressText(250, 200)).toBe('下载中 100%');
     expect(downloadProgressText(50, null)).toBe('下载中…');
     expect(downloadProgressText(50, 0)).toBe('下载中…');
+  });
+});
+
+describe('显示用的版本号', () => {
+  it('修订号为 0 时省掉，其余原样', () => {
+    expect(shortVersion('2.0.0')).toBe('2.0');
+    expect(shortVersion('2.1.0')).toBe('2.1');
+    expect(shortVersion('2.0.1')).toBe('2.0.1');
+    expect(shortVersion('0.3.15')).toBe('0.3.15');
+    expect(shortVersion('2.10.0')).toBe('2.10');
+  });
+
+  it('顶栏与更新按钮用短版本号', () => {
+    const model: AppUpdateModel = { current: '2.0.0', available: null, checking: false, checked: false, checkError: '', progress: null, installError: '' };
+    expect(triggerView(model).label).toBe('v2.0');
+    expect(triggerView({ ...model, available: { version: '2.1.0', notes: '' } as never }).label).toBe('更新到 2.1');
   });
 });

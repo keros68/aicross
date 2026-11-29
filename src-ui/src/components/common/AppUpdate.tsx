@@ -4,7 +4,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { commands, isTauri, type AppUpdateAvailable } from '../../tauri';
-import { downloadProgressText, popoverStatus, triggerView } from './app-update-view';
+import { downloadProgressText, popoverStatus, triggerView, shortVersion } from './app-update-view';
 import { useDismiss } from './use-dismiss';
 
 export function AppUpdateButton() {
@@ -104,11 +104,11 @@ export function AppUpdateButton() {
       {open && (
         <div className="app-update-pop" role="dialog" aria-label="软件版本与更新">
           <div className="app-update-title">
-            当前版本 <span className="app-update-mono">{current || '未知'}</span>
+            当前版本 <span className="app-update-mono">{current ? shortVersion(current) : '未知'}</span>
           </div>
           {available !== null && (
             <div className="app-update-body">
-              可更新到 <span className="app-update-mono">{available.version}</span>。下载并校验后安装，安装时窗口会关闭，装完自动重新打开；数据目录不受影响。
+              可更新到 <span className="app-update-mono">{shortVersion(available.version)}</span>。下载并校验后安装，安装时窗口会关闭，装完自动重新打开；数据目录不受影响。
               {available.notes.trim() !== '' && <div className="update-notes">{available.notes}</div>}
             </div>
           )}

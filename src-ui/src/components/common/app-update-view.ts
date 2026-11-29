@@ -3,6 +3,12 @@
 
 import type { AppUpdateAvailable } from '../../tauri';
 
+/** 显示用的版本号：修订号为 0 时省掉（2.0.0 → 2.0），其余原样。安装包与更新比较仍用完整的三段版本。 */
+export function shortVersion(version: string): string {
+  const match = /^(\d+\.\d+)\.0$/.exec(version.trim());
+  return match ? match[1] : version.trim();
+}
+
 export interface AppUpdateModel {
   current: string;
   available: AppUpdateAvailable | null;
@@ -21,7 +27,7 @@ export interface TriggerView {
 }
 
 export function triggerView(model: AppUpdateModel): TriggerView {
-  const currentTitle = model.current !== '' ? `当前版本 ${model.current}` : '';
+  const currentTitle = model.current !== '' ? `当前版本 ${shortVersion(model.current)}` : '';
   if (model.progress !== null) {
     return {
       visible: true,
@@ -39,7 +45,7 @@ export function triggerView(model: AppUpdateModel): TriggerView {
     };
   }
   if (model.available !== null) {
-    const label = `更新到 ${model.available.version}`;
+    const label = `更新到 ${shortVersion(model.available.version)}`;
     return {
       visible: true,
       primary: true,
@@ -53,7 +59,7 @@ export function triggerView(model: AppUpdateModel): TriggerView {
   return {
     visible: true,
     primary: false,
-    label: `v${model.current}`,
+    label: `v${shortVersion(model.current)}`,
     title: '软件版本与更新',
   };
 }
