@@ -213,9 +213,8 @@ fn read_paths(host: &str, home: &Path, project: Option<&Path>) -> Vec<(String, P
         other if crate::hosts::extra_host(other).is_some() => {
             push(&mut paths, "global", extra_skill_path(other, home));
             if other == "agy" {
-                for directory in [".gemini/config/skills/ai-cross", ".agents/skills/ai-cross"] {
-                    push(&mut paths, "global", home.join(directory));
-                }
+                push(&mut paths, "global", home.join(".gemini").join("config").join("skills").join("ai-cross"));
+                push(&mut paths, "global", home.join(".agents").join("skills").join("ai-cross"));
             }
         }
         _ => {

@@ -97,7 +97,19 @@ pub(crate) fn install() -> Result<Value, String> {
 }
 
 fn dirs_home() -> Result<PathBuf, String> {
-    std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| "读不到 HOME".to_string())
+    dirs::home_dir().ok_or_else(|| "读不到用户目录".to_string())
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod non_macos_tests {
+    use super::*;
+
+    #[test]
+    fn status_is_not_needed_outside_macos() {
+        let value = status().unwrap();
+        assert_eq!(value["needed"], false);
+        assert!(value["linked"].is_null());
+    }
 }
 
 #[cfg(all(test, unix))]

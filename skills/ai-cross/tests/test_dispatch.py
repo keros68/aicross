@@ -1045,18 +1045,19 @@ class TestMacAndModelCompatibility(DBase):
         self.assertEqual(path.read_bytes(), "中文\r\nLF\n".encode("utf-8"))
 
     def test_engine_search_order_and_executable_requirement(self):
-        local = self.home / ".local/bin/aicross"
-        app = self.home / "Applications/aicross.app/Contents/MacOS/aicross"
+        local = self.home / ".local" / "bin" / "aicross"
+        app = self.home / "Applications" / "aicross.app" / "Contents" / "MacOS" / "aicross"
         for path in (local, app):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
-        app.chmod(0o755)
+        executable = {app}
         with mock.patch.object(dispatch.sys, "platform", "darwin"), \
-             mock.patch.dict(os.environ, {"HOME": str(self.home)}), \
+             mock.patch.dict(os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home)}), \
              mock.patch.object(dispatch.shutil, "which", return_value=None), \
-             mock.patch.object(Path, "is_file", lambda path: path in (local, app)):
+             mock.patch.object(Path, "is_file", lambda path: path in (local, app)), \
+             mock.patch.object(dispatch.os, "access", lambda path, mode: mode == os.X_OK and Path(path) in executable):
             self.assertEqual(dispatch.find_aicross_exe(), str(app))
-            local.chmod(0o755)
+            executable.add(local)
             self.assertEqual(dispatch.find_aicross_exe(), str(local))
             with mock.patch.object(dispatch.shutil, "which", return_value="/path/aicross"):
                 self.assertEqual(dispatch.find_aicross_exe(), "/path/aicross")
