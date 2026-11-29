@@ -31,7 +31,7 @@ export function runRowCells(item: Pick<RunListItem, 'presetName' | 'taskTitle'>)
 
 /** 空状态：没有 run 时显示。 */
 export function homeEmptyText(): string {
-  return '暂无派发记录';
+  return '暂无协作记录';
 }
 
 /** 失败（含派发前被拒）。 */

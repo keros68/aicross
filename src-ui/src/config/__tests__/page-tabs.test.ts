@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CONFIG_SECTIONS,
+  NAV_ITEMS,
+  navOf,
+  readConfigSection,
+  rememberTab,
   DEFAULT_PAGE_TAB,
   PAGE_TABS,
   PAGE_TAB_STORAGE_KEY,
@@ -23,9 +28,25 @@ const throwing = {
 };
 
 describe('页签', () => {
-  it('依次是开始、资源、skill、模式、派发记录，首次打开进开始', () => {
-    expect(PAGE_TABS.map((tab) => tab.label)).toEqual(['开始', '资源', 'skill', '模式', '派发记录']);
+  it('顶栏是开始、协作记录、配置，配置下是本机模型、skill、模式，首次打开进开始', () => {
+    expect(NAV_ITEMS.map((item) => item.label)).toEqual(['开始', '协作记录', '配置']);
+    expect(CONFIG_SECTIONS.map((item) => item.label)).toEqual(['本机模型', 'skill', '模式']);
+    expect(PAGE_TABS.map((tab) => tab.label)).toEqual(['开始', '本机模型', 'skill', '模式', '协作记录']);
     expect(DEFAULT_PAGE_TAB).toBe('start');
+    expect(navOf('skill')).toBe('config');
+    expect(navOf('runs')).toBe('runs');
+  });
+
+  it('点配置回到上次看的配置页，没看过进模式页', () => {
+    const storage = memoryStorage();
+    expect(readConfigSection(storage)).toBe('modes');
+    rememberTab(storage, 'resources');
+    expect(readConfigSection(storage)).toBe('resources');
+    rememberTab(storage, 'runs');
+    expect(readConfigSection(storage)).toBe('resources');
+    expect(readPageTab(storage)).toBe('runs');
+    expect(readConfigSection(throwing)).toBe('modes');
+    expect(() => rememberTab(throwing, 'skill')).not.toThrow();
   });
 
   it('写入后读回同一页签', () => {
@@ -44,7 +65,7 @@ describe('页签', () => {
     expect(readPageTab(memoryStorage({ [PAGE_TAB_STORAGE_KEY]: 'resources' }))).toBe('resources');
   });
 
-  it('各页都常驻（派发记录只在可见时轮询）', () => {
+  it('各页都常驻', () => {
     expect(keepsMounted('start')).toBe(true);
     expect(keepsMounted('resources')).toBe(true);
     expect(keepsMounted('modes')).toBe(true);

@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
+  cardExample,
   invokeText,
+  reviewChoices,
+  workChoices,
   needsSkillInstall,
   reviewMode,
   seatLines,
   setupHint,
   setupState,
-  usageExamples,
   workMode,
   workerAgents,
   workerText,
@@ -84,8 +86,28 @@ describe('审与干活各用哪个模式', () => {
   it('不合适时审用盲审模式、干活用经济模式', () => {
     expect(reviewMode(MODES, 'builtin-economy')?.id).toBe('builtin-blind');
     expect(workMode(MODES, 'builtin-blind')?.id).toBe('builtin-economy');
-    expect(workMode(MODES, 'custom-1')?.id).toBe('builtin-economy');
     expect(reviewMode(MODES, '')?.id).toBe('builtin-blind');
+  });
+
+  it('引擎给了审用的模式就用它，不再看默认模式', () => {
+    expect(reviewMode(MODES, 'builtin-economy', 'builtin-jury')?.id).toBe('builtin-jury');
+    expect(reviewMode(MODES, 'builtin-jury', 'builtin-blind')?.id).toBe('builtin-blind');
+    expect(reviewMode(MODES, 'builtin-jury', 'gone')?.id).toBe('builtin-jury');
+  });
+
+  it('默认模式是自定义模式时干活用它', () => {
+    const custom: ModeEntry = { ...mode('user-1', '自定义模式 · 一', []), builtin: false };
+    expect(workMode([...MODES, custom], 'user-1')?.id).toBe('user-1');
+  });
+
+  it('审卡可选盲审、评审与自定义，干活卡可选其余内置与自定义', () => {
+    const custom: ModeEntry = { ...mode('user-1', '自定义模式 · 一', []), builtin: false };
+    const all = [...MODES, custom];
+    expect(reviewChoices(all).map((item) => item.id)).toEqual(
+      all.filter((item) => ['builtin-blind', 'builtin-jury', 'user-1'].includes(item.id)).map((item) => item.id),
+    );
+    expect(workChoices(all).some((item) => item.id === 'builtin-blind' || item.id === 'builtin-jury')).toBe(false);
+    expect(workChoices(all).some((item) => item.id === 'user-1')).toBe(true);
   });
 
   it('模式不存在时为 null', () => {
@@ -169,10 +191,14 @@ describe('示例输入', () => {
     expect(invokeText('other', undefined)).toBe('/ai-cross');
   });
 
-  it('审与干活两条，带调用写法', () => {
-    const examples = usageExamples('/ai-cross');
-    expect(examples.map((example) => example.label)).toEqual(['审', '干活']);
-    expect(examples.every((example) => example.text.startsWith('/ai-cross '))).toBe(true);
+  it('示例输入：模式已写入短命令时用短命令，否则用调用写法', () => {
+    const written = { mode: 'builtin-blind', modeName: '盲审模式', argForm: '', suggestedName: 'ax-blind',
+      command: { name: 'ax-blind', mode: 'builtin-blind', modeName: '盲审模式', note: '', path: '', state: '已写入', trigger: '/ax-blind' } };
+    expect(cardExample('review', 'builtin-blind', '/ai-cross', [written])).toBe('/ax-blind 审一下 main.py');
+    expect(cardExample('review', 'builtin-jury', '/ai-cross', [written])).toBe('/ai-cross 让别家审一下 main.py');
+    const absent = { ...written, command: { ...written.command, state: '未写入' } };
+    expect(cardExample('review', 'builtin-blind', '/ai-cross', [absent])).toBe('/ai-cross 让别家审一下 main.py');
+    expect(cardExample('work', 'builtin-economy', '$ai-cross', undefined)).toBe('$ai-cross 写一个读取 CSV 的函数，做完让别家验收');
   });
 });
 

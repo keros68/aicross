@@ -3,7 +3,8 @@
 aicross 是多厂商 agent 的派发引擎与结果查看器。说话的地方是宿主（Claude Code、
 Codex、Kimi 等装了 ai-cross skill 的对话窗）：模型提议派发、用户同意，aicross
 拉起各家 CLI、隔离盲审、核对真身、留痕，并把各路结果并排交给用户裁决。窗口
-有五页：开始、资源、skill、模式、派发记录；派发记录里点一条进查看页。装了
+顶栏三项：开始、协作记录、配置；配置下分本机模型、skill、模式三页，协作记录里点一条进查看页。
+快捷键 Ctrl+1–3（macOS 为 ⌘1–3）切换这三项，Ctrl+R 刷新，Ctrl+, 打开派发设置。装了
 aicross 时，ai-cross skill（1.23.0 起）按窗口里设的默认模式与人选派发。
 
 ## 安装
@@ -18,8 +19,9 @@ Windows 用 `aicross_0.2.0_x64-setup.exe` 或 `aicross_0.2.0_x64_zh-CN.msi`，
 macOS（Apple Silicon）目前没有公开发布的安装包，需在本机运行 `scripts/build-macos.sh`
 自行打包，得到 `.dmg`。安装包没有 Apple 开发者签名，也没有公证：把 aicross 拖进
 「应用程序」后，第一次打开会被系统拦下，到「系统设置 › 隐私与安全性」，在页面下方
-点「仍要打开」，之后可正常打开。macOS 的安装不改 PATH；要在终端用 `aicross` 命令，
-执行一次（目标目录须已在 PATH 上，没有 `/usr/local/bin` 时先创建）：
+点「仍要打开」，之后可正常打开。macOS 的安装不改 PATH；开始页「一键配好」或命令行一项的
+「接入」会把 `~/.local/bin/aicross` 链接到程序，宿主里的 ai-cross skill 也会查这个位置。
+`~/.local/bin` 不在 PATH 上时，终端里用完整路径，或自行链接到 PATH 上的目录：
 
 ```bash
 ln -s /Applications/aicross.app/Contents/MacOS/aicross /usr/local/bin/aicross
@@ -108,7 +110,7 @@ claude 的 `fable` / `opus` / `sonnet` / `haiku` 是别名，真身记在
 
 按名字找模型：`aicross resources find claude 5.5` 在所有 agent 下找，不只看名字相同的 agent；同一个模型可能经 pi、Antigravity 等几个 agent 都能用。结果列出每个模型经哪个 agent 用、当前状态，以及可直接交给 `aicross dispatch --seat` 的目标；对上多个时由用户挑。skill 在用户点名模型时先跑它，再说有没有。
 
-agent 装在 PATH 以外的目录时探测不到，资源页写明「没找到 <命令>」。在该 agent 的卡片或「未安装」行点「指定路径」，填可执行文件的完整路径，保存后重新探测；探测、测试、派发都先用这个路径。命令行：`aicross resources set-path <agent> [<路径>]`，不给路径即清除。以前探测到过、这次没找到的 agent 不折叠进「未安装」，留在主列表里显示原因。
+agent 装在 PATH 以外的目录时探测不到，本机模型页写明「没找到 <命令>」。在该 agent 的卡片或「未安装」行点「指定路径」，填可执行文件的完整路径，保存后重新探测；探测、测试、派发都先用这个路径。命令行：`aicross resources set-path <agent> [<路径>]`，不给路径即清除。以前探测到过、这次没找到的 agent 不折叠进「未安装」，留在主列表里显示原因。
 
 ## 使用记录与用途标注
 
@@ -118,7 +120,7 @@ agent 装在 PATH 以外的目录时探测不到，资源页写明「没找到 <
 
 `aicross stats [--kind <类型>]` 汇总：每个模型按类型的次数、各结果数与采纳数；有验收结论的次数满 5 次才给通过率。`ranked` 是这一类上样本够的模型按通过率排序，`tagged` 是标了擅长这一类的模型。skill 派发前读它：人选的通过率比另一个可用模型低 20 个百分点以上，或人选没标这一类而有可用模型标了，在对话里提一句，用户同意才只对这一次换人。配置不会因记录自动改动。
 
-用途标注：资源页模型行的「标注用途」，或 `aicross resources note <agent>:<provider>:<model> --tags 前端,文案 --note 审美好`；不给选项时显示当前值，`--tags ""`、`--note ""` 清空。标注存在 `~/.aicross/model-notes.json`，重新探测不影响它。
+用途标注：本机模型页模型行的「标注用途」，或 `aicross resources note <agent>:<provider>:<model> --tags 前端,文案 --note 审美好`；不给选项时显示当前值，`--tags ""`、`--note ""` 清空。标注存在 `~/.aicross/model-notes.json`，重新探测不影响它。
 
 ## 模式
 
@@ -146,24 +148,30 @@ agent 装在 PATH 以外的目录时探测不到，资源页写明「没找到 <
 
 ## 开始
 
-第一次打开窗口进这一页，四块：
+第一次打开窗口进这一页。上面一张卡看配好没有，下面审与干活两张卡并排，再下面是最近三条协作记录。
 
-1. **主 agent**：你和 AI 对话的软件，ai-cross skill 装在这里。「探测」一次同时找出
-   主 agent 与副 agent；探测后在这里选在哪个软件里用，并看 skill 装没装、要不要升级。
-2. **副 agent**：被派去干活、审查的各家，每家写可用与未验证的模型数，以及含哪几家的
-   模型（如「含 GLM、Claude、DeepSeek」）。同一家的模型可能经几个 agent 都能用，比如
-   pi 里也有 Claude。当前主 agent 也能被派时标「当前主 agent」。「详情」进资源页。
-3. **配好**：「一键配好」把 ai-cross skill 装到全局，并按推荐填好各模式空着的位置
-   （手选的不动）。随后列出审与干活各用哪个模式、每个位置派给谁；还有位置没选到人
-   时说明原因，并给「去验证」「手选人选」；「改人选」进模式页。
-4. **怎么用**：回到主 agent 里输入的两条示例，可复制。
+- **上面的卡**：「探测」一次同时找出主 agent 与副 agent；有多个主 agent 时在这里选在哪个
+  软件里用。下面一行是 ai-cross skill 的状态（装没装、要不要升级）、副 agent 与可用模型数
+  （点开进本机模型页），macOS 安装版还有命令行是否已接入。「一键配好」依次：把 ai-cross
+  skill 装到全局、写入各模式的短命令（如 `/ax-blind`，名字被占用的跳过）、macOS 上把
+  `~/.local/bin/aicross` 链接到程序（安装包不改 PATH，宿主里的 skill 靠它找到引擎）、按推荐
+  填好各模式空着的位置（手选的不动）。做了哪些逐条列在卡里；还有位置没选到人时说明原因，
+  模型没验证时给「去验证」。
+- **审卡、干活卡**：卡头下拉换这次用的模式，审可选盲审、评审与自定义模式，干活可选共享、
+  经济、擂台、蜂群与自定义模式；能调人数的模式在卡头加减。每个位置一行，直接换模型、调
+  思考强度，选完即保存；备选与写入方式在模式页设。底部是回到主 agent 里输入的示例，该模式
+  写入了短命令就用短命令，可复制。
+- **审用的模式与默认模式分开存**：干活卡改的是默认模式（`aicross dispatch` 不带
+  `--preset` 时用它）；审卡改的是审用的模式，命令行 `aicross config set-review-mode <模式>
+  [--host <主 agent>]`。没单独设过时，默认模式是盲审或评审就用它，否则用盲审模式。模式页在
+  审用的模式卡上标「审时使用」。
 
 ### 主 agent
 
 Claude Code、Codex、Kimi Code、pi agent 之外，OpenCode、Gemini CLI、Antigravity、
 Hermes Agent、ZCode、CodeBuddy、WorkBuddy、Qoder、Qoder CN 也可当主 agent：「探测」时
 按配置目录或命令是否存在发现，记在资源库的 `extraHosts`。它们只是说话的地方，派发
-仍由资源页里的 agent 承担；skill 只装全局，没有短命令，示例输入用「用 ai-cross …」
+仍由本机模型页里的 agent 承担；skill 只装全局，没有短命令，示例输入用「用 ai-cross …」
 （Hermes、Qoder 用 `/ai-cross`）。除 Gemini CLI（Google）外，这些软件能换用不同厂商的
 模型，厂商在模式页设定后推荐才能避开同厂商。
 
@@ -195,11 +203,12 @@ Hermes Agent、ZCode、CodeBuddy、WorkBuddy、Qoder、Qoder CN 也可当主 age
 自动更新，更早的版本需手动安装一次新版。发布时 Windows 用 `scripts/build-release.ps1`、
 macOS 用 `scripts/build-macos.sh` 打包签名并生成 `latest.json`，与安装包一起上传。
 
-## 派发记录
+## 协作记录
 
 最近 50 条派发，按更新时间倒序，每条给
 模式名、任务名、状态和开始时间。点一条进入查看页；没有任何派发时提示从宿主
-派发或运行 `aicross dispatch`。窗口可见时列表每 5 秒刷新一次，不可见时暂停。
+派发或运行 `aicross dispatch`。窗口可见时列表每 5 秒刷新一次，不可见时暂停；顶栏
+「协作记录」上显示进行中的条数。
 
 ## 查看页
 
@@ -207,7 +216,7 @@ macOS 用 `scripts/build-macos.sh` 打包签名并生成 `latest.json`，与安�
 对话里说，由 skill 调命令行。
 
 打开方式：`aicross open <run_id>`（run id 在派发响应与 `status` 的输出里，也
-可以从派发记录点进去）。窗口没开时另起窗口进程并直接进入该页，命令随即返回；窗口
+可以从协作记录点进去）。窗口没开时另起窗口进程并直接进入该页，命令随即返回；窗口
 已开时切到该页。打开动作只读，不派发、不改文件。run 运行中时页面每 2 秒自动
 刷新，结束后停止；首次读取不到 run 文件时页面显示「找不到这次派发」。Esc 或
 「关闭」退出查看页；Esc 只关最上层。
@@ -291,14 +300,14 @@ aicross 在项目里只建一个目录 `.aicross/`：
 | 用户对一次派发逐件的选择 | 裁决（改 / 不改 / 以后不再报） | `裁决.md`、`aicross adopt --verdict-file` |
 | 派发时给的任务分类 | 任务类型（前端 / 后端 / 文案 / 数据分析 / 文档 / 其他） | `--kind`、`aicross stats` |
 | 执行位置的派发结果 | 一次通过 / 修正后通过 / 未通过 / 失败 / 无验收 / 结论不明 | `aicross stats`、本手册 |
-| 汇总的派发结果 | 使用记录（资源页写作「记录：」） | 资源页、`aicross stats` |
-| 用户给模型标的擅长类型与备注 | 用途标注（资源页写作「擅长：」，按钮「标注用途」） | 资源页、`aicross resources note` |
+| 汇总的派发结果 | 使用记录（本机模型页写作「记录：」） | 本机模型页、`aicross stats` |
+| 用户给模型标的擅长类型与备注 | 用途标注（本机模型页写作「擅长：」，按钮「标注用途」） | 本机模型页、`aicross resources note` |
 | 派发结果查看页 | 查看页（命令 `aicross open`） | 本手册、`docs/CONSOLE-CHANNEL.md` |
 | 再派一次 | 重派 | 宿主对话 |
 | 中途停止 | 叫停（命令 `aicross cancel`） | 宿主对话、本手册 |
 | 崩溃后核对与恢复 | 核对 / 回滚（命令 `aicross recover [--rollback]`） | 本手册、`docs/CONSOLE-CHANNEL.md` |
 | 把资源纳入清单 | 接入（动作成对：接入 ↔ 移除） | `aicross resources` |
-| 用户给 agent 填的可执行文件位置 | 指定路径（动作成对：指定路径 ↔ 清除） | 资源页、`aicross resources set-path` |
+| 用户给 agent 填的可执行文件位置 | 指定路径（动作成对：指定路径 ↔ 清除） | 本机模型页、`aicross resources set-path` |
 | 核对模型真身 | 验证（状态：未验证 / 已验证 / 验证失败 / 冒烟超时 / 原生） | 资源输出、首次派发 |
 | 执行后跑验证命令不通过 | 验证命令未通过（与真身「验证失败」分开） | 查看页状态 |
 | 修正轮自动回退并恢复改动后核对测试 | 红绿核对（结果：测试已钉住 / 测试未钉住） | 查看页卡片 |

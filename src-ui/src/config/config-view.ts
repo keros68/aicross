@@ -427,7 +427,7 @@ export function missingModelsText(count: number): string {
 }
 
 export const DETECT_STALE_MS = 7 * 24 * 60 * 60 * 1000;
-export const DETECT_STALE_HINT = '资源超过 7 天未探测';
+export const DETECT_STALE_HINT = '本机模型超过 7 天未探测';
 
 /** 页头「重新探测」左侧的上次探测时间（fix-49-r3）：当天只显示时分，当年显示
  *  月-日 时分，更早带年份；超过 7 天 stale 为 true。缺字段或 null 为「尚未探测」；

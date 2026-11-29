@@ -62,9 +62,20 @@ export interface TextField {
 
 export type SettingsField = SegmentedField | NumberField | BoolField | TextField;
 
-export const SETTINGS_SECTIONS: ReadonlyArray<{ title: string; fields: ReadonlyArray<SettingsField> }> = [
+/** 常用一组默认展开；上限与超时（advanced）默认收起，在对话框里点「上限与超时」展开。 */
+export const SETTINGS_SECTIONS: ReadonlyArray<{ title: string; advanced?: boolean; fields: ReadonlyArray<SettingsField> }> = [
+  {
+    title: '常用',
+    fields: [
+      { kind: 'bool', key: 'redact', label: '派发内容脱敏', hint: '发送前把密钥、令牌等常见形态替换为占位符' },
+      { kind: 'bool', key: 'writeProjectDispatch', label: '协作记录写进项目目录', hint: '不勾时只写 aicross 的数据目录' },
+      { kind: 'text', key: 'validationCommand', label: '验证命令', hint: '可写执行位置跑完后在项目里运行的命令；留空不验证' },
+      { kind: 'bool', key: 'acpEnabled', label: 'ACP 续聊', hint: '开启后保存时联网安装适配器；装不上的派发回退一次性 CLI' },
+    ],
+  },
   {
     title: '上限',
+    advanced: true,
     fields: [
       { kind: 'segmented', key: 'concurrency', label: '并发上限', hint: '同一阶段同时运行的位置数', choices: [1, 2, 3] },
       { kind: 'segmented', key: 'consoleRunLimit', label: '同时派发上限', hint: '同时进行的派发次数，到顶后新的派发被拒绝', choices: [1, 2, 3] },
@@ -75,19 +86,11 @@ export const SETTINGS_SECTIONS: ReadonlyArray<{ title: string; fields: ReadonlyA
   },
   {
     title: '超时',
+    advanced: true,
     fields: [
       { kind: 'number', key: 'timeoutSecs', label: '只读位置超时', hint: '只读与盲审位置的总时长', min: 1 / 60, max: 60, unit: '分钟', scale: 60, integer: false },
       { kind: 'number', key: 'execTimeoutSecs', label: '可写位置超时', hint: '可写位置的总时长', min: 1 / 60, max: 60, unit: '分钟', scale: 60, integer: false },
       { kind: 'number', key: 'idleTimeoutSecs', label: '连续无输出超时', hint: '连续没有输出到这个时长按超时结束', min: 1 / 60, max: 60, unit: '分钟', scale: 60, integer: false },
-    ],
-  },
-  {
-    title: '其它',
-    fields: [
-      { kind: 'bool', key: 'redact', label: '派发内容脱敏', hint: '发送前把密钥、令牌等常见形态替换为占位符' },
-      { kind: 'bool', key: 'writeProjectDispatch', label: '派发记录写进项目目录', hint: '不勾时只写 aicross 的数据目录' },
-      { kind: 'text', key: 'validationCommand', label: '验证命令', hint: '可写执行位置跑完后在项目里运行的命令；留空不验证' },
-      { kind: 'bool', key: 'acpEnabled', label: 'ACP 续聊', hint: '开启后保存时联网安装适配器；装不上的派发回退一次性 CLI' },
     ],
   },
 ];

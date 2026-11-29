@@ -58,9 +58,9 @@ describe('派发记录表格的文案', () => {
   });
 });
 
-describe('派发记录空状态', () => {
+describe('协作记录空状态', () => {
   it('没有 run 时写事实', () => {
-    expect(homeEmptyText()).toBe('暂无派发记录');
+    expect(homeEmptyText()).toBe('暂无协作记录');
   });
 });
 

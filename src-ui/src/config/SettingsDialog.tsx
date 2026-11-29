@@ -1,5 +1,5 @@
 // SettingsDialog.tsx — 顶栏「设置」打开的派发设置对话框（TASK-89）：读 dispatch_settings，
-// 一页改完并发上限、超时（按分钟）、修正轮、脱敏、验证命令与 ACP。改动收进草稿，
+// 常用一组（脱敏、记录位置、验证命令、ACP）在上，上限与超时默认收起。改动收进草稿，
 // 点「保存」一次写入（dispatch_save，与 aicross config set 同一实现体）。开启 ACP 时
 // 缺的适配器在后台安装，保存不等它；装完经 acp-install-finished 事件刷新状态与说明。
 // 底部注明设置文件路径。
@@ -31,6 +31,7 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
   // 保存返回的说明（夹取、ACP 安装结果）；有关闭按钮，不拦着继续改。
   const [note, setNote] = useState('');
   const [acpInstalling, setAcpInstalling] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const cancelRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
@@ -92,6 +93,8 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
     : null;
   const changes = changedCount(patch);
   const invalid = patch === null;
+  const advancedKeys = new Set(SETTINGS_SECTIONS.filter((section) => section.advanced).flatMap((section) => section.fields.map((field) => field.key as string)));
+  const advancedChanges = patch === null ? 0 : Object.keys(patch).filter((key) => advancedKeys.has(key)).length;
 
   const save = async () => {
     if (patch === null || changes === 0 || settings === null) return;
@@ -112,6 +115,26 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
     setSaving(false);
   };
 
+  const renderSection = (section: (typeof SETTINGS_SECTIONS)[number]) => load.state === 'ready' && (
+    <div key={section.title} className="settings-section">
+      <div className="settings-section-title">{section.title}</div>
+      {section.fields.map((field) => (
+        <SettingsRow
+          key={field.key}
+          field={field}
+          draft={load.draft}
+          disabled={saving}
+          onChange={setDraftValue}
+        />
+      ))}
+      {section.fields.some((field) => field.key === 'acpEnabled') && (acpInstalling || acpStatusText(load.view.acp) !== '') && (
+        <p className="cfg-dim settings-acp">
+          {acpInstalling ? '适配器：后台安装中，可关闭本窗口' : acpStatusText(load.view.acp)}
+        </p>
+      )}
+    </div>
+  );
+
   return (
     <div className="dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <div className="dialog settings-dialog" role="dialog" aria-modal="true" aria-label="派发设置">
@@ -121,25 +144,19 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
           {load.state === 'error' && <p className="cfg-error">{load.message}</p>}
           {load.state === 'ready' && (
             <>
-              {SETTINGS_SECTIONS.map((section) => (
-                <div key={section.title} className="settings-section">
-                  <div className="settings-section-title">{section.title}</div>
-                  {section.fields.map((field) => (
-                    <SettingsRow
-                      key={field.key}
-                      field={field}
-                      draft={load.draft}
-                      disabled={saving}
-                      onChange={setDraftValue}
-                    />
-                  ))}
-                  {section.fields.some((field) => field.key === 'acpEnabled') && (acpInstalling || acpStatusText(load.view.acp) !== '') && (
-                    <p className="cfg-dim settings-acp">
-                      {acpInstalling ? '适配器：后台安装中，可关闭本窗口' : acpStatusText(load.view.acp)}
-                    </p>
-                  )}
-                </div>
-              ))}
+              {SETTINGS_SECTIONS.filter((section) => !section.advanced).map((section) => renderSection(section))}
+              <button
+                type="button"
+                className="settings-more"
+                aria-expanded={showAdvanced}
+                onClick={() => setShowAdvanced((open) => !open)}
+              >
+                <Icon name={showAdvanced ? 'chevron-up' : 'chevron-down'} size={14} />
+                上限与超时
+                {advancedChanges > 0 && <span className="pill warn">已改 {advancedChanges} 项</span>}
+                {invalid && !showAdvanced && <span className="pill alert">有输入不合法</span>}
+              </button>
+              {showAdvanced && SETTINGS_SECTIONS.filter((section) => section.advanced).map((section) => renderSection(section))}
               <p className="cfg-dim settings-path" title={load.view.path}>设置文件 {load.view.path}</p>
             </>
           )}

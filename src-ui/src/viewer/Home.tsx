@@ -1,9 +1,9 @@
-// Home.tsx — 「派发记录」页（TASK-40；fix-49、fix-51-r1 改为工具行分段筛选 + 数字条 + 白卡表格：
-// 时间 / 模式 / 任务 / 状态）。点一行进入查看页，查看页「返回」回到这里。数据经 list_runs 只读 run 摘要，
-// 不派发、不改文件。
+// Home.tsx — 「协作记录」页（TASK-40；fix-49、fix-51-r1 改为工具行分段筛选 + 数字条 + 白卡表格：
+// 时间 / 模式 / 任务 / 状态）。点一行进入查看页，查看页「返回」回到这里。列表由外壳读取并轮询
+// （use-run-list.ts），这里只显示；不派发、不改文件。
 
 import { useEffect, useState } from 'react';
-import { commands, type RunListItem } from '../tauri';
+import type { RunList } from './use-run-list';
 import { runStatusLabel, runStatusTone } from './run-view';
 import {
   RUN_FILTERS,
@@ -21,8 +21,9 @@ import { StatCards } from '../components/common/StatCards';
 import './Home.css';
 
 interface Props {
-  /** 导航切到「派发记录」时为 true；常驻不卸载，只在可见时读取与轮询（TASK-58）。 */
+  /** 导航切到「协作记录」时为 true；切到时立即重读一次。 */
   active: boolean;
+  list: RunList;
   /** 顶栏「刷新」的计数，变化时立即重读。 */
   refreshKey: number;
   /** 刷新触发的读取结束后回报（key 为本次 refreshKey），顶栏据此停止转圈。 */
@@ -30,45 +31,16 @@ interface Props {
   onOpenRun: (runId: string) => void;
 }
 
-export function Home({ active, refreshKey, onRefreshDone, onOpenRun }: Props) {
-  const [runs, setRuns] = useState<RunListItem[] | null>(null);
-  const [error, setError] = useState('');
+export function Home({ active, list, refreshKey, onRefreshDone, onOpenRun }: Props) {
+  const { runs, error, reload } = list;
   const [filter, setFilter] = useState<RunFilter>('all');
 
   useEffect(() => {
     if (!active) return;
     let cancelled = false;
-    const load = () => commands.listRuns()
-      .then((items) => {
-        if (cancelled) return true;
-        setRuns(items);
-        setError('');
-        return true;
-      })
-      .catch((err) => {
-        if (cancelled) return false;
-        // 读不出来保留旧数据继续重试；从未成功过才显示空状态文案。
-        setRuns((current) => current ?? []);
-        setError(String(err));
-        return false;
-      });
-    void load().then((ok) => { if (refreshKey > 0) onRefreshDone(refreshKey, ok); });
-    // 派发在宿主里发生，窗口可见时每 5 秒刷一次；不可见（最小化、被系统
-    // 判定遮蔽）时暂停，恢复可见立即刷一次（fix-40-r1 R1-10）。终态 run
-    // 不变，代价是一次目录读取。
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void load();
-    }, 5000);
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') void load();
-    };
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-    };
-  }, [active, refreshKey, onRefreshDone]);
+    void reload().then((ok) => { if (!cancelled && refreshKey > 0) onRefreshDone(refreshKey, ok); });
+    return () => { cancelled = true; };
+  }, [active, refreshKey, onRefreshDone, reload]);
 
   const items = runs ?? [];
   const shown = filterRuns(items, filter);

@@ -1158,39 +1158,34 @@ button.card-toggle-inner:hover {
   user-select: text;
 }
 
-/* ── 开始页（TASK-63）：三张步骤卡，序号圆点 + 标题；配好后序号换成对勾。 ── */
+/* ── 开始页：上面就绪卡，下面审与干活两张卡并排（窄时上下排），再下面最近记录。 ── */
 
 .start-body {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  max-width: 760px;
+  gap: 14px;
+  max-width: 1080px;
   width: 100%;
   margin: 0 auto;
-}
-
-.start-num {
-  width: 28px;
-  height: 28px;
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 50%;
-  background: var(--bg-control);
-  color: var(--text-2);
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.start-num.done {
-  background: var(--accent);
-  color: var(--on-accent);
 }
 
 .start-head-text {
   flex: 1;
   min-width: 0;
+}
+
+.start-hero-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-panel));
+  border-color: color-mix(in srgb, var(--accent) 25%, var(--border));
+}
+
+.start-hero-title {
+  font-size: 17px;
+  font-weight: 600;
 }
 
 .start-label {
@@ -1200,8 +1195,7 @@ button.card-toggle-inner:hover {
   color: var(--text-3);
 }
 
-.start-host-row,
-.start-skill-row {
+.start-host-row {
   flex-wrap: wrap;
 }
 
@@ -1213,56 +1207,31 @@ button.card-toggle-inner:hover {
   font-size: 14px;
 }
 
-.start-mode-row {
-  align-items: flex-start;
-}
-
-.start-mode-row .start-label {
-  padding-top: 2px;
-}
-
-.start-mode-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.start-mode-name {
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.start-seats {
-  display: flex;
+.card-row.start-status-row {
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 10px 24px;
 }
 
-.start-seat {
+.start-status {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  max-width: 100%;
-  min-height: 26px;
-  padding: 0 10px;
-  border-radius: var(--radius-pill);
-  background: var(--bg-control);
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.start-status-label {
   font-size: 13px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.start-seat.alert {
-  background: transparent;
-  border: 1px dashed var(--red);
-  color: var(--red);
-}
-
-.start-seat-role {
   color: var(--text-3);
+}
+
+.start-status-link {
+  border: none;
+  font: inherit;
+  cursor: pointer;
+}
+
+.start-status-link:hover {
+  color: var(--text-1);
 }
 
 .card-row.start-notes {
@@ -1270,16 +1239,6 @@ button.card-toggle-inner:hover {
   align-items: stretch;
   gap: 8px;
   text-align: left;
-}
-
-/* 副 agent 一行：含哪几家的说明可能较长，在名称右侧那一栏内换行显示全，不截断。 */
-.start-worker-row .card-sub {
-  flex: 0 1 auto;
-  min-width: 0;
-  white-space: normal;
-  overflow: visible;
-  text-overflow: clip;
-  line-height: 1.6;
 }
 
 .start-note {
@@ -1296,9 +1255,48 @@ button.card-toggle-inner:hover {
   gap: 8px;
 }
 
-.start-example-label {
-  min-width: 44px;
-  justify-content: center;
+.start-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  align-items: stretch;
+}
+
+@media (max-width: 960px) {
+  .start-cards {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.start-card {
+  display: flex;
+  flex-direction: column;
+  border-top: 3px solid var(--tone, var(--border));
+}
+
+.start-card-title-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.start-mode-select {
+  max-width: 200px;
+}
+
+.start-card-guide {
+  white-space: normal;
+  line-height: 1.5;
+}
+
+.start-card-spacer {
+  flex: 1;
+}
+
+.card-row.start-card-foot {
+  gap: 8px;
+  background: var(--bg-subtle);
 }
 
 .start-example-text {
@@ -1309,6 +1307,66 @@ button.card-toggle-inner:hover {
   white-space: nowrap;
   font-size: 13px;
   user-select: text;
+}
+
+/* 卡片里的位置行：角色在左，模型与思考在右；窄时控件换到下一行。 */
+.seat-row.compact {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.seat-row.compact .seat-row-main {
+  flex: 0 0 auto;
+  min-width: 92px;
+}
+
+.seat-row.compact .seat-row-controls {
+  flex: 1 1 240px;
+  justify-content: flex-end;
+}
+
+.seat-row.compact .seat-row-controls .picker {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.seat-row.compact .seat-row-thinking {
+  flex-shrink: 0;
+}
+
+.start-recent-row {
+  width: 100%;
+  border: none;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  gap: 12px;
+}
+
+.start-recent-row:hover {
+  background: var(--bg-subtle);
+}
+
+.start-recent-row .home-mode {
+  flex: 0 0 140px;
+  overflow: hidden;
+}
+
+.start-recent-task {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.start-recent-time {
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
 }
 
 /* 模型用途标注（TASK-69）：任务类型勾选与备注一行，放不下时换行。 */
@@ -1330,4 +1388,28 @@ button.card-toggle-inner:hover {
   gap: 4px;
   font-size: 13px;
   color: var(--text-1);
+}
+
+/* 设置对话框「上限与超时」展开按钮。 */
+.settings-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  margin: 4px 0;
+  padding: 4px 0;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.settings-more:hover {
+  color: var(--text-1);
+}
+
+.seat-row.compact .picker-trigger {
+  width: 100%;
 }

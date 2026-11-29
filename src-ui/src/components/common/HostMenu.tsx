@@ -26,7 +26,7 @@ export function HostMenu({
   return (
     <div className="host-menu" ref={rootRef}>
       <span className="host-menu-label">主 agent</span>
-      {hosts !== null && hosts.length === 0 && <span className="host-menu-empty">尚未探测资源</span>}
+      {hosts !== null && hosts.length === 0 && <span className="host-menu-empty">尚未探测本机模型</span>}
       {current && (
         <button
           type="button"

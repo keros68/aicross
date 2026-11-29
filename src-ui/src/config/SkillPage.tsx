@@ -52,7 +52,7 @@ export function SkillPage({
 }: {
   active: boolean;
   host: HostEntry | null;
-  /** 主 agent 列表已读到；读到之前不显示「尚未探测资源」。 */
+  /** 主 agent 列表已读到；读到之前不显示「尚未探测本机模型」。 */
   hostsLoaded: boolean;
   /** 顶栏「刷新」的计数，变化时重新读取。 */
   refreshKey: number;
@@ -136,7 +136,7 @@ export function SkillPage({
           {!hostsLoaded ? <p className="cfg-empty">读取中…</p> : (
             <div className="cfg-banner">
               <Icon name="alert" />
-              <span className="cfg-banner-text">尚未探测资源</span>
+              <span className="cfg-banner-text">尚未探测本机模型</span>
               <button type="button" className="btn primary" onClick={onGoDetect}>去探测</button>
             </div>
           )}
@@ -232,7 +232,7 @@ export function SkillPage({
         {needsFirstDetect(resources) && (
           <div className="cfg-banner">
             <Icon name="alert" />
-            <span className="cfg-banner-text">尚未探测资源</span>
+            <span className="cfg-banner-text">尚未探测本机模型</span>
             <button type="button" className="btn primary" onClick={onGoDetect}>去探测</button>
           </div>
         )}

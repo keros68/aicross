@@ -1,7 +1,7 @@
 // 「开始」页的展示纯函数（TASK-63）：副 agent 各有哪些模型、审与干活各用哪个模式（与 skill 1.23.0
 // 「按窗口配置派发」同一套选法）、各位置派给谁、配好没有、示例输入。
 
-import type { ModeEntry, ResourcesOutput, SkillHostStatus } from '../tauri';
+import type { ModeEntry, ResourcesOutput, SkillHostStatus, SlashModeEntry } from '../tauri';
 import { flowColumns, isConfirmedInstalled, isSelectableState, modeIsReady, seatStatus } from './config-view';
 import { globalInstallAction, skillInstalled, staleExternal } from './skill-view';
 import { modeKind } from './mode-kind';
@@ -63,22 +63,31 @@ export function workerText(worker: Pick<WorkerAgent, 'models' | 'pending' | 'fam
 }
 
 const REVIEW_KINDS = new Set(['blind', 'jury']);
-const WORK_KINDS = new Set(['shared', 'economy', 'arena', 'swarm']);
 
-function pickMode(modes: ModeEntry[], defaultMode: string, kinds: Set<string>, fallbackId: string): ModeEntry | null {
+/** 审：引擎给了审用的模式（reviewMode）就用它；旧版引擎没有时，默认模式是盲审或评审就用它，否则盲审模式。 */
+export function reviewMode(modes: ModeEntry[], defaultMode: string, reviewId?: string): ModeEntry | null {
+  const chosen = reviewId ? modes.find((mode) => mode.id === reviewId) : undefined;
+  if (chosen) return chosen;
   const current = modes.find((mode) => mode.id === defaultMode);
-  if (current && kinds.has(modeKind(current.id, current.name))) return current;
-  return modes.find((mode) => mode.id === fallbackId) ?? null;
+  if (current && REVIEW_KINDS.has(modeKind(current.id, current.name))) return current;
+  return modes.find((mode) => mode.id === 'builtin-blind') ?? null;
 }
 
-/** 审：默认模式是盲审或评审就用它，否则盲审模式。 */
-export function reviewMode(modes: ModeEntry[], defaultMode: string): ModeEntry | null {
-  return pickMode(modes, defaultMode, REVIEW_KINDS, 'builtin-blind');
-}
-
-/** 干活：默认模式是共享、经济、擂台、蜂群之一就用它，否则经济模式。 */
+/** 干活：默认模式不是盲审、评审就用它（含自定义模式），否则经济模式。 */
 export function workMode(modes: ModeEntry[], defaultMode: string): ModeEntry | null {
-  return pickMode(modes, defaultMode, WORK_KINDS, 'builtin-economy');
+  const current = modes.find((mode) => mode.id === defaultMode);
+  if (current && !REVIEW_KINDS.has(modeKind(current.id, current.name))) return current;
+  return modes.find((mode) => mode.id === 'builtin-economy') ?? null;
+}
+
+/** 审卡可切换的模式：盲审、评审与自定义模式。 */
+export function reviewChoices(modes: ModeEntry[]): ModeEntry[] {
+  return modes.filter((mode) => !mode.builtin || REVIEW_KINDS.has(modeKind(mode.id, mode.name)));
+}
+
+/** 干活卡可切换的模式：共享、经济、擂台、蜂群与自定义模式。 */
+export function workChoices(modes: ModeEntry[]): ModeEntry[] {
+  return modes.filter((mode) => !mode.builtin || !REVIEW_KINDS.has(modeKind(mode.id, mode.name)));
 }
 
 export interface SeatLine {
@@ -112,6 +121,7 @@ export function setupState(input: {
   bundledVersion: string;
   modes: ModeEntry[];
   defaultMode: string;
+  reviewMode?: string;
 }): SetupState {
   if (!input.detected) return 'need-detect';
   if (input.host === '') return 'need-host';
@@ -119,7 +129,7 @@ export function setupState(input: {
   const skillOk = skillInstalled(input.skillHost)
     && !needsSkillInstall(input.skillHost, input.bundledVersion)
     && staleExternal(input.skillHost) === null;
-  const review = reviewMode(input.modes, input.defaultMode);
+  const review = reviewMode(input.modes, input.defaultMode, input.reviewMode);
   const work = workMode(input.modes, input.defaultMode);
   const seatsOk = review !== null && work !== null && modeIsReady(review) && modeIsReady(work);
   return skillOk && seatsOk ? 'done' : 'todo';
@@ -145,12 +155,18 @@ export function invokeText(host: string, fromEngine: string | null | undefined):
   return value !== '' ? value : DEFAULT_INVOKE[host] ?? '/ai-cross';
 }
 
-/** 第 3 步的两条示例输入。 */
-export function usageExamples(invoke: string): { label: string; text: string }[] {
-  return [
-    { label: '审', text: `${invoke} 让别家审一下 main.py` },
-    { label: '干活', text: `${invoke} 写一个读取 CSV 的函数，做完让别家验收` },
-  ];
+/** 审卡、干活卡底部的示例输入。该模式已写入短命令时用短命令（不用再说派给谁）；
+ *  否则用 skill 的调用写法，引擎按审用的模式或默认模式派发。 */
+export function cardExample(
+  kind: 'review' | 'work',
+  modeId: string,
+  invoke: string,
+  slashModes: SlashModeEntry[] | undefined,
+): string {
+  const command = slashModes?.find((entry) => entry.mode === modeId)?.command;
+  const short = command && command.state === '已写入' ? command.trigger : '';
+  if (kind === 'review') return short !== '' ? `${short} 审一下 main.py` : `${invoke} 让别家审一下 main.py`;
+  return short !== '' ? `${short} 写一个读取 CSV 的函数` : `${invoke} 写一个读取 CSV 的函数，做完让别家验收`;
 }
 
 export interface SetupHint {

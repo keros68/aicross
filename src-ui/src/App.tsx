@@ -1,10 +1,11 @@
 // App.tsx — 窗口外壳（TASK-49、TASK-51；fix-51-r1 改为 magpie 式顶栏）：顶栏左边是
-// 应用名与「主 agent」标签 + 下拉（所有页都显示，只有 skill、模式页随它变化），正中是分段导航（开始 / 资源 / skill /
-// 模式 / 派发记录），右边是刷新（重新读取当前页）与窗口按钮；顶栏空白处可拖动窗口。
-// 下面是内容区，查看页也在内容区里，导航保留。`aicross open <run_id>` 的冷启动请求
+// 应用名与「主 agent」标签 + 下拉，正中是分段导航（开始 / 协作记录 / 配置；协作记录上显示进行中的
+// 数量），右边是刷新（重新读取当前页）与窗口按钮；顶栏空白处可拖动窗口。配置下用一行分段切换
+// 本机模型、skill、模式三页。下面是内容区，查看页也在内容区里，导航保留。协作记录列表由这里
+// 读取并轮询，开始页与协作记录页共用。`aicross open <run_id>` 的冷启动请求
 // 随 argv 走（takePendingOpen 取一次），热启动走单实例插件转发的 'open-run-request'
 // 事件（带递增序号，同一 run 重开也要刷新）；查看页「返回」或点导航都会关掉查看页，
-// 「返回」回到「派发记录」。
+// 「返回」回到「协作记录」。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { commands, isTauri, type HostEntry } from './tauri';
@@ -20,7 +21,21 @@ import { SkillPage } from './config/SkillPage';
 import { StartPage } from './config/StartPage';
 import { autoUpdateHosts } from './config/skill-view';
 import { SettingsDialog } from './config/SettingsDialog';
-import { PAGE_TABS, keepsMounted, pageTabStorage, readPageTab, writePageTab, type PageTab } from './config/page-tabs';
+import {
+  CONFIG_SECTIONS,
+  NAV_ITEMS,
+  PAGE_TABS,
+  isConfigSection,
+  keepsMounted,
+  navOf,
+  pageTabStorage,
+  readConfigSection,
+  readPageTab,
+  rememberTab,
+  type NavItem,
+  type PageTab,
+} from './config/page-tabs';
+import { runningCount, useRunList } from './viewer/use-run-list';
 import { onWindowDragDoubleClick, onWindowDragMouseDown } from './lib/window-drag';
 import { readHost, writeHost } from './lib/host-select';
 import { IS_MACOS } from './lib/os';
@@ -45,8 +60,14 @@ export function App() {
 
   const selectTab = (next: PageTab) => {
     setTab(next);
-    writePageTab(pageTabStorage(), next);
+    rememberTab(pageTabStorage(), next);
   };
+  const selectNav = (item: NavItem) => {
+    setViewerRequest(null);
+    selectTab(item === 'config' ? readConfigSection(pageTabStorage()) : item);
+  };
+  const runList = useRunList(isTauri);
+  const running = runningCount(runList.runs);
 
   const selectHost = (id: string) => {
     setHostId(id);
@@ -121,8 +142,8 @@ export function App() {
     return () => { disposed = true; unlisten?.(); };
   }, []);
 
-  // 查看页打开时导航高亮「派发记录」：查看页从那里进、关掉也回那里。
-  const navSelected: PageTab = viewerRequest === null ? tab : 'runs';
+  // 查看页打开时导航高亮「协作记录」：查看页从那里进、关掉也回那里。
+  const navSelected: NavItem = viewerRequest === null ? navOf(tab) : 'runs';
 
   const refresh = async () => {
     if (refreshing) return;
@@ -150,20 +171,19 @@ export function App() {
     noteTimer.current = window.setTimeout(() => setRefreshNote(''), 1500);
   };
 
-  // 快捷键（macOS 用 ⌘，其他系统用 Ctrl）：1–5 切页、R 刷新、逗号打开设置。
+  // 快捷键（macOS 用 ⌘，其他系统用 Ctrl）：1–3 切顶栏三项、R 刷新、逗号打开设置。
   // 设置对话框开着时不响应，避免切走正在改的设置。
   const modKey = IS_MACOS ? '⌘' : 'Ctrl+';
-  const shortcutRef = useRef({ refresh, settingsOpen });
-  shortcutRef.current = { refresh, settingsOpen };
+  const shortcutRef = useRef({ refresh, settingsOpen, selectNav });
+  shortcutRef.current = { refresh, settingsOpen, selectNav };
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const mod = IS_MACOS ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
       if (!mod || event.altKey || event.shiftKey || event.isComposing || shortcutRef.current.settingsOpen) return;
       const index = Number(event.key) - 1;
-      if (Number.isInteger(index) && index >= 0 && index < PAGE_TABS.length) {
+      if (Number.isInteger(index) && index >= 0 && index < NAV_ITEMS.length) {
         event.preventDefault();
-        setViewerRequest(null);
-        selectTab(PAGE_TABS[index].id);
+        shortcutRef.current.selectNav(NAV_ITEMS[index].id);
       } else if (event.key.toLowerCase() === 'r') {
         event.preventDefault();
         void shortcutRef.current.refresh();
@@ -187,19 +207,19 @@ export function App() {
           <HostMenu hosts={hosts} current={currentHost} onSelect={selectHost} />
         </div>
         <nav className="segmented topbar-nav" aria-label="页面">
-          {PAGE_TABS.map((item) => (
+          {NAV_ITEMS.map((item, index) => (
             <button
               key={item.id}
               type="button"
               className={`segmented-item${item.id === navSelected ? ' selected' : ''}`}
               aria-current={item.id === navSelected ? 'page' : undefined}
-              title={`${modKey}${PAGE_TABS.indexOf(item) + 1}`}
-              onClick={() => {
-                setViewerRequest(null);
-                selectTab(item.id);
-              }}
+              title={`${modKey}${index + 1}`}
+              onClick={() => selectNav(item.id)}
             >
               {item.label}
+              {item.id === 'runs' && running > 0 && (
+                <span className="nav-count" aria-label={`进行中 ${running} 个`}>{running}</span>
+              )}
             </button>
           ))}
         </nav>
@@ -235,7 +255,24 @@ export function App() {
           <WindowButtons />
         </div>
       </header>
-      <main className="app-content">
+      <main className={`app-content${viewerRequest === null && isConfigSection(tab) ? ' with-subnav' : ''}`}>
+        {viewerRequest === null && isConfigSection(tab) && (
+          <nav className="config-subnav" aria-label="配置">
+            <div className="segmented">
+              {CONFIG_SECTIONS.map((section) => (
+                <button
+                  key={section.id}
+                  type="button"
+                  className={`segmented-item${section.id === tab ? ' selected' : ''}`}
+                  aria-current={section.id === tab ? 'page' : undefined}
+                  onClick={() => selectTab(section.id)}
+                >
+                  {section.label}
+                </button>
+              ))}
+            </div>
+          </nav>
+        )}
         {/* 常驻页（keepsMounted）挂载后只随导航与查看页隐藏，打开查看页也不卸载；
             其余页只在选中且没开查看页时挂载。 */}
         {PAGE_TABS.map(({ id }) => {
@@ -253,6 +290,9 @@ export function App() {
                   onDetected={loadHosts}
                   onGoModes={() => selectTab('modes')}
                   onGoResources={() => selectTab('resources')}
+                  runs={runList.runs}
+                  onGoRuns={() => selectTab('runs')}
+                  onOpenRun={(runId) => setViewerRequest({ runId, seq: 0 })}
                 />
               )}
               {id === 'resources' && (
@@ -298,6 +338,7 @@ export function App() {
               {id === 'runs' && (
                 <Home
                   active={visible}
+                  list={runList}
                   refreshKey={refreshKey}
                   onRefreshDone={onRefreshDone}
                   onOpenRun={(runId) => setViewerRequest({ runId, seq: 0 })}

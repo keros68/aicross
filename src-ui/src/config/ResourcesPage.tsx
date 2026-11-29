@@ -637,7 +637,7 @@ export function ResourcesPage({ active, host, refreshKey, onRefreshDone, onDetec
             onFilter={(next) => setFilter(next === 'unavailable' ? 'unavailable' : null)}
           />
         )}
-        {resources !== null && allAgents.length === 0 && <p className="cfg-empty">暂无资源记录</p>}
+        {resources !== null && allAgents.length === 0 && <p className="cfg-empty">暂无本机模型记录</p>}
         <div className="card-stack">
           {agents.map((agent) => {
             const stats = (

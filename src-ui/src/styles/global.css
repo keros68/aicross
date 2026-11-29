@@ -257,6 +257,46 @@ html.is-macos .topbar {
     min-height: 0;
 }
 
+/* 配置下的分段切换（本机模型 / skill / 模式）：固定在内容区顶部，下面的页让出这一行。 */
+.config-subnav {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 52px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg-app);
+    z-index: 1;
+}
+
+.config-subnav .segmented-item {
+    min-height: 28px;
+    font-size: 14px;
+}
+
+.app-content.with-subnav > div > .page {
+    top: 52px;
+}
+
+/* 顶栏「协作记录」上的进行中数量。 */
+.nav-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    margin-left: 6px;
+    padding: 0 5px;
+    border-radius: var(--radius-pill);
+    background: var(--active-border, var(--accent));
+    color: #fff;
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
 /* ─── 顶栏的主 agent 下拉 ─────────────────────────────── */
 .host-menu {
     position: relative;

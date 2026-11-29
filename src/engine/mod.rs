@@ -1001,6 +1001,23 @@ pub(crate) fn default_preset_id(host_modes: Option<&crate::orchestration::HostMo
     }
 }
 
+/// 审用的模式：modes.json 里设了且预设存在就用它；否则默认模式是盲审或评审时
+/// 用默认模式，再否则盲审模式。干活仍用 [`default_preset_id`]。
+pub(crate) fn review_preset_id(host_modes: Option<&crate::orchestration::HostModes>, presets: &[Preset]) -> String {
+    let wanted = host_modes
+        .map(|section| section.review_mode.trim())
+        .unwrap_or_default();
+    if !wanted.is_empty() && presets.iter().any(|preset| preset.id == wanted) {
+        return wanted.to_string();
+    }
+    let default = default_preset_id(host_modes, presets);
+    if default == "builtin-blind" || default == "builtin-jury" {
+        default
+    } else {
+        "builtin-blind".to_string()
+    }
+}
+
 /// TASK-46：补人纯函数，派发（plan_dispatch）与展示（`config show` 的 modes
 /// 段）共用同一个，不各写一份。每个位置的来源，按序：
 /// 1.「预设」：节点的 model 非空，固定人选，仅允许同模型的位置配置覆盖思考强度；

@@ -524,7 +524,7 @@ describe('资源卡片（TASK-49）', () => {
     expect(recent.stale).toBe(false);
     expect(recent.label).toBe(`上次探测 ${local(base).day} ${local(base).clock}`);
     expect(detectStatus(detectedAt, base + DETECT_STALE_MS + 1000).stale).toBe(true);
-    expect(DETECT_STALE_HINT).toBe('资源超过 7 天未探测');
+    expect(DETECT_STALE_HINT).toBe('本机模型超过 7 天未探测');
   });
 
   it('上次探测：当天只显示时分，跨年带年份（fix-49-r3）', () => {

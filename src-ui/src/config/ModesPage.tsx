@@ -18,29 +18,16 @@ import {
   type ConfigSnapshot,
   type HostEntry,
   type ModeEntry,
-  type ModeSeatNode,
   type PresetPayload,
   type SkillStatus,
 } from '../tauri';
-import {
-  THINKING_OPTIONS,
-  flowColumns,
-  modesOverview,
-  optionsWithCurrent,
-  seatDraft,
-  seatFromDraft,
-  seatOptions,
-  seatRowState,
-  type SeatDraft,
-  type SeatOption,
-} from './config-view';
+import { flowColumns, modesOverview, seatOptions } from './config-view';
 import { MODE_ICONS, groupModes, modeGuide, modeKind } from './mode-kind';
 import { findHostStatus, modesPrompt, recommendNotes } from './skill-view';
-import { ModelPicker } from './ModelPicker';
+import { SeatRow } from './SeatRow';
 import { PresetEditor } from './PresetEditor';
-import { seatRoleText, unverifiedLines } from './newuser-view';
+import { unverifiedLines } from './newuser-view';
 import { createSnapshotSync } from './snapshot-sync';
-import { FOCUS_CUSTOM, FOCUS_MAX, focusChoices, focusError, focusIndex } from './focus-view';
 import { canDecrease, canIncrease, decreaseConfirmText, seatsLostOnDecrease } from './mode-count';
 import {
   draftFromCopy,
@@ -58,205 +45,6 @@ import { StatCards } from '../components/common/StatCards';
 import { useDismiss } from '../components/common/use-dismiss';
 import './ConfigPages.css';
 
-const CLEAR_KEY = '\u0000clear';
-
-/** 评审视角：下拉选可选视角或「默认」，「自定义…」进入行内输入框（回车保存、Esc 取消）。 */
-function FocusSelect({
-  options,
-  current,
-  disabled,
-  onSave,
-}: {
-  options: string[];
-  current: string;
-  disabled: boolean;
-  onSave: (focus: string) => void;
-}) {
-  const [custom, setCustom] = useState<string | null>(null);
-  if (custom !== null) {
-    const error = focusError(custom);
-    const submit = () => {
-      if (error !== '') return;
-      onSave(custom.trim());
-      setCustom(null);
-    };
-    return (
-      <span className="focus-custom">
-        <input
-          className="focus-input"
-          value={custom}
-          maxLength={FOCUS_MAX + 10}
-          autoFocus
-          aria-label="自定义视角"
-          aria-invalid={custom !== '' && error !== ''}
-          onChange={(event) => setCustom(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
-              event.preventDefault();
-              submit();
-            } else if (event.key === 'Escape') {
-              event.preventDefault();
-              event.stopPropagation();
-              setCustom(null);
-            }
-          }}
-          onBlur={() => setCustom(null)}
-        />
-        {custom !== '' && error !== '' && <span className="cfg-error">{error}</span>}
-      </span>
-    );
-  }
-  return (
-    <select
-      className="pill-select focus-select"
-      aria-label="视角"
-      value={current}
-      disabled={disabled}
-      onChange={(event) => {
-        const value = event.target.value;
-        if (value === FOCUS_CUSTOM) setCustom('');
-        else onSave(value);
-      }}
-    >
-      {focusChoices(options, current).map((choice) => (
-        <option key={choice.value} value={choice.value}>{choice.label}</option>
-      ))}
-    </select>
-  );
-}
-
-/** 一个位置一行：左边「阶段号 · 角色」，右边模型选择、思考、备选，选完即保存。 */
-function SeatRow({
-  host,
-  mode,
-  stage,
-  index,
-  node,
-  options,
-  locked,
-  submit,
-  onBusyChange,
-}: {
-  host: string;
-  mode: ModeEntry;
-  stage: number;
-  index: number;
-  node: ModeSeatNode;
-  options: SeatOption[];
-  /** 其他位置在保存或一键推荐进行中。 */
-  locked: boolean;
-  /** 发出保存或清除并把结果并入页面快照；失败时抛出 stderr 那行说明。 */
-  submit: (action: () => Promise<ModeEntry>) => Promise<void>;
-  onBusyChange: (busy: boolean) => void;
-}) {
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState('');
-  // 保存成功后快照更新，本行可能随之重建；await 返回后先看是否还挂着。
-  const mounted = useRef(true);
-  useEffect(() => {
-    mounted.current = true;
-    return () => { mounted.current = false; };
-  }, []);
-
-  const draft = seatDraft(node);
-  const { missing, invalid, reason, recommended, presetFixed } = seatRowState(node);
-
-  const run = async (action: () => Promise<ModeEntry>) => {
-    setSaving(true);
-    setError('');
-    onBusyChange(true);
-    try {
-      await submit(action);
-    } catch (err) {
-      if (mounted.current) setError(String(err));
-    } finally {
-      if (mounted.current) setSaving(false);
-      onBusyChange(false);
-    }
-  };
-
-  const save = (next: SeatDraft) => {
-    const seat = seatFromDraft(next);
-    if (seat) void run(() => commands.configSetSeat(host, mode.id, stage, index, seat));
-  };
-  const clear = () => void run(() => commands.configClearSeat(host, mode.id, stage, index));
-  const focusOptions = node.focusOptions ?? [];
-  const saveFocus = (focus: string) => {
-    const position = focusIndex(mode.stages, stage, index);
-    if (position > 0) void run(() => commands.configSetFocus(host, mode.id, position, focus));
-  };
-
-  const disabled = saving || locked || presetFixed;
-  const personOptions = optionsWithCurrent(options, draft.personKey);
-  const fallbackOptions = optionsWithCurrent(options, draft.fallbackKey);
-
-  return (
-    <div className="card-row seat-row">
-      <div className="seat-row-main">
-        <span className="seat-row-role">
-          <span className="seat-row-stage">{stage}</span>
-          {focusOptions.length > 0 ? (
-            <>
-              {node.role || '未命名角色'}
-              <FocusSelect
-                options={focusOptions}
-                current={node.focus ?? ''}
-                disabled={saving || locked}
-                onSave={saveFocus}
-              />
-            </>
-          ) : seatRoleText(node.role || '未命名角色', node.focus)}
-          {presetFixed && <span className="pill seat-row-tag">预设固定</span>}
-        </span>
-        <span className="card-sub">{node.visibility} · {node.write}</span>
-      </div>
-      <div className="seat-row-controls">
-        <ModelPicker
-          value={missing ? '' : draft.personKey}
-          options={personOptions}
-          placeholder="未选择"
-          alert={invalid !== ''}
-          empty={missing}
-          badge={(
-            <>
-              {invalid !== '' && <span className="picker-badge alert">{invalid}</span>}
-              {recommended && <span className="picker-badge">推荐</span>}
-            </>
-          )}
-          extra={node.seat !== null ? { key: CLEAR_KEY, label: '清除人选' } : null}
-          disabled={disabled}
-          onSelect={(key) => (key === CLEAR_KEY ? clear() : save({ ...draft, personKey: key }))}
-        />
-        <select
-          className="pill-select seat-row-thinking"
-          aria-label="思考"
-          title="思考"
-          value={draft.thinking}
-          disabled={disabled || draft.personKey === ''}
-          onChange={(event) => save({ ...draft, thinking: event.target.value })}
-        >
-          {THINKING_OPTIONS.map((option) => (
-            <option key={option.value} value={option.value}>{option.value === '' ? '思考 · 预设' : `思考 · ${option.label}`}</option>
-          ))}
-        </select>
-        <ModelPicker
-          value={draft.fallbackKey}
-          options={fallbackOptions}
-          placeholder="不设"
-          icon="fallback"
-          label="备选"
-          extra={draft.fallbackKey !== '' ? { key: CLEAR_KEY, label: '不设备选' } : null}
-          disabled={disabled || draft.personKey === ''}
-          onSelect={(key) => save({ ...draft, fallbackKey: key === CLEAR_KEY ? '' : key })}
-        />
-      </div>
-      {saving && <span className="seat-row-saving">保存中…</span>}
-      {reason !== '' && <p className="cfg-error seat-row-error">{reason}</p>}
-      {error !== '' && <p className="cfg-error seat-row-error">{error}</p>}
-    </div>
-  );
-}
-
 /** active：导航切到「模式」时为 true。页面常驻不卸载，每次切回重新取快照，
  * 资源页刚冒烟或探测过的结果随之进入人选下拉。外壳按主 agent 换 key，换主 agent 时
  * 整页重建。host 为 null 表示还没有可作主 agent 的 agent。 */
@@ -273,7 +61,7 @@ export function ModesPage({
 }: {
   active: boolean;
   host: HostEntry | null;
-  /** 主 agent 列表已读到；读到之前不显示「尚未探测资源」。 */
+  /** 主 agent 列表已读到；读到之前不显示「尚未探测本机模型」。 */
   hostsLoaded: boolean;
   /** 顶栏「刷新」的计数，变化时重新读取。 */
   refreshKey: number;
@@ -367,7 +155,7 @@ export function ModesPage({
           {!hostsLoaded ? <p className="cfg-empty">读取中…</p> : (
             <div className="cfg-banner">
               <Icon name="alert" />
-              <span className="cfg-banner-text">尚未探测资源</span>
+              <span className="cfg-banner-text">尚未探测本机模型</span>
               <button type="button" className="btn primary" onClick={onGoDetect}>去探测</button>
             </div>
           )}
@@ -379,6 +167,7 @@ export function ModesPage({
   const config = snapshot?.config;
   const modes = config?.modes ?? [];
   const defaultMode = config?.defaultMode ?? '';
+  const reviewId = config?.reviewMode ?? '';
 
   const submitSeat = async (action: () => Promise<ModeEntry>) => {
     await sync.write(action, (updated) => setSnapshot((current) => current && {
@@ -396,7 +185,7 @@ export function ModesPage({
     try {
       await sync.write(() => commands.configSetDefaultMode(hostId, id), (result) => setSnapshot((current) => current && {
         ...current,
-        config: { ...current.config, defaultMode: result.defaultMode, modes: result.modes },
+        config: { ...current.config, defaultMode: result.defaultMode, reviewMode: result.reviewMode ?? current.config.reviewMode, modes: result.modes },
       }));
     } catch (err) {
       setHeadError(String(err));
@@ -551,7 +340,7 @@ export function ModesPage({
         {prompt === 'detect' && (
           <div className="cfg-banner">
             <Icon name="alert" />
-            <span className="cfg-banner-text">尚未探测资源</span>
+            <span className="cfg-banner-text">尚未探测本机模型</span>
             <button type="button" className="btn primary" onClick={onGoDetect}>去探测</button>
           </div>
         )}
@@ -642,6 +431,9 @@ export function ModesPage({
                         <span className="card-title-line">
                           <span className="card-title">{mode.name}</span>
                           <span className={`pill${guide.writes === '只读' ? ' muted' : ' warn'}`}>{guide.writes}</span>
+                          {mode.id === reviewId && reviewId !== defaultMode && (
+                            <span className="pill muted" title="让别家审时用这个模式，在开始页的审卡里切换">审时使用</span>
+                          )}
                         </span>
                         {guide.text !== '' && (
                           <span className="card-sub" title={guide.hint || undefined}>{guide.text}</span>
