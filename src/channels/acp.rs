@@ -580,7 +580,8 @@ impl AcpClient {
                 let values = option_values(option);
                 let wanted = match thinking.strip_prefix("已调整为：").unwrap_or(thinking) {
                     "关" | "off" | "minimal" | "低" | "low" => "low",
-                    "高" | "high" | "xhigh" | "max" => "high",
+                    "超高" | "xhigh" if values.iter().any(|value| value == "xhigh") => "xhigh",
+                    "高" | "超高" | "high" | "xhigh" | "max" => "high",
                     _ => "medium",
                 };
                 let value = if values.iter().any(|value| value == wanted) { wanted } else if wanted == "medium" { "high" } else { wanted };
@@ -1853,6 +1854,16 @@ mod tests {
             .prompt("gpt-5.6-sol", None, "config", &cwd, Instant::now() + Duration::from_secs(5), "高", true, false, "")
             .unwrap();
         assert_eq!(writer.channel.text, "config:gpt-5.6-sol:agent:high");
+        let deep = client
+            .prompt("gpt-5.6-sol", None, "config", &cwd, Instant::now() + Duration::from_secs(5), "超高", false, false, "")
+            .unwrap();
+        assert_eq!(deep.channel.text, "config:gpt-5.6-sol:read-only:high");
+        let Some(mut with_xhigh) = fake_client_with(&["--codex-config", "--xhigh-option"]) else { return };
+        with_xhigh.agent = "codex".into();
+        let deep = with_xhigh
+            .prompt("gpt-5.6-sol", None, "config", &cwd, Instant::now() + Duration::from_secs(5), "超高", false, false, "")
+            .unwrap();
+        assert_eq!(deep.channel.text, "config:gpt-5.6-sol:read-only:xhigh");
     }
 
     #[test]

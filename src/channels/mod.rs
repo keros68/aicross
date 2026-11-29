@@ -833,7 +833,7 @@ pub(crate) fn normalize_agent(agent: &str) -> &str {
 
 fn claude_effort(thinking: &str) -> &'static str {
     match thinking.strip_prefix("已调整为：").unwrap_or(thinking) {
-        "高" | "high" | "xhigh" | "max" => "high",
+        "高" | "超高" | "high" | "xhigh" | "max" => "high",
         "中" | "medium" => "medium",
         _ => "low",
     }
@@ -841,7 +841,8 @@ fn claude_effort(thinking: &str) -> &'static str {
 
 fn codex_effort(thinking: &str) -> &'static str {
     match thinking.strip_prefix("已调整为：").unwrap_or(thinking) {
-        "高" | "high" | "xhigh" | "max" => "high",
+        "超高" | "xhigh" => "xhigh",
+        "高" | "high" | "max" => "high",
         "中" | "medium" => "medium",
         _ => "low",
     }
@@ -854,7 +855,7 @@ pub(crate) fn pi_thinking(thinking: &str) -> &'static str {
         "低" | "low" => "low",
         "中" | "medium" => "medium",
         "高" | "high" => "high",
-        "xhigh" => "xhigh",
+        "超高" | "xhigh" => "xhigh",
         "max" => "max",
         _ => "medium",
     }
@@ -2055,6 +2056,10 @@ mod tests {
         assert_eq!(codex_effort("低"), "low");
         assert_eq!(codex_effort("中"), "medium");
         assert_eq!(codex_effort("高"), "high");
+        assert_eq!(codex_effort("超高"), "xhigh");
+        assert_eq!(codex_effort("已调整为：xhigh"), "xhigh");
+        assert_eq!(claude_effort("超高"), "high");
+        assert_eq!(pi_thinking("超高"), "xhigh");
     }
 
     #[test]

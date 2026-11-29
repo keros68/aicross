@@ -354,12 +354,12 @@ pub(crate) fn apply_execution_thinking_floor(role: &str, task_text: &str, thinki
     thinking.to_string()
 }
 
-/// 思考档：低 / 中 / 高 → low / medium / high；其余不传，用 agy 默认。
+/// 思考档：低 / 中 / 高 / 超高 → low / medium / high / high；其余不传，用 agy 默认。
 fn agy_effort(thinking: &str) -> Option<&'static str> {
     match thinking.strip_prefix("已调整为：").unwrap_or(thinking) {
         "低" | "low" => Some("low"),
         "中" | "medium" => Some("medium"),
-        "高" | "high" | "xhigh" | "max" => Some("high"),
+        "高" | "超高" | "high" | "xhigh" | "max" => Some("high"),
         _ => None,
     }
 }
@@ -596,6 +596,7 @@ mod tests {
         assert_eq!(agy_effort("低"), Some("low"));
         assert_eq!(agy_effort("中"), Some("medium"));
         assert_eq!(agy_effort("高"), Some("high"));
+        assert_eq!(agy_effort("超高"), Some("high"));
         assert_eq!(agy_effort("关"), None);
         let built = spec("agy", "m", "", true, "p", Duration::from_secs(5)).unwrap();
         assert!(!built.args.iter().any(|arg| arg == "--effort"));
@@ -643,6 +644,9 @@ mod tests {
             assert_eq!(super::super::pi_thinking(&record), expected_arg);
             assert_eq!(resolve_pi_thinking(&catalog, provider, model, requested).1, adjusted);
         }
+        assert_eq!(effective_pi_thinking(&catalog, "supports_medium", "medium", "超高"), "已调整为：high");
+        let xhigh_catalog = json!({"p": {"models": [{"id": "m", "reasoning": true, "thinkingLevelMap": {"xhigh": true}}]}});
+        assert_eq!(effective_pi_thinking(&xhigh_catalog, "p", "m", "超高"), "超高");
         let missing = effective_pi_thinking(&Value::Null, "missing", "m", "中");
         assert_eq!(missing, "中");
         assert_eq!(super::super::pi_thinking(&missing), "medium");
@@ -755,6 +759,7 @@ mod tests {
 
         assert_eq!(apply_execution_thinking_floor("执行", "1. 第一步\n2. 第二步", "低"), "已调整为：中");
         assert_eq!(apply_execution_thinking_floor("执行", "1. 第一步\n2. 第二步", "高"), "高");
+        assert_eq!(apply_execution_thinking_floor("执行", "1. 第一步\n2. 第二步", "超高"), "超高");
         assert_eq!(apply_execution_thinking_floor("验收", "1. 第一步\n2. 第二步", "低"), "低");
         assert_eq!(apply_execution_thinking_floor("执行", "单步检查", "关"), "关");
 

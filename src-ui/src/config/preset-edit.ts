@@ -17,6 +17,7 @@ export const PRESET_THINKING_OPTIONS: ReadonlyArray<{ value: string; label: stri
   { value: '低', label: '低' },
   { value: '中', label: '中' },
   { value: '高', label: '高' },
+  { value: '超高', label: '超高' },
 ];
 
 export const PRESET_NAME_MAX = 40;

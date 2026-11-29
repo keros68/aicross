@@ -497,8 +497,8 @@ pub(crate) fn save_roles_in(root: &Path, settings: &RoleSettings) -> Result<(), 
 
 // ── TASK-46：modes.json（每个模式的位置人选与默认模式） ───────────────────
 
-/// `thinking` 只认的四个级别；空串（沿用预设默认值）不在列，由调用方区分。
-pub(crate) const THINKING_LEVELS: [&str; 4] = ["关", "低", "中", "高"];
+/// `thinking` 只认的五个级别；空串（沿用预设默认值）不在列，由调用方区分。
+pub(crate) const THINKING_LEVELS: [&str; 5] = ["关", "低", "中", "高", "超高"];
 
 /// 人选来源（TASK-50）：`manual`（窗口或命令行手选）/ `recommended`
 /// （一键推荐填的）。旧文件没有该字段时按 `manual` 处理：只有值恰为
@@ -507,7 +507,7 @@ pub(crate) const SEAT_ORIGIN_MANUAL: &str = "manual";
 pub(crate) const SEAT_ORIGIN_RECOMMENDED: &str = "recommended";
 
 /// 一个位置的人选。`tier` / `thinking` 空串表示沿用预设的默认值；
-/// `thinking` 只认 关 / 低 / 中 / 高 / 空串；`fallback` 可缺省，有值时
+/// `thinking` 只认 关 / 低 / 中 / 高 / 超高 / 空串；`fallback` 可缺省，有值时
 /// agent 与 model 必填。字段名 camelCase 是配置文件契约。
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -529,6 +529,12 @@ pub struct SeatChoice {
 }
 
 impl SeatChoice {
+    /// 固定位置的思考覆盖只对同一个 agent、provider 和 model 生效。
+    pub(crate) fn matches_model(&self, target: &Target) -> bool {
+        self.agent == target.agent && self.model == target.model
+            && self.provider.as_deref().unwrap_or("") == target.provider.as_deref().unwrap_or("")
+    }
+
     /// 该人选是不是一键推荐填的（空串与其它值都按手选）。
     pub(crate) fn is_recommended(&self) -> bool {
         self.origin == SEAT_ORIGIN_RECOMMENDED

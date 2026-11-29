@@ -171,7 +171,7 @@ fn subcommand_usage(sub: &str) -> &'static str {
             "用法：\n",
             "  aicross config show [--host <主 agent>]\n",
             "  aicross config set <键> <值>\n",
-            "  aicross config set-role <planning|execution|acceptance> --agent <a> --model <m> [--provider <p>] [--tier <档>] [--thinking 关|低|中|高]\n",
+            "  aicross config set-role <planning|execution|acceptance> --agent <a> --model <m> [--provider <p>] [--tier <档>] [--thinking 关|低|中|高|超高]\n",
             "  aicross config set-default-mode <模式> [--host <主 agent>]\n",
             "  aicross config set-count <模式> <数量> [--host <主 agent>]\n",
             "  aicross config set-focus --mode <模式> --index <序号> --focus <视角> [--host <主 agent>]\n",
@@ -1362,7 +1362,7 @@ fn run_config_set_role(
     let thinking_arg = option_value(args, "--thinking");
     if let Some(thinking) = thinking_arg.as_deref() {
         if !THINKING_LEVELS.contains(&thinking) {
-            let _ = writeln!(stderr, "--thinking 只认 关|低|中|高：{thinking}");
+            let _ = writeln!(stderr, "--thinking 只认 关|低|中|高|超高：{thinking}");
             return 2;
         }
     }
@@ -2695,7 +2695,7 @@ fn place_seat(
     seat: SeatChoice,
 ) -> Result<(), (i32, String)> {
     if !seat.thinking.is_empty() && !THINKING_LEVELS.contains(&seat.thinking.as_str()) {
-        return Err((2, format!("--thinking 只认 关|低|中|高：{}", seat.thinking)));
+        return Err((2, format!("--thinking 只认 关|低|中|高|超高：{}", seat.thinking)));
     }
     if seat.agent.trim().is_empty() {
         return Err((2, "缺少 --agent".into()));
@@ -2745,17 +2745,15 @@ fn place_seat(
             format!("位置超出范围：{} 第 {stage} 阶段共 {node_count} 个位置", preset.name),
         ));
     }
-    // 预设里写定了模型的位置不读人选（engine::fill_seats 的来源「预设」），
-    // 写进去也不会生效，当面拒掉。
+    // 固定位置只允许同一模型的思考覆盖，tier 与备选沿用节点配置。
     let node = &preset.stages[stage - 1].nodes[index - 1];
-    if !node.model.trim().is_empty() {
-        return Err((
-            2,
-            format!(
-                "{} 第 {stage} 阶段第 {index} 个位置在模式里写定了 {}/{}，不能换人",
-                preset.name, node.agent, node.model
-            ),
-        ));
+    let fixed = !node.model.trim().is_empty();
+    if fixed && (!seat.matches_model(node)
+        || seat.tier != node.tier.as_deref().unwrap_or("") || seat.fallback != node.fallback) {
+        return Err((2, format!(
+            "{} 第 {stage} 阶段第 {index} 个位置在模式里写定了 {}/{}，不能换人",
+            preset.name, node.agent, node.model
+        )));
     }
     // TASK-61 / TASK-74：只接盲位置的 agent（< 1.5.0 的 agy 与未实测四家）不许
     // 写进共享 / 单写者位置；>= 1.5.0 的 agy 只拒 worktree 位置；人选与备选都查。
@@ -2791,6 +2789,10 @@ fn place_seat(
     let stages = section.seats.entry(wanted.to_string()).or_default();
     // 写盘前按预设形状补齐 null（fix-46-r1 R7），前面的阶段不再落盘为空数组。
     crate::orchestration::shape_seats_to_preset(stages, &preset);
+    if fixed && seat.thinking.is_empty() {
+        stages[stage - 1][index - 1] = None;
+        return Ok(());
+    }
     stages[stage - 1][index - 1] = Some(SeatChoice {
         agent: agent_id,
         // provider 用资源库里的规范值；原生模型的空 provider 写 null。
@@ -2887,7 +2889,7 @@ fn run_config_set_seat(
     let thinking_arg = option_value(args, "--thinking");
     if let Some(thinking) = thinking_arg.as_deref() {
         if !THINKING_LEVELS.contains(&thinking) {
-            let _ = writeln!(stderr, "--thinking 只认 关|低|中|高：{thinking}");
+            let _ = writeln!(stderr, "--thinking 只认 关|低|中|高|超高：{thinking}");
             return 2;
         }
     }
@@ -4682,7 +4684,7 @@ mod tests {
             (vec!["aicross", "config", "set-role", "execution"], "缺少 --agent"),
             (vec!["aicross", "config", "set-role", "execution", "--agent", "pi"], "缺少 --model"),
             (
-                vec!["aicross", "config", "set-role", "execution", "--agent", "pi", "--model", "glm-4.7", "--thinking", "超高"],
+                vec!["aicross", "config", "set-role", "execution", "--agent", "pi", "--model", "glm-4.7", "--thinking", "无效"],
                 "--thinking 只认",
             ),
             (vec!["aicross", "config", "set-role", "execution", "--agent", "ghost", "--model", "x"], "未知 agent：ghost"),
@@ -5662,7 +5664,7 @@ mod tests {
             (vec!["aicross", "config", "set-seat", "blind", "1", "0", "--host", "claude", "--agent", "pi", "--model", "glm-4.7", "--provider", "zai"], "位置超出范围"),
             (vec!["aicross", "config", "set-seat", "blind", "x", "1", "--host", "claude", "--agent", "pi", "--model", "glm-4.7"], "阶段必须是正整数"),
             (vec!["aicross", "config", "set-seat", "blind", "1", "x", "--host", "claude", "--agent", "pi", "--model", "glm-4.7"], "位置必须是正整数"),
-            (vec!["aicross", "config", "set-seat", "blind", "1", "1", "--host", "claude", "--thinking", "超高"], "--thinking 只认"),
+            (vec!["aicross", "config", "set-seat", "blind", "1", "1", "--host", "claude", "--thinking", "无效"], "--thinking 只认"),
             (vec!["aicross", "config", "set-seat", "blind", "1", "1", "--host", "claude", "--agent", "ghost", "--model", "x"], "未知 agent：ghost"),
             (vec!["aicross", "config", "set-seat", "blind", "1", "1", "--host", "claude", "--agent", "pi", "--model", "ghost"], "模型不存在：pi/ghost"),
             (vec!["aicross", "config", "set-seat", "blind", "1", "1", "--host", "claude", "--agent", "pi", "--model", "glm-4.7"], "多个 provider"),
@@ -5972,6 +5974,35 @@ mod tests {
         }
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn fixed_seat_thinking_override_roundtrips_and_cannot_change_model() {
+        let root = fixture_root("fixed-thinking");
+        write_fixture_store(&root);
+        fs::write(root.join("presets.json"), r#"{"version":1,"presets":[{"id":"fixed","name":"固定模型","stages":[{"nodes":[{"role":"执行","agent":"claude","model":"sonnet","thinking":"低","visibility":"共享","write":"只读"}]}]}]}"#).unwrap();
+        let choice = SeatChoice { agent: "claude".into(), model: "sonnet".into(), thinking: "超高".into(), ..SeatChoice::default() };
+        for mode in ["fixed", "blind"] {
+            let result = config_set_seat_at(&root, "codex", mode, 1, 1, choice.clone()).unwrap();
+            assert_eq!(result["stages"][0][0]["seat"]["thinking"], "超高");
+            assert_eq!(result["stages"][0][0]["effective"]["thinking"], "超高");
+        }
+        for changed in [
+            SeatChoice { agent: "kimi".into(), model: "k2".into(), ..choice.clone() },
+            SeatChoice { tier: "高".into(), ..choice.clone() },
+            SeatChoice { fallback: Some(FallbackTarget { agent: "claude".into(), provider: None, model: "sonnet".into() }), ..choice.clone() },
+        ] {
+            let error = config_set_seat_at(&root, "codex", "fixed", 1, 1, changed).unwrap_err();
+            assert_eq!(error.0, 2);
+            assert!(error.1.contains("不能换人"));
+        }
+        let invalid = SeatChoice { thinking: "已调整为：中".into(), ..choice.clone() };
+        assert!(config_set_seat_at(&root, "codex", "fixed", 1, 1, invalid).unwrap_err().1.contains("--thinking 只认"));
+        let reset = config_set_seat_at(&root, "codex", "fixed", 1, 1, SeatChoice { thinking: String::new(), ..choice }).unwrap();
+        assert!(reset["stages"][0][0]["seat"].is_null());
+        assert_eq!(reset["stages"][0][0]["effective"]["thinking"], "低");
+        assert_eq!(reset["stages"][0][0]["source"], "预设");
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// 窗口命令背后的函数：返回结构与命令行一致。

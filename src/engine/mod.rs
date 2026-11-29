@@ -1003,7 +1003,7 @@ pub(crate) fn default_preset_id(host_modes: Option<&crate::orchestration::HostMo
 
 /// TASK-46：补人纯函数，派发（plan_dispatch）与展示（`config show` 的 modes
 /// 段）共用同一个，不各写一份。每个位置的来源，按序：
-/// 1.「预设」：节点的 model 非空（用户预设写死的人选），不动；
+/// 1.「预设」：节点的 model 非空，固定人选，仅允许同模型的位置配置覆盖思考强度；
 /// 2.「位置」：modes.json 里这个位置有人选，写入 agent/provider/model；
 ///    tier / thinking 非空时覆盖预设值；fallback 有值时写进 Target.fallback；
 /// 3.「角色」：`apply_role_defaults` 的规则（含它对擂台 / 盲审 / 评审的
@@ -1011,7 +1011,7 @@ pub(crate) fn default_preset_id(host_modes: Option<&crate::orchestration::HostMo
 /// 4.「未指定」：都没有，保持空，由派发前检查拒绝。
 /// `seat_stages` 与预设的长度对不上时（预设被改过），多出的忽略、缺的按 null。
 /// agent 或 model 为空（trim 后）的人选按未设处理（fix-46-r1 R5），继续走
-/// 规则 3；`thinking` 不在 关 / 低 / 中 / 高 / 空串 内时忽略，不覆盖预设值。
+/// 规则 3；`thinking` 不在 关 / 低 / 中 / 高 / 超高 / 空串 内时忽略，不覆盖预设值。
 /// 规则 3 的角色默认违反位置硬规则（`agent_catalog::position_violation`：
 /// 只接盲的 agent 落在非盲位置、只看得到文字的 agent 落在验收位）时不补，
 /// 该位置按「未指定」，原因见 [`fill_seats_explained`]。
@@ -1072,6 +1072,10 @@ pub(crate) fn fill_seats_explained_with_version(
                 // 空人选（agent 或 model 为空）不算「位置」，继续走后面的来源。
                 .filter(|seat| !seat.agent.trim().is_empty() && !seat.model.trim().is_empty());
             let source = if !target.model.trim().is_empty() {
+                if let Some(override_seat) = seat.filter(|seat| seat.matches_model(target)
+                    && crate::orchestration::THINKING_LEVELS.contains(&seat.thinking.as_str())) {
+                    target.thinking.clone_from(&override_seat.thinking);
+                }
                 "预设"
             } else if let Some(seat) = seat {
                 target.agent.clone_from(&seat.agent);

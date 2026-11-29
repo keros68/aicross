@@ -235,11 +235,11 @@ describe('编辑框与人选对象', () => {
     expect(seatFromDraft(draft)).toEqual(glmSeat);
   });
 
-  it('没有本模式人选时取实际人选，档位为空串', () => {
-    const effective: Seat = { ...glmSeat, tier: 'sonnet', fallback: null };
+  it('没有本模式人选时沿用实际模型，不保存派生思考档位', () => {
+    const effective: Seat = { ...glmSeat, tier: 'sonnet', thinking: '已调整为：中', fallback: null };
     const draft = seatDraft(node({ effective, source: '角色' }));
     expect(draft.tier).toBe('');
-    expect(seatFromDraft(draft)).toEqual({ ...effective, tier: '' });
+    expect(seatFromDraft(draft)).toEqual({ ...effective, tier: '', thinking: '' });
   });
 
   it('未指定时没选人选，生成不出人选对象', () => {

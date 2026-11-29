@@ -347,7 +347,7 @@ export interface Seat {
   model: string;
   /** 空串表示沿用预设。 */
   tier: string;
-  /** 关 / 低 / 中 / 高；空串表示沿用预设。 */
+  /** 关 / 低 / 中 / 高 / 超高；空串表示沿用预设。 */
   thinking: string;
   fallback: SeatFallback | null;
   /** 人选来源（TASK-50）：manual 手选 / recommended 一键推荐填的；缺省视为 manual。 */
@@ -376,7 +376,7 @@ export interface ModeSeatNode {
   focus?: string;
   /** 评审模式位置可选的视角（TASK-59）；非评审模式或旧版引擎没有。 */
   focusOptions?: string[];
-  /** 预设本身给这个位置定的思考强度：关 / 低 / 中 / 高 / 空串（TASK-55）；旧版引擎没有。 */
+  /** 预设本身给这个位置定的思考强度：关 / 低 / 中 / 高 / 超高 / 空串（TASK-55）；旧版引擎没有。 */
   presetThinking?: string;
   /** modes.json 里的原样；没设为 null。 */
   seat: Seat | null;

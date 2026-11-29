@@ -39,7 +39,7 @@ for line in sys.stdin:
             result["configOptions"] = [
                 {"id": "mode", "category": "mode", "currentValue": "agent", "options": [{"value": "read-only"}, {"value": "agent"}, {"value": "agent-full-access"}]},
                 {"id": "model", "category": "model", "currentValue": "gpt-5.6-sol", "options": [{"value": "gpt-6-astra"}, {"value": "gpt-5.6-sol"}]},
-                {"id": "reasoning_effort", "category": "thought_level", "currentValue": "high", "options": [{"value": "low"}, {"value": "medium"}, {"value": "high"}]},
+                {"id": "reasoning_effort", "category": "thought_level", "currentValue": "high", "options": [{"value": "low"}, {"value": "medium"}, {"value": "high"}] + ([{"value": "xhigh"}] if "--xhigh-option" in sys.argv else [])},
             ]
         elif not legacy_models and not no_model_list:
             result["configOptions"] = [

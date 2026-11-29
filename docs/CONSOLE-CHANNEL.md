@@ -446,6 +446,8 @@ planning / execution 时退出 2（这两个角色默认补的是共享位置）
 `idleTimeoutSecs` 默认 300 秒，限制连续无输出时间，目前只用于 pi 的只读与盲位置。总时长到限时错误为「执行超过 N 秒」，
 无输出到限时错误为「连续 N 秒无输出」。三项上限均为 3600 秒。
 
+思考强度「超高」在 Codex 映射为 `xhigh`，「高」仍映射为 `high`；Claude 与 agy 的「超高」映射为 `high`，ACP 仅在选项包含 `xhigh` 时使用它，否则使用 `high`。固定模型位置可保存同一模型的思考覆盖，tier 与备选保持预设值；思考空串删除该位置覆盖。
+
 pi 思考档位读取 `~/.pi/agent/models-store.json` 中模型的 `thinkingLevelMap`：所设档位不受支持时按最近可用档位调整（不降到 `off`，除非设的就是「关」），派发记录、run 摘要节点的 `thinking`（仅调整时写出）与 `config show` 的 `effective.thinking` 记为「已调整为：<档位>」；受支持或读不到元数据时保持原值。pi 输出过滤 `message_update` 事件，最终消息 `stopReason` 为 `length` 或 `aborted` 时判输出未完成，stderr 的 `No project session found` 警告不作为错误正文。
 单路输出超过 4 MB 时按行边界保留开头 1 MB 与结尾 3 MB，中间丢弃。stdout 被截断且输出解析失败（不带模型真身或额度信息）时错误为「输出超过 4 MB，中间被截断」（仅 stderr 被截断时不改写）；codex、kimi 正文解析成功但 stdout 被截断时，节点备注追加「输出超过 4 MB，中间被丢弃，回答可能不完整」。
 
@@ -497,7 +499,7 @@ stderr 写明是哪几家；派发对它们回退一次性 CLI。派发途中不
 `stages[i].nodes[j]` 一一对应，`null` 表示这个位置没设人选；内置预设与
 `presets.json` 里的用户预设都可以有。人选字段 `agent`、`model` 必填，
 `provider` 可为 null；`tier`、`thinking` 空串表示沿用预设的默认值，
-`thinking` 只认 关 / 低 / 中 / 高 / 空串；`fallback` 可为 null，有值时
+`thinking` 只认 关 / 低 / 中 / 高 / 超高 / 空串；`fallback` 可为 null，有值时
 `agent`、`model` 必填；`origin` 是人选来源：`manual`（窗口或命令行手选）/
 `recommended`（一键推荐填的），缺省视为 `manual`。agent 或 model 为空（含空
 白）的人选按没设处理，继续走下面的补人顺序；非法的 `thinking` 不覆盖预设值。
@@ -505,7 +507,7 @@ stderr 写明是哪几家；派发对它们回退一次性 CLI。派发途中不
 version 1 的旧格式不做迁移（从未发布过）：宽松读取当空配置，严格读取报
 「modes.json 是旧格式，删除后重新设置」并退出 1、不覆盖。
 
-派发补人按顺序取第一个成立的：预设节点写死了模型，不动；主 agent 配置里
+派发补人按顺序取第一个成立的：预设节点写死了模型，仅 agent / provider / model 一致的位置配置可覆盖思考强度；主 agent 配置里
 这个位置有人选，用它（`tier`、`thinking` 非空时覆盖预设值，`fallback`
 写进目标）；否则按 `roles.json` 的三个角色补（与现有行为一致，擂台 / 盲审 /
 评审模式整份跳过这一步）；都没有则保持空。同一阶段里至少两个位置有人选时，
@@ -743,7 +745,7 @@ aicross preset remove <id>
 - 至少一个阶段，每个阶段至少一个位置，全模式最多 12 个位置。
 - `role` 只认 出方案 / 执行 / 验收 / 验证 / 拆分；`visibility` 只认
   共享 / 盲；`write` 只认 只读 / 单写者 / worktree；`thinking` 只认
-  关 / 低 / 中 / 高 / 空串。
+  关 / 低 / 中 / 高 / 超高 / 空串。
 - 同一阶段最多一个「单写者」位置（同一目录同时只有一个写者）。
 - 位置的 agent / model 不在这里设（人选走 `set-seat`），传入的一律忽略，
   保存时清空。

@@ -480,6 +480,7 @@ export const THINKING_OPTIONS: ReadonlyArray<{ value: string; label: string }> =
   { value: '低', label: '低' },
   { value: '中', label: '中' },
   { value: '高', label: '高' },
+  { value: '超高', label: '超高' },
 ];
 
 export interface SeatDraft {
@@ -498,7 +499,7 @@ export function seatDraft(node: Pick<ModeSeatNode, 'seat' | 'effective'>): SeatD
   const fallback = base.fallback;
   return {
     personKey: seatKey(base.agent, base.provider, base.model),
-    thinking: base.thinking ?? '',
+    thinking: node.seat?.thinking ?? '',
     fallbackKey: fallback ? seatKey(fallback.agent, fallback.provider, fallback.model) : '',
     tier: node.seat?.tier ?? '',
   };

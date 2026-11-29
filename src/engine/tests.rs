@@ -2127,6 +2127,36 @@ fn task46_fill_seats_reports_all_four_sources() {
     assert!(filled.stages[2].nodes[1].model.is_empty());
 }
 
+#[test]
+fn fixed_model_thinking_ignores_stale_seat_identity() {
+    let mut preset = crate::orchestration::builtin_presets().into_iter()
+        .find(|preset| preset.id == "builtin-economy").unwrap();
+    let fixed = &mut preset.stages[0].nodes[0];
+    fixed.agent = "pi".into();
+    fixed.provider = Some("p".into());
+    fixed.model = "m".into();
+    fixed.thinking = "低".into();
+    for (agent, provider, model, thinking, expected) in [
+        ("pi", Some("p"), "m", "超高", "超高"),
+        ("codex", Some("p"), "m", "超高", "低"),
+        ("pi", Some("other"), "m", "超高", "低"),
+        ("pi", Some("p"), "other", "超高", "低"),
+        ("pi", Some("p"), "m", "无效", "低"),
+        ("pi", Some("p"), "m", "", "低"),
+    ] {
+        let seats = vec![vec![Some(crate::orchestration::SeatChoice {
+            thinking: thinking.into(), ..task46_seat(agent, provider, model)
+        })]];
+        let (filled, sources) = fill_seats(&preset, &RoleSettings::default(), Some(&seats));
+        let node = &filled.stages[0].nodes[0];
+        assert_eq!(node.agent, "pi");
+        assert_eq!(node.provider.as_deref(), Some("p"));
+        assert_eq!(node.model, "m");
+        assert_eq!(node.thinking, expected);
+        assert_eq!(sources[0][0], "预设");
+    }
+}
+
 /// tier / thinking 空串沿用预设值，非空覆盖；fallback 写进 Target.fallback。
 #[test]
 fn task46_fill_seats_overrides_tier_thinking_and_writes_fallback() {
@@ -2202,7 +2232,7 @@ fn task46_fill_seats_ignores_empty_seat_and_invalid_thinking() {
         Some(task46_seat("pi", Some("zai"), " ")),
         // thinking 非法：位置生效，但 thinking 沿用预设的「中」。
         Some(crate::orchestration::SeatChoice {
-            thinking: "超高".into(),
+            thinking: "无效".into(),
             ..task46_seat("pi", Some("zai"), "glm-4.7")
         }),
     ]];
