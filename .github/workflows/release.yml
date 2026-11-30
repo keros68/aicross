@@ -10,8 +10,8 @@ on:
         description: 'Release tag (e.g. v2.0.1); defaults to current ref/version'
         required: false
         type: string
-      publish:
-        description: 'Publish immediately as Latest (unchecked keeps Draft)'
+      draft:
+        description: 'Keep as Draft instead of publishing immediately'
         required: false
         default: false
         type: boolean
@@ -42,7 +42,7 @@ jobs:
         shell: bash
         env:
           INPUT_TAG: ${{ inputs.tag }}
-          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_DRAFT: ${{ inputs.draft }}
         run: |
           set -euo pipefail
           tauri_ver="$(node -p "require('./tauri.conf.json').version")"
@@ -68,9 +68,9 @@ jobs:
             exit 1
           fi
 
-          publish="false"
-          if [ "$INPUT_PUBLISH" = "true" ]; then
-            publish="true"
+          publish="true"
+          if [ "$INPUT_DRAFT" = "true" ]; then
+            publish="false"
           fi
 
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
