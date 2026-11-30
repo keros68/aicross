@@ -1,0 +1,307 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v2.0.1); defaults to current ref/version'
+        required: false
+        type: string
+      publish:
+        description: 'Publish immediately as Latest (unchecked keeps Draft)'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Verify version and tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      publish: ${{ steps.meta.outputs.publish }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate version alignment
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          tauri_ver="$(node -p "require('./tauri.conf.json').version")"
+          ui_ver="$(node -p "require('./src-ui/package.json').version")"
+          cargo_ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+
+          if [ "$tauri_ver" != "$ui_ver" ] || [ "$tauri_ver" != "$cargo_ver" ]; then
+            echo "Version mismatch: tauri.conf.json=$tauri_ver, src-ui/package.json=$ui_ver, Cargo.toml=$cargo_ver" >&2
+            exit 1
+          fi
+
+          if [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+          else
+            tag="v${tauri_ver}"
+          fi
+
+          expected_tag="v${tauri_ver}"
+          if [ "$tag" != "$expected_tag" ]; then
+            echo "Tag ($tag) does not match version ($expected_tag)" >&2
+            exit 1
+          fi
+
+          publish="false"
+          if [ "$INPUT_PUBLISH" = "true" ]; then
+            publish="true"
+          fi
+
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${tauri_ver}" >> "$GITHUB_OUTPUT"
+          echo "publish=${publish}" >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    name: Build Windows (x64)
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        working-directory: src-ui
+        run: npm ci
+
+      - name: Build and sign Windows bundles
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrEmpty($env:TAURI_SIGNING_PRIVATE_KEY) -or [string]::IsNullOrEmpty($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) {
+            throw "Missing TAURI_SIGNING_PRIVATE_KEY or TAURI_SIGNING_PRIVATE_KEY_PASSWORD secret."
+          }
+          npx --yes -p @tauri-apps/cli@2 tauri build
+          if ($LASTEXITCODE -ne 0) { throw "tauri build failed with exit code $LASTEXITCODE" }
+
+      - name: Stage Windows artifacts
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = "dist-windows"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $setup = "target/release/bundle/nsis/aicross_${env:VERSION}_x64-setup.exe"
+          $sig = "${setup}.sig"
+          $msi = Get-ChildItem "target/release/bundle/msi/aicross_${env:VERSION}_*.msi" | Select-Object -First 1
+          if (-not (Test-Path $setup)) { throw "Missing $setup" }
+          if (-not (Test-Path $sig)) { throw "Missing $sig" }
+          if (-not $msi) { throw "Missing MSI bundle" }
+          Copy-Item $setup $stage
+          Copy-Item $sig $stage
+          Copy-Item $msi.FullName $stage
+          Get-ChildItem $stage | Select-Object Name, Length
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist-windows/
+          retention-days: 7
+
+  build-macos:
+    name: Build macOS (Apple Silicon)
+    needs: prepare
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        working-directory: src-ui
+        run: npm ci
+
+      - name: Build and sign macOS bundles
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || [ -z "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" ]; then
+            echo "Missing TAURI_SIGNING_PRIVATE_KEY or TAURI_SIGNING_PRIVATE_KEY_PASSWORD secret." >&2
+            exit 1
+          fi
+          npx --yes -p @tauri-apps/cli@2 tauri build --target aarch64-apple-darwin --bundles app,dmg
+
+      - name: Stage macOS artifacts
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          stage="dist-macos"
+          mkdir -p "$stage"
+          bundle="target/aarch64-apple-darwin/release/bundle"
+          dmg="$(ls "$bundle"/dmg/aicross_"${VERSION}"_*.dmg | head -n 1)"
+          archive="$bundle/macos/aicross.app.tar.gz"
+          sig="${archive}.sig"
+          [ -f "$dmg" ] || { echo "Missing DMG bundle" >&2; exit 1; }
+          [ -f "$archive" ] || { echo "Missing $archive" >&2; exit 1; }
+          [ -f "$sig" ] || { echo "Missing $sig" >&2; exit 1; }
+          cp "$dmg" "$stage/"
+          cp "$archive" "$stage/aicross_aarch64.app.tar.gz"
+          cp "$sig" "$stage/aicross_aarch64.app.tar.gz.sig"
+          ls -lh "$stage"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist-macos/
+          retention-days: 7
+
+  publish:
+    name: Merge latest.json and create release
+    needs: [prepare, build-windows, build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: release-assets/windows
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-macos
+          path: release-assets/macos
+
+      - name: Build merged latest.json and publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          PUBLISH: ${{ needs.prepare.outputs.publish }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          win_setup="release-assets/windows/aicross_${VERSION}_x64-setup.exe"
+          win_sig="${win_setup}.sig"
+          win_msi="$(ls release-assets/windows/aicross_${VERSION}_*.msi | head -n 1)"
+          mac_dmg="$(ls release-assets/macos/aicross_${VERSION}_*.dmg | head -n 1)"
+          mac_tar="release-assets/macos/aicross_aarch64.app.tar.gz"
+          mac_sig="${mac_tar}.sig"
+
+          for f in "$win_setup" "$win_sig" "$win_msi" "$mac_dmg" "$mac_tar" "$mac_sig"; do
+            [ -f "$f" ] || { echo "Missing staged file: $f" >&2; exit 1; }
+          done
+
+          # Reuse existing release notes if a draft already exists; otherwise use tag annotation or commit subject.
+          notes=""
+          if gh release view "$TAG" --json body --jq '.body' > release-notes.txt 2>/dev/null; then
+            notes="$(cat release-notes.txt)"
+          fi
+          if [ -z "${notes// }" ]; then
+            notes="$(git tag -l --format='%(contents)' "$TAG" 2>/dev/null || true)"
+          fi
+          if [ -z "${notes// }" ]; then
+            notes="$(git log -1 --pretty=%B "$GITHUB_SHA")"
+          fi
+
+          NOTES="$notes" WIN_SIG="$win_sig" MAC_SIG="$mac_sig" node -e '
+            const fs = require("fs");
+            const { VERSION, REPO, NOTES, WIN_SIG, MAC_SIG } = process.env;
+            const winSig = fs.readFileSync(WIN_SIG, "utf8").trim();
+            const macSig = fs.readFileSync(MAC_SIG, "utf8").trim();
+            if (!winSig || !macSig) throw new Error("Empty updater signature");
+            const manifest = {
+              version: VERSION,
+              notes: (NOTES || "").trim(),
+              pub_date: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
+              platforms: {
+                "windows-x86_64": {
+                  signature: winSig,
+                  url: `https://github.com/${REPO}/releases/download/v${VERSION}/aicross_${VERSION}_x64-setup.exe`,
+                },
+                "darwin-aarch64": {
+                  signature: macSig,
+                  url: `https://github.com/${REPO}/releases/download/v${VERSION}/aicross_aarch64.app.tar.gz`,
+                },
+              },
+            };
+            fs.writeFileSync("release-assets/latest.json", JSON.stringify(manifest, null, 2));
+          '
+
+          assets=(
+            "$win_setup"
+            "$win_msi"
+            "$mac_dmg"
+            "$mac_tar"
+            "release-assets/latest.json"
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+            if [ "$PUBLISH" = "true" ]; then
+              gh release edit "$TAG" --draft=false --latest
+            fi
+          else
+            if [ "$PUBLISH" = "true" ]; then
+              gh release create "$TAG" "${assets[@]}" --title "$TAG" --notes "$notes" --latest
+            else
+              gh release create "$TAG" "${assets[@]}" --title "$TAG" --notes "$notes" --draft
+            fi
+          fi
