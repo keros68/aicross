@@ -1,4 +1,4 @@
-//! 盲审固定槽位目录：给会把每次工作目录写进本地历史索引的 CLI（kimi、agy）
+//! 盲审固定槽位目录：给会把每次工作目录写进本地历史索引的 CLI（kimi）
 //! 复用 `<AICROSS_HOME>/blind/<prefix>-1..8`，跑完再归档回 `runs/<run_id>/<node_id>`。
 
 use crate::file_lock::FileLock;
@@ -10,11 +10,10 @@ pub(crate) const SLOT_COUNT: usize = 8;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const SHARING_RETRY_DELAYS_MS: [u64; 6] = [25, 50, 100, 200, 400, 800];
 
-/// 需要固定槽位目录的通道前缀（kimi、agy）。
+/// 需要固定槽位目录的通道前缀（kimi）。
 pub(crate) fn blind_slot_prefix(agent: &str) -> Option<&'static str> {
     match crate::channels::normalize_agent(agent) {
         "kimi" => Some("kimi"),
-        "agy" => Some("agy"),
         _ => None,
     }
 }
@@ -413,9 +412,9 @@ mod tests {
     }
 
     #[test]
-    fn agy_uses_blind_slots_and_non_slot_agents_stay_none() {
+    fn kimi_uses_blind_slots_and_non_slot_agents_stay_none() {
         assert_eq!(blind_slot_prefix("kimi"), Some("kimi"));
-        assert_eq!(blind_slot_prefix("agy"), Some("agy"));
+        assert_eq!(blind_slot_prefix("agy"), None);
         assert_eq!(blind_slot_prefix("claude"), None);
         assert_eq!(blind_slot_prefix("codex"), None);
         assert_eq!(blind_slot_prefix("pi"), None);

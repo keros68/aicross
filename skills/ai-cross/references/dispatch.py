@@ -15,7 +15,7 @@ ai-cross 的派发脚本：按 manifest 的默认人选做盲审、把活派给�
       让别家干活：把任务文本原样发给执行者（默认取 manifest 的默认执行者），--file 附参考材料。
       执行者只交回文字，落盘与跑测试由宿主做；pi、claude 没有工具，codex 读得到本机文件，
       kimi 没有只读档。同样不带 --go 只出方案。
-      --read-dir：让执行者进这个目录自己读文件，工具收窄到只读（kimi、agy 不支持）。
+      --read-dir：让执行者进这个目录自己读文件，工具收窄到只读（kimi 不支持）。
 
   smoke (--entry ID ... | --all) [--timeout 秒]
       给条目里每个档位的模型各发一句「只回复两个字：收到」，把通过或失败记进 manifest。
@@ -305,7 +305,7 @@ def run_process(cmd, cwd, timeout, stdin_text=None, *, pi_json=False, env_extra=
 
 
 def exe(pick):
-    """manifest 记了绝对路径就用它（kimi、agy 常不在 PATH 里），否则按命令名找。"""
+    """manifest 记了绝对路径就用它（kimi 常不在 PATH 里），否则按命令名找。"""
     return pick.get("path") or pick["channel"].split(":", 1)[0]
 
 
@@ -485,57 +485,6 @@ class kimi_oneshot_dir:
         return False
 
 
-class agy_blind_slot:
-    """为不进项目只读目录的 agy 调用复用 <AICROSS_HOME>/blind/agy-1..8，进入与退出时清空。"""
-
-    SLOT_COUNT = 8
-
-    def __init__(self, timeout):
-        self.timeout = timeout
-        self.blind_root = inventory.data_root() / "blind"
-        self.workdir = None
-        self.handle = None
-
-    def __enter__(self):
-        self.blind_root.mkdir(parents=True, exist_ok=True)
-        deadline = time.monotonic() + max(0, self.timeout)
-        while True:
-            for index in range(1, self.SLOT_COUNT + 1):
-                lock_path = self.blind_root / f"agy-{index}.lock"
-                handle = open(lock_path, "a+")
-                try:
-                    _try_lock_handle(handle)
-                except OSError:
-                    handle.close()
-                    continue
-                workdir = self.blind_root / f"agy-{index}"
-                try:
-                    _reset_dir(workdir)
-                    clean = not any(workdir.iterdir())
-                except OSError:
-                    clean = False
-                if not clean:  # 清不干净的槽位不给盲位置用：放锁，换下一个
-                    _unlock_handle(handle)
-                    handle.close()
-                    continue
-                self.handle = handle
-                self.workdir = workdir
-                return self.workdir, None
-            if time.monotonic() >= deadline:
-                return None, f"等了 {self.timeout} 秒，8 个 agy 盲审槽位都在使用中，这一路没派"
-            time.sleep(0.2)
-
-    def __exit__(self, *exc):
-        if self.handle is None:
-            return False
-        try:
-            _reset_dir(self.workdir)
-        finally:
-            _unlock_handle(self.handle)
-            self.handle.close()
-        return False
-
-
 def _find_usage(obj):
     if isinstance(obj, dict):
         if isinstance(obj.get("usage"), dict):
@@ -683,122 +632,9 @@ def pi_supported_thinking(pick):
         return None
 
 
-AGY_INLINE_LIMIT = 200 * 1024
-AGY_READONLY_NOTE = "只用只读文件工具（read_file、view_file、list_dir、find_by_name、grep_search），不能执行命令或修改文件。"
-# 规则必须带目标：agy 1.5.8 实测只写类别名（如 "write_file"）时不生效。
-AGY_READONLY_DENY = ("write_file(*)", "command(*)", "mcp(*)")
-_AGY_LIVE_VERSIONS = {}
-
-
-def agy_at_least_1_5(version):
-    if not version:
-        return False
-    trimmed = str(version).strip().lstrip("vV")
-    parts = trimmed.split(".")
-    try:
-        major = int(parts[0])
-    except (ValueError, IndexError):
-        return False
-    minor = 0
-    if len(parts) > 1:
-        digits = "".join(ch for ch in parts[1] if ch.isdigit())
-        if not digits:
-            digits = ""
-        if not digits:
-            return False
-        minor = int(digits)
-    return (major, minor) >= (1, 5)
-
-
-def agy_supports_1_5(pick):
-    """先看 manifest 记的 version；过期且本机程序文件在时补查一次真实版本，避免升级后仍走 <1.5 路径。"""
-    if agy_at_least_1_5(pick.get("version")):
-        return True
-    path = pick.get("path")
-    if not path or not Path(path).is_file():
-        return False
-    if path not in _AGY_LIVE_VERSIONS:
-        _AGY_LIVE_VERSIONS[path] = inventory.cli_version(path)
-    return agy_at_least_1_5(_AGY_LIVE_VERSIONS[path])
-
-
-def _extract_jetski_no_output(stderr):
-    for line in (stderr or "").splitlines():
-        if "jetski: no output produced" in line:
-            return line.strip()[:300]
-    return None
-
-
-def _contains_output_token_limit(*texts):
-    return any("exceeded the output token limit" in (text or "").lower() for text in texts)
-
-
 def call_agy(pick, prompt, cwd, timeout, thinking, blind=True, tools=False):
     out = base_result()
-    agy_1_5 = agy_supports_1_5(pick)
-    if tools and not agy_1_5:
-        out["status"] = "skipped"
-        out["error"] = "agy 在无头模式下连读文件都会被拒，不能让它自己进项目读；换一个条目，或把材料用 --file 附上"
-        return out
-    cmd = [exe(pick), "--model", pick["model"], "--print-timeout", f"{max(1, timeout // 60)}m",
-           "--input-format", "stream-json", "--output-format", "stream-json"]
-    if blind:
-        cmd.extend(["--project", "aicross"])
-    settings_path = None
-    try:
-        if agy_1_5:
-            scratch = inventory.data_root() / "scratch"
-            scratch.mkdir(parents=True, exist_ok=True)
-            settings_path = scratch / f"agy-readonly-{uuid.uuid4().hex}.json"
-            write_utf8(settings_path, json.dumps({"permissions": {"deny": list(AGY_READONLY_DENY)}}, ensure_ascii=False))
-            cmd.extend(["--settings", str(settings_path)])
-        if tools:
-            sent_prompt = f"{prompt}\n\n{AGY_READONLY_NOTE}" if agy_1_5 else prompt
-            line = json.dumps({"event": "user", "message": {"role": "user", "content": sent_prompt}}, ensure_ascii=False) + "\n"
-            out["exit_code"], out["raw"], out["stderr"], err = run_process(cmd, cwd, timeout + 30, line)
-        else:
-            with agy_blind_slot(timeout) as (slot_dir, lock_error):
-                if lock_error:
-                    out["error"] = lock_error
-                    return out
-                sent_prompt = prompt
-                if agy_1_5 and blind and len(prompt.encode("utf-8")) > AGY_INLINE_LIMIT:
-                    # 材料改走文件时，模板里那句「不要使用任何工具」与「先读 REQUEST.md」相抵，换成只许读这一个文件
-                    write_utf8(slot_dir / "REQUEST.md", prompt.replace(NO_TOOLS, NO_TOOLS_FILE))
-                    sent_prompt = f"完整任务与待审材料在当前目录的 REQUEST.md，请先完整读取后再按其要求作答。\n\n{AGY_READONLY_NOTE}"
-                line = json.dumps({"event": "user", "message": {"role": "user", "content": sent_prompt}}, ensure_ascii=False) + "\n"
-                out["exit_code"], out["raw"], out["stderr"], err = run_process(cmd, str(slot_dir), timeout + 30, line)
-    finally:
-        if settings_path is not None:
-            settings_path.unlink(missing_ok=True)
-    if err:
-        out["error"] = err
-        return out
-    result = None
-    for event in json_lines(out["raw"]):
-        if event.get("event") == "result":
-            result = event.get("result") or {}
-    if not result:
-        if _contains_output_token_limit(out["stderr"], out["raw"]):
-            out["error"] = "回答超过输出上限"
-            return out
-        jetski = _extract_jetski_no_output(out["stderr"])
-        out["error"] = jetski or out["stderr"].strip()[:300] or f"agy 没有给出结果（退出码 {out['exit_code']}）"
-        return out
-    usage = result.get("usage") or {}
-    out["tokens_in"], out["tokens_out"] = usage.get("input_tokens", 0), usage.get("output_tokens", 0)
-    out["cache_read"] = usage.get("cache_read_tokens", 0)
-    out["answer"] = result.get("response") or ""
-    if result.get("status") != "SUCCESS" or not out["answer"].strip():
-        # 退出码是 0 也可能没答：无头模式下工具被拒时 response 为空
-        out["answer"] = ""
-        err_text = result.get("error")
-        if _contains_output_token_limit(str(err_text or ""), out["stderr"], out["raw"]):
-            out["error"] = "回答超过输出上限"
-            return out
-        jetski = _extract_jetski_no_output(out["stderr"])
-        base_err = f"agy 状态 {result.get('status')}，回答为空"
-        out["error"] = f"{base_err}：{jetski}" if jetski else base_err
+    out["error"] = inventory.AGY_RETIRED_REASON
     return out
 
 
@@ -819,7 +655,7 @@ def record_usage(pick, out, project, run_id):
     """把这一路的用量追加到 <AICROSS_HOME>/usage/<年-月>.jsonl，供本机的用量统计工具读取。
 
     只记 claude、codex、pi 与 cc-switch：它们的一次性派发不留会话，各家自己的日志里没有这笔用量。
-    kimi 与 agy 的会话仍由各自的 CLI 保存，不在这里重复记。文件只含用量与归属，不含任务和回答。
+    kimi 的会话仍由其 CLI 保存，不在这里重复记。文件只含用量与归属，不含任务和回答。
     """
     parts = [part for part in out.get("usage") or [] if any(part[k] for k in USAGE_KEYS)]
     if not parts:
@@ -1332,15 +1168,15 @@ def cmd_run(args):
     route = route_line([pick], args.thinking, "执行", f"任务文本{attached}，{size_text(len(prompt.encode('utf-8')))}")
     read_dir = Path(args.read_dir).resolve() if args.read_dir else None
     base = pick["channel"].split(":", 1)[0]
+    if inventory.is_retired_agy(base):
+        inventory.fail(inventory.AGY_RETIRED_REASON, 1)
     if read_dir:
         if not read_dir.is_dir():
             inventory.fail(f"--read-dir 指的目录不存在：{args.read_dir}")
-        agy_can_read = base == "agy" and agy_supports_1_5(pick)
-        if base in ("kimi", "manual") or (base == "agy" and not agy_can_read):
+        if base in ("kimi", "manual"):
             usable = "、".join(e["id"] for e in data["entries"]
-                             if e["channel"].split(":", 1)[0] in ("claude", "codex", "pi", "cc-switch")
-                             or (e["channel"].split(":", 1)[0] == "agy" and agy_supports_1_5(e)))
-            inventory.fail(f"{pick['id']} 不能进目录只读（kimi 没有只读档，1.5.0 以下的 agy 无头模式读不了文件）。"
+                             if e["channel"].split(":", 1)[0] in ("claude", "codex", "pi", "cc-switch"))
+            inventory.fail(f"{pick['id']} 不能进目录只读（kimi 没有只读档）。"
                            f"换一个条目：{usable or '（清单里没有支持只读的通道）'}", 1)
     project = Path(args.project or read_dir or os.getcwd())
     if read_dir:
@@ -1657,7 +1493,7 @@ def main():
                    help="任务文本（UTF-8 文件，要自包含）；两个写法等价，--text-file 与 aicross dispatch 一致")
     x.add_argument("--file", action="append", help="随任务附上的参考材料（UTF-8 文本文件，可重复）")
     x.add_argument("--read-dir", dest="read_dir",
-                   help="让执行者进这个目录自己读文件（只读：能读能搜，不能改）；支持 claude / codex / pi / cc-switch 与 agy 1.5.0+")
+                   help="让执行者进这个目录自己读文件（只读：能读能搜，不能改）；支持 claude / codex / pi / cc-switch")
     x.add_argument("--entry", help="点名执行者（manifest 条目名）；不写就用默认执行者")
     x.add_argument("--tier", choices=inventory.TIERS, help="档位；默认用设默认执行者时定的档，点名时默认 low")
     x.add_argument("--model", help="仅本次点名模型 ID，不修改 manifest；review 只支持单路")

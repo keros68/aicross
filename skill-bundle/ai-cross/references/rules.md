@@ -11,7 +11,7 @@
 | aicross 引擎（可选） | `aicross dispatch/status/adopt/cancel/open`（本机命令行，后台执行，不需要窗口） | 按用户在 aicross 窗口里设的模式与人选 | 全部宿主，需已安装 |
 | 派发脚本 | `dispatch.py review`（审）／`dispatch.py run`（干活）：按 manifest 选人，替你调用下面各外部通道并留痕 | 各条目自己的订阅 | 全部宿主，需 Python 与 manifest |
 | 内部 subagent | scout/worker/heavy | Claude 订阅 | **仅 Claude Code 宿主** |
-| 外部 agent CLI | `codex exec` / `kimi` / `pi` / `agy` 等（gemini/qoder CLI 已下线，见 channels.md） | 各自订阅 | 全部宿主 |
+| 外部 agent CLI | `codex exec` / `kimi` / `pi` 等（gemini/qoder/agy CLI 不作派发通道，见 channels.md） | 各自订阅 | 全部宿主 |
 | 外部 coding plan | `claude -p` + 按进程环境变量覆写（GLM/Kimi 等） | coding plan 订阅 | 全部宿主 |
 | 外部 cc-switch 桥 | `cc_switch.py exec` | 对应 provider | 全部宿主 |
 | **裸 API 直调** | 主 agent 直接 `curl` OpenAI/Anthropic 兼容端点 | API 按量 | 全部宿主 |
@@ -19,9 +19,9 @@
 
 **aicross 引擎（可选）**：ai-cross 的桌面配套程序，安装包在 GitHub Release；入口先查 PATH，macOS 再查 `~/.local/bin/aicross`、`/opt/homebrew/bin/aicross`、`/usr/local/bin/aicross`、`/Applications/aicross.app/Contents/MacOS/aicross`、`~/Applications/aicross.app/Contents/MacOS/aicross`；都未找到才跳过本段。不在 PATH 时后续命令使用入口给出的完整路径。装了就优先走它，按用户在窗口里选好的模式与人选派发（`SKILL.md`「先看装没装 aicross」）——盲审隔离、真身核对、留痕、修正轮与厂商回退都由它在后台执行，不需要打开窗口，skill 只提议、发起和读结果。**只有退出码 3 才回退到下面的 CLI 通道**。用法与边界见 `references/channels.md`「aicross 引擎通道」。没装 aicross 时，审走 `dispatch.py review`，干活走 `dispatch.py run`，脚本不覆盖的派发走下面的通道。
 
-**Antigravity（`agy`）**：订阅式额度窗口，`agy models` 下有 Gemini 3.x、Claude 4.6、GPT-OSS 120B 三家权重——**manifest 里没有 Google 系厂商时，Gemini 能补一个新的厂商轴，交叉验证优先考虑它**。无头模式下连读文件都会被自动拒绝，所以只能当纯文本盲审者：材料全内联、明写不用工具（这正合盲验隔离）。绝不加 `--dangerously-skip-permissions`。见 `references/channels.md`「Antigravity CLI」。
+**Antigravity（`agy`）**：仅作为主宿主支持（在 Antigravity 内调用 `ai-cross` 向其他厂商派发）。因 Google Antigravity 官方消费套餐不支持外部应用或第三方 Agent 包装无头调用，已下线 `agy` 自动派发通道；需要 Gemini 视角时，改为在官方 Antigravity 客户端手动提问，或经 `pi` / 裸 API 通道使用 Google AI Studio API Key。
 
-**按次计费的排最后**：盘点时在 manifest 里标出哪些通道按次真扣钱（没有订阅或 plan 兜底），这类通道排在订阅/plan 通道之后，只在别家都不可用或确需其视角时才派，并写明理由。作者本机的例子：只有 DeepSeek 官方 provider 按次扣钱，跨厂商盲审的第二家默认用 Antigravity 的 Gemini。
+**按次计费的排最后**：盘点时在 manifest 里标出哪些通道按次真扣钱（没有订阅或 plan 兜底），这类通道排在订阅/plan 通道之后，只在别家都不可用或确需其视角时才派，并写明理由。
 
 **裸 API 直调**：无系统提示无工具，token 地板实测 11（对比 `claude -p --tools ""` 12k、不收窄工具时 31k）。但它是**真金白银的按量计费**，在订阅/coding plan 之外——只有按量用户、或需要保住订阅额度做重活时才划算；订阅用户的日常任务直接用订阅内通道，别为省"已付过的 token"去掏钱。命令模板见 `references/channels.md`，**带凭据出网的护栏见 `references/security.md`**（密钥六铁律 + 只读隔离）。
 

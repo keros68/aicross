@@ -400,11 +400,9 @@ pub(crate) fn is_native_model(agent: &str) -> bool {
     is_native_agent(agent) && !third_party_endpoint(agent)
 }
 
-/// 原生模型一般不冒烟；agy 例外（TASK-61）：资源页「测试」走一次最小派发，
-/// 回答非空即通过——无头下工具全被拒时回答为空，读模型清单看不出来。
-/// 结果只写 status 与冒烟详情，验证档仍是 native。
-pub(crate) fn native_smoke_dispatches(agent: &str) -> bool {
-    agent.trim().eq_ignore_ascii_case("agy")
+/// 原生模型一般不冒烟（TASK-91 已下线 agy 派发通道）。
+pub(crate) fn native_smoke_dispatches(_agent: &str) -> bool {
+    false
 }
 
 /// 旧库没有 `verification` 时的推断：原生一律 native；其余按旧 `status`
@@ -879,7 +877,9 @@ fn verification_rank(verification: &str) -> u8 {
 /// model.agent 冗余字段。
 pub fn ensure_agents(store: &mut ResourceStore) {
     store.version = 1;
-    store.agents.retain(|agent| agent.id != "cc-switch");
+    store.agents.retain(|agent| {
+        agent.id != "cc-switch" && !crate::agent_catalog::is_retired_agy(&agent.id)
+    });
     for entry in crate::agent_catalog::SUPPORTED_AGENTS {
         if store.agents.iter().all(|agent| agent.id != entry.id) {
             store.agents.push(ResourceAgent {
@@ -1081,7 +1081,6 @@ fn prepare_plain_detection(agent_id: &str) -> PreparedAgentDetection {
         (Some(ModelSource::ClaudeHelp), _) => Some(Ok(claude_presets(resolved.as_ref()))),
         (Some(ModelSource::CodexCache), _) => Some(detect_codex()),
         (Some(ModelSource::KimiConfig), _) => Some(detect_kimi()),
-        (Some(ModelSource::AgyModels), Some(binary)) => Some(detect_agy(binary)),
         (Some(ModelSource::CursorModels), Some(binary)) => {
             let (models, error) = cursor_models_or_mark_missing(detect_cursor(binary));
             if error.is_some() {
@@ -1410,31 +1409,6 @@ fn listed_model(id: &str, agent: &str, thinking: &str, source: &str, meta: &str)
         source,
         meta,
     )
-}
-
-fn detect_agy(binary: &Path) -> Result<Vec<ResourceModel>, String> {
-    let stdout = run_model_list(binary, &["models"], "agy models")?;
-    parse_agy_models(&stdout, &source_read("agy models"))
-}
-
-/// `agy models`（1.3.1 实测）：首行 `Fetching available models...`，其后每行
-/// 「id<TAB>显示名」。不含 TAB 的行一律跳过。
-fn parse_agy_models(stdout: &str, source: &str) -> Result<Vec<ResourceModel>, String> {
-    let models = stdout
-        .lines()
-        .filter_map(|line| {
-            let (id, name) = line.split_once('\t')?;
-            let id = id.trim();
-            (!id.is_empty() && !id.contains(' ')).then(|| {
-                listed_model(id, "agy", "支持", source, name.trim())
-            })
-        })
-        .collect::<Vec<_>>();
-    if models.is_empty() {
-        Err("agy models 没有列出模型".to_string())
-    } else {
-        Ok(models)
-    }
 }
 
 /// fix-61-r1 7：`cursor-agent models` 解析失败时按「事实源里没有」合并空清单，
@@ -2234,16 +2208,6 @@ pub(crate) fn detected_agent_version(agent_id: &str) -> Option<String> {
     }
 }
 
-struct SmokeSettingsFile(Option<PathBuf>);
-
-impl Drop for SmokeSettingsFile {
-    fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
 fn claude_base_url_from_settings(contents: &str) -> Option<String> {
     let value: Value = serde_json::from_str(contents).ok()?;
     value
@@ -2269,30 +2233,13 @@ fn run_smoke_registered(
     model: &ResourceModel,
     registry_key: Option<&str>,
 ) -> Result<SmokeSuccess, String> {
+    if crate::agent_catalog::is_retired_agy(&model.agent) {
+        return Err(crate::agent_catalog::AGY_RETIRED_REASON.to_string());
+    }
     let session_dir = aicross_root().ok().map(|root| root.join("sessions").join("smoke"));
     if let Some(dir) = &session_dir {
         let _ = fs::create_dir_all(dir);
     }
-    // agy 冒烟走固定盲审槽位 `$AICROSS_HOME/blind/agy-1..8`（TASK-75 阶段 2），
-    // 结束前由 Drop 清空并放锁；其余纯文本未实测通道仍在专属空目录里跑，
-    // 返回前（含失败、超时）由 SmokeScratch 的 Drop 删掉；>= 1.5.0 时在 scratch
-    // 下写一份只读 settings 文件（位于工作目录之外），返回前随 SmokeSettingsFile 的 Drop 清理。
-    let agy_1_5 = model.agent.trim().eq_ignore_ascii_case("agy")
-        && crate::agent_catalog::agy_at_least_1_5(detected_agent_version("agy").as_deref());
-    let settings_guard = if agy_1_5 {
-        if let Ok(root) = aicross_root() {
-            let scratch_root = root.join("scratch");
-            let _ = fs::create_dir_all(&scratch_root);
-            let settings_path = scratch_root.join(format!("smoke-agy-settings-{}.json", Uuid::new_v4()));
-            fs::write(&settings_path, channels::agy_readonly_settings_json())
-                .map_err(|error| format!("写入冒烟权限文件失败 {}：{error}", settings_path.display()))?;
-            SmokeSettingsFile(Some(settings_path))
-        } else {
-            SmokeSettingsFile(None)
-        }
-    } else {
-        SmokeSettingsFile(None)
-    };
     let invocation = channels::build_invocation_full(
         &model.agent,
         &model.provider,
@@ -2309,8 +2256,6 @@ fn run_smoke_registered(
         None,
         false, // 冒烟只读，不给写工具（第 4 期新增 writable 参数）
         Duration::from_secs(SMOKE_TIMEOUT_SECS),
-        channels::AgyToolMode::NoTools,
-        settings_guard.0.as_deref(),
     )?;
     let scratch = match aicross_root() {
         Ok(root) => SmokeScratch::create_in_with(
@@ -2365,20 +2310,13 @@ fn run_smoke_registered(
     }
 }
 
-/// 冒烟隔离目录（fix-61-r1 3 / TASK-75 阶段 2）：agy 抢占 `$AICROSS_HOME/blind/agy-1..8`
-/// 固定槽位（离开作用域清空并放锁），其余只看文字的未实测 agent 用一次性
-/// `$AICROSS_HOME/scratch/smoke-<agent>-<uuid>`（离开作用域删除）。
-enum SmokeScratch {
-    Slot(crate::blind_slot::BlindSlotGuard),
-    TempDir(PathBuf),
-}
+/// 冒烟隔离目录：只看文字的通道用一次性 `$AICROSS_HOME/scratch/smoke-<agent>-<uuid>`
+/// （离开作用域删除）。
+struct SmokeScratch(PathBuf);
 
 impl SmokeScratch {
     fn path(&self) -> &Path {
-        match self {
-            Self::Slot(guard) => guard.dir(),
-            Self::TempDir(path) => path.as_path(),
-        }
+        self.0.as_path()
     }
 
     #[cfg(test)]
@@ -2389,18 +2327,9 @@ impl SmokeScratch {
     fn create_in_with(
         root: &Path,
         agent: &str,
-        timeout: Duration,
-        is_cancelled: impl FnMut() -> bool,
+        _timeout: Duration,
+        _is_cancelled: impl FnMut() -> bool,
     ) -> Result<Option<SmokeScratch>, String> {
-        if agent.trim().eq_ignore_ascii_case("agy") {
-            let guard = crate::blind_slot::BlindSlotGuard::acquire_with_cancel(
-                &root.join("blind"),
-                "agy",
-                timeout,
-                is_cancelled,
-            )?;
-            return Ok(Some(Self::Slot(guard)));
-        }
         if !crate::agent_catalog::is_text_only(agent) {
             return Ok(None);
         }
@@ -2409,15 +2338,13 @@ impl SmokeScratch {
             .join(format!("smoke-{}-{}", agent.trim().to_ascii_lowercase(), Uuid::new_v4()));
         fs::create_dir_all(&path)
             .map_err(|error| format!("创建冒烟目录失败 {}：{error}", path.display()))?;
-        Ok(Some(Self::TempDir(path)))
+        Ok(Some(Self(path)))
     }
 }
 
 impl Drop for SmokeScratch {
     fn drop(&mut self) {
-        if let Self::TempDir(path) = self {
-            let _ = fs::remove_dir_all(path);
-        }
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -4271,12 +4198,12 @@ model = "kimi-for-coding"
             .iter()
             .map(|agent| (agent.id.as_str(), agent.detected))
             .collect();
-        // TASK-61：支持清单里其余五家按未安装列出。
+        // TASK-91：支持清单里其余四家按未安装列出（agy 已下线）。
         assert_eq!(
             detected,
             vec![
                 ("claude", true), ("codex", true), ("kimi", false), ("pi", true),
-                ("agy", false), ("cursor", false), ("codebuddy", false), ("copilot", false),
+                ("cursor", false), ("codebuddy", false), ("copilot", false),
                 ("qoder", false),
             ]
         );
@@ -4337,12 +4264,12 @@ model = "kimi-for-coding"
             .iter()
             .map(|agent| (agent.id.as_str(), agent.detected))
             .collect();
-        // TASK-61：支持清单里其余五家按未安装列出。
+        // TASK-91：支持清单里其余四家按未安装列出（agy 已下线）。
         assert_eq!(
             detected,
             vec![
                 ("claude", true), ("codex", false), ("kimi", false), ("pi", true),
-                ("agy", false), ("cursor", false), ("codebuddy", false), ("copilot", false),
+                ("cursor", false), ("codebuddy", false), ("copilot", false),
                 ("qoder", false),
             ]
         );
@@ -5415,7 +5342,7 @@ model = "kimi-for-coding"
             .iter()
             .map(|agent| (agent.id.as_str(), agent.name.as_str()))
             .collect();
-        // TASK-61：骨架按支持清单补齐，固定四家在前、名称不变
+        // TASK-61 / TASK-91：骨架按支持清单补齐，固定四家在前、名称不变（agy 已下线）
         assert_eq!(
             names,
             vec![
@@ -5423,7 +5350,6 @@ model = "kimi-for-coding"
                 ("codex", "Codex"),
                 ("kimi", "Kimi Code"),
                 ("pi", "pi agent"),
-                ("agy", "Antigravity"),
                 ("cursor", "Cursor"),
                 ("codebuddy", "WorkBuddy / CodeBuddy"),
                 ("copilot", "GitHub Copilot CLI"),
@@ -6273,39 +6199,6 @@ exit 2
         }
     }
 
-    /// TASK-61：`agy models` 的「id<TAB>显示名」行（1.3.1 真机输出节选），
-    /// 跳过 `Fetching available models...`；原生、官方订阅、厂商按模型分开。
-    #[test]
-    fn task61_parse_agy_models_skips_banner_and_splits_vendors() {
-        set_claude_third_party(false);
-        let stdout = "Fetching available models...\n\
-gemini-3.8-flash-high\tGemini 3.8 Flash (High)\n\
-gemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n\
-claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n\
-gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n\
-\n";
-        let models = parse_agy_models(stdout, "来源：读取 agy models · 2026-10-07").unwrap();
-        let summary: Vec<(&str, &str)> =
-            models.iter().map(|model| (model.id.as_str(), model.vendor.as_str())).collect();
-        assert_eq!(
-            summary,
-            vec![
-                ("gemini-3.8-flash-high", "Google"),
-                ("gemini-3.8-flash-low", "Google"),
-                ("claude-opus-5-5-low", "Anthropic"),
-                ("gpt-oss-120b-medium", "OpenAI"),
-            ]
-        );
-        for model in &models {
-            assert_eq!(model.agent, "agy");
-            assert_eq!(model.provider, "");
-            assert_eq!(model.verification, VERIFICATION_NATIVE);
-            assert_eq!(model.billing_source, "官方订阅");
-        }
-        assert_eq!(models[0].meta, "Gemini 3.8 Flash (High)");
-        assert!(parse_agy_models("Fetching available models...\n", "s").is_err());
-    }
-
     /// TASK-61：cursor-agent models 按「id - 显示名」解析（假输出）；解析不出报错。
     #[test]
     fn task61_parse_cursor_models_with_fake_output() {
@@ -6348,41 +6241,21 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n\
         assert!(qoder.iter().all(|model| model.vendor == VENDOR_UNKNOWN));
     }
 
-    /// fix-61-r1 3 / TASK-75 阶段 2：agy 冒烟改走 `$AICROSS_HOME/blind/agy-1..8`
-    /// 固定槽位，离开作用域（成功、失败、超时都一样）即清空并放锁；未实测只看文字的
-    /// cursor 等仍在 `$AICROSS_HOME/scratch/` 建专属空目录并在离开作用域删除；其余 agent 不建。
+    /// TASK-91：agy 下线后不再为其分配冒烟槽位，非纯文本通道均不建临时目录。
     #[test]
-    fn task61_r1_agy_smoke_scratch_is_private_and_removed() {
-        let root = crate::paths::test_temp_dir().join(format!("aicross-t61-smoke-{}", Uuid::new_v4()));
-        let first = SmokeScratch::create_in(&root, "agy").unwrap().unwrap();
-        let second = SmokeScratch::create_in(&root, "agy").unwrap().unwrap();
-        assert_eq!(first.path(), root.join("blind").join("agy-1"));
-        assert_eq!(second.path(), root.join("blind").join("agy-2"));
-        assert!(fs::read_dir(first.path()).unwrap().next().is_none(), "空目录");
-        fs::write(first.path().join("dirty.txt"), b"leftover").unwrap();
-        let first_path = first.path().to_path_buf();
-        drop(first);
-        assert!(fs::read_dir(&first_path).unwrap().next().is_none(), "离开作用域应清空槽位");
-        // 放锁后下一路复用 1 号槽位。并行测试里别的线程 fork 子进程时会短暂继承
-        // 锁文件句柄，先等 1 号锁确实可抢，再断言复用。
-        let lock_path = root.join("blind").join("agy-1.lock");
-        let freed = (0..100).any(|_| {
-            let free = crate::file_lock::FileLock::try_acquire(&lock_path).unwrap().is_some();
-            if !free {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            free
-        });
-        assert!(freed, "离开作用域应放锁");
-        let reused = SmokeScratch::create_in(&root, "agy").unwrap().unwrap();
-        assert_eq!(reused.path(), first_path);
-        drop(reused);
-        drop(second);
-
-        // 非 agy 不建（未实测与其余内置通道 is_text_only 为 false）
-        for agent in ["claude", "codex", "kimi", "pi", "cursor"] {
+    fn task91_smoke_scratch_skips_retired_agy_and_non_text_only_agents() {
+        let root = crate::paths::test_temp_dir().join(format!("aicross-t91-smoke-{}", Uuid::new_v4()));
+        for agent in ["agy", "claude", "codex", "kimi", "pi", "cursor"] {
             assert!(SmokeScratch::create_in(&root, agent).unwrap().is_none(), "{agent}");
         }
+        let err = run_smoke(&ResourceModel {
+            agent: "agy".into(),
+            id: "gemini-4-carbon-low".into(),
+            ..Default::default()
+        })
+        .err()
+        .expect("agy 冒烟应被拒绝");
+        assert_eq!(err, crate::agent_catalog::AGY_RETIRED_REASON);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -6419,20 +6292,19 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n\
         assert_eq!(models.unwrap().unwrap().len(), 1);
     }
 
-    /// fix-61-r1 4：探测与派发 / 冒烟找 agy 用同一个解析函数，结果一致。
+    /// fix-61-r1 4：探测与派发 / 冒烟找 kimi 用同一个解析函数，结果一致。
     #[test]
-    fn task61_r1_agy_program_resolution_is_shared() {
-        assert_eq!(resolve_cli("agy"), crate::agent_catalog::resolve_program("agy"));
+    fn task61_r1_kimi_program_resolution_is_shared() {
         assert_eq!(resolve_cli("kimi"), crate::agent_catalog::resolve_program("kimi"));
     }
 
-    /// TASK-61：骨架按支持清单补齐并刷新 untested / homepage（旧库缺字段或
-    /// 写错都按清单改正）；agy 是原生，未实测四家不是。
+    /// TASK-61 / TASK-91：骨架按支持清单补齐并刷新 untested / homepage；旧库里的
+    /// agy 条目会被迁移移除。
     #[test]
     fn task61_ensure_agents_fills_untested_and_homepage_from_catalog() {
         set_claude_third_party(false);
         let mut store: ResourceStore = serde_json::from_str(
-            r#"{"version":1,"agents":[{"id":"cursor","name":"x","untested":false}]}"#,
+            r#"{"version":1,"agents":[{"id":"cursor","name":"x","untested":false},{"id":"agy","name":"Antigravity","detected":true}]}"#,
         )
         .unwrap();
         ensure_agents(&mut store);
@@ -6440,13 +6312,9 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n\
         assert!(cursor.untested);
         assert_eq!(cursor.name, "Cursor");
         assert_eq!(cursor.homepage, "https://cursor.com/cli");
-        let agy = store.agents.iter().find(|agent| agent.id == "agy").unwrap();
-        assert!(!agy.untested);
-        assert!(!agy.detected);
-        assert!(agy.models.is_empty());
-        assert!(is_native_model("agy"));
+        assert!(store.agents.iter().all(|agent| agent.id != "agy"));
         assert!(!is_native_model("cursor"));
-        assert!(native_smoke_dispatches("agy"));
+        assert!(!native_smoke_dispatches("agy"));
         assert!(!native_smoke_dispatches("claude"));
         let json = serde_json::to_value(&store).unwrap();
         assert_eq!(json["agents"][0]["untested"], true);

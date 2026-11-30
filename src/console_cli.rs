@@ -1376,17 +1376,20 @@ fn run_config_set_role(
                 return code;
             }
         };
-    // fix-61-r1 2 / TASK-74：planning / execution 的角色默认补的是出方案、拆分
-    // （共享只读）、执行（单写者 / worktree），只接盲的 agent（< 1.5.0 的 agy 与
-    // 未实测四家）不能设成这两个角色；>= 1.5.0 的 agy 支持共享只读与单写者，允许设置。
+    // TASK-91：已下线的 Antigravity 不允许写入任何角色默认。
+    if crate::agent_catalog::is_retired_agy(&agent_id) {
+        let _ = writeln!(stderr, "{}", crate::agent_catalog::AGY_RETIRED_REASON);
+        return 2;
+    }
+    // fix-61-r1 2：planning / execution 的角色默认补的是出方案、拆分（共享只读）、
+    // 执行（单写者 / worktree），只接盲的未实测四家不能设成这两个角色。
     if role != "acceptance" {
-        let agy_version = resources::agent_version_from_root(root, "agy");
         let write = if role == "execution" { "单写者" } else { "只读" };
         if let Some(reason) = crate::agent_catalog::seat_violation_for(
             &agent_id,
             "共享",
             write,
-            agy_version.as_deref(),
+            None,
         ) {
             let _ = writeln!(
                 stderr,
@@ -1579,9 +1582,9 @@ fn resource_state_of(store: Option<&ResourceStore>, target: &Target) -> String {
     state.to_string()
 }
 
-/// 生效人选与它的备选是否违反位置硬规则（只接盲的 agent 落在非盲位置，或
-/// `>= 1.5.0` 的 agy 落在 `worktree` 位置）。返回给 `config show` 的说明；合规为 None。
-fn seat_invalid_reason(target: &Target, agy_version: Option<&str>) -> Option<String> {
+/// 生效人选与它的备选是否违反位置硬规则（已下线的 Antigravity 或只接盲的未实测四家
+/// 落在非盲位置）。返回给 `config show` 的说明；合规为 None。
+fn seat_invalid_reason(target: &Target, _agy_version: Option<&str>) -> Option<String> {
     let fallback_agent = target.fallback.as_ref().map(|fallback| fallback.agent.as_str());
     std::iter::once(target.agent.as_str())
         .chain(fallback_agent)
@@ -1590,16 +1593,11 @@ fn seat_invalid_reason(target: &Target, agy_version: Option<&str>) -> Option<Str
                 agent,
                 &target.visibility,
                 &target.write,
-                agy_version,
+                None,
             )
             .map(|reason| {
-                if target.write == "worktree"
-                    && crate::agent_catalog::agy_at_least_1_5(agy_version)
-                {
-                    format!(
-                        "{reason}：{agent} 不能放在写入方式为「{}」的位置",
-                        target.write
-                    )
+                if crate::agent_catalog::is_retired_agy(agent) {
+                    reason.to_string()
                 } else {
                     format!(
                         "{reason}：{agent} 不能放在可见性为「{}」的位置",
@@ -2808,9 +2806,8 @@ fn place_seat(
             preset.name, node.agent, node.model
         )));
     }
-    // TASK-61 / TASK-74：只接盲位置的 agent（< 1.5.0 的 agy 与未实测四家）不许
-    // 写进共享 / 单写者位置；>= 1.5.0 的 agy 只拒 worktree 位置；人选与备选都查。
-    let agy_version = resources::agent_version_from_root(root, "agy");
+    // TASK-61 / TASK-91：已下线的 Antigravity 不允许写入任何位置；只接盲位置的未实测四家
+    // 不许写进共享 / 单写者位置；人选与备选都查。
     let visibility = &node.visibility;
     let write = &node.write;
     let chosen_agents = std::iter::once(agent_id.as_str())
@@ -2820,15 +2817,10 @@ fn place_seat(
             agent,
             visibility,
             write,
-            agy_version.as_deref(),
+            None,
         ) {
-            let detail = if write == "worktree"
-                && crate::agent_catalog::agy_at_least_1_5(agy_version.as_deref())
-            {
-                format!(
-                    "{reason}：{} 第 {stage} 阶段第 {index} 个位置写入方式为「{write}」，{agent} 只支持盲、只读或单写者位置",
-                    preset.name
-                )
+            let detail = if crate::agent_catalog::is_retired_agy(agent) {
+                reason.to_string()
             } else {
                 format!(
                     "{reason}：{} 第 {stage} 阶段第 {index} 个位置可见性为「{visibility}」，{agent} 只能放在盲位置",
@@ -4251,14 +4243,9 @@ mod tests {
         assert!(stderr.contains("已读取资源库"), "{stderr}");
         let parsed: serde_json::Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
         // 读取层的 ensure_agents 会补齐缺失的内置 agent（codex 不在样板里，补进来）；
-        // TASK-61 起按支持清单补齐九家，每家带 untested 与 homepage。
-        assert_eq!(parsed["agents"].as_array().unwrap().len(), 9);
-        let agy = parsed["agents"].as_array().unwrap().iter()
-            .find(|agent| agent["id"] == "agy").unwrap();
-        assert_eq!(agy["untested"], false);
-        assert_eq!(agy["homepage"], "https://antigravity.google");
-        assert_eq!(agy["state"], "未安装");
-        assert_eq!(agy["models"].as_array().unwrap().len(), 0);
+        // TASK-91 下线 agy 后按支持清单补齐八家，每家带 untested 与 homepage。
+        assert_eq!(parsed["agents"].as_array().unwrap().len(), 8);
+        assert!(parsed["agents"].as_array().unwrap().iter().all(|agent| agent["id"] != "agy"));
         let cursor = parsed["agents"].as_array().unwrap().iter()
             .find(|agent| agent["id"] == "cursor").unwrap();
         assert_eq!(cursor["untested"], true);
@@ -4350,7 +4337,7 @@ mod tests {
         assert_eq!(code, 0, "{stderr}");
         assert_eq!(*seen.lock().unwrap(), vec![Some("D:\\tools\\cc_switch.py".to_string())]);
         assert!(stderr.contains("探测 codex 失败"), "{stderr}");
-        assert!(stderr.contains("已探测 9 个 agent"), "{stderr}");
+        assert!(stderr.contains("已探测 8 个 agent"), "{stderr}");
         let parsed: serde_json::Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
         let kimi = parsed["agents"].as_array().unwrap().iter()
             .find(|agent| agent["id"] == "kimi").unwrap();
@@ -5860,16 +5847,16 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// TASK-61：只接盲位置的 agent 写进共享位置（人选或备选）时 set-seat 拦住，
-    /// 退出码 2；盲位置照常写入。
+    /// TASK-61 / TASK-91：只接盲位置的 agent（cursor）写进共享位置（人选或备选）时
+    /// set-seat 拦住，退出码 2；盲位置照常写入。已下线的 agy 任何位置均被拒。
     #[test]
     fn task61_set_seat_rejects_blind_only_agent_on_shared_seat() {
         let root = fixture_root("t61-seat");
         fs::write(
             root.join("resources.json"),
             r#"{"version":1,"detectedAt":"2026-10-07T09:00:00+08:00","agents":[
-                {"id":"agy","name":"Antigravity","kind":"内置","detected":true,"version":"1.3.1","models":[
-                    {"id":"gemini-3.8-flash-low","agent":"agy","provider":"","vendor":"Google","verification":"native"}
+                {"id":"cursor","name":"Cursor","kind":"内置","detected":true,"version":"1.0.0","untested":true,"models":[
+                    {"id":"gpt-5","agent":"cursor","provider":"","vendor":"OpenAI","verification":"verified"}
                 ]},
                 {"id":"pi","name":"pi agent","kind":"内置","detected":true,"version":"0.86.1","models":[
                     {"id":"glm-4.7","agent":"pi","provider":"zai","vendor":"Zhipu","verification":"verified"}
@@ -5877,46 +5864,44 @@ mod tests {
             ]}"#,
         )
         .unwrap();
-        let agy = || SeatChoice {
-            agent: "agy".into(),
-            model: "gemini-3.8-flash-low".into(),
+        let cursor = || SeatChoice {
+            agent: "cursor".into(),
+            model: "gpt-5".into(),
             ..SeatChoice::default()
         };
-        let (code, message) = config_set_seat_at(&root, "claude", "shared", 1, 1, agy()).unwrap_err();
+        let (code, message) = config_set_seat_at(&root, "claude", "shared", 1, 1, cursor()).unwrap_err();
         assert_eq!(code, 2);
-        assert!(message.contains("纯文本盲审") && message.contains("共享"), "{message}");
+        assert!(message.contains("只接盲") && message.contains("共享"), "{message}");
         let with_fallback = SeatChoice {
             agent: "pi".into(),
             provider: Some("zai".into()),
             model: "glm-4.7".into(),
             fallback: Some(FallbackTarget {
-                agent: "agy".into(),
+                agent: "cursor".into(),
                 provider: None,
-                model: "gemini-3.8-flash-low".into(),
+                model: "gpt-5".into(),
             }),
             ..SeatChoice::default()
         };
         let (code, _) = config_set_seat_at(&root, "claude", "shared", 1, 1, with_fallback).unwrap_err();
         assert_eq!(code, 2);
-        let value = config_set_seat_at(&root, "claude", "blind", 1, 1, agy()).unwrap();
-        assert_eq!(value["stages"][0][0]["seat"]["agent"], "agy");
-        // fix-61-r1 5：effective 的思考强度记实际生效值（模型自带档位）
-        assert_eq!(value["stages"][0][0]["effective"]["thinking"], "由模型决定：low");
+        let value = config_set_seat_at(&root, "claude", "blind", 1, 1, cursor()).unwrap();
+        assert_eq!(value["stages"][0][0]["seat"]["agent"], "cursor");
         assert_eq!(value["stages"][0][0]["effective"]["invalid"], Value::Null);
         let _ = fs::remove_dir_all(root);
     }
 
-    /// fix-61-r1 2：set-role 把只接盲的 agent 设成 planning / execution 退出 2
-    /// （角色默认补的是共享位置）；acceptance 照常写入。`config show` 对生效
-    /// 人选违反位置硬规则的组合（如旧 roles.json 里留下的执行角色默认）标出原因。
+    /// fix-61-r1 2 / TASK-91：set-role 把只接盲的 agent（cursor）设成 planning / execution 退出 2；
+    /// acceptance 照常写入。旧 roles.json 里留下的非法执行角色默认（含已下线的 agy）不补位，
+    /// config show 显示未指定并给原因。
     #[test]
     fn task61_r1_set_role_rejects_blind_only_agent_and_show_marks_invalid() {
         let root = fixture_root("t61-r1-role");
         fs::write(
             root.join("resources.json"),
             r#"{"version":1,"detectedAt":"2026-10-07T09:00:00+08:00","agents":[
-                {"id":"agy","name":"Antigravity","kind":"内置","detected":true,"version":"1.3.1","models":[
-                    {"id":"gemini-3.8-flash-low","agent":"agy","provider":"","vendor":"Google","verification":"native"}
+                {"id":"cursor","name":"Cursor","kind":"内置","detected":true,"version":"1.0.0","untested":true,"models":[
+                    {"id":"gpt-5","agent":"cursor","provider":"","vendor":"OpenAI","verification":"verified"}
                 ]}
             ]}"#,
         )
@@ -5925,20 +5910,20 @@ mod tests {
         for role in ["planning", "execution"] {
             let (code, _, stderr) = run_config_acp(
                 &root,
-                &["aicross", "config", "set-role", role, "--agent", "agy", "--model", "gemini-3.8-flash-low"],
+                &["aicross", "config", "set-role", role, "--agent", "cursor", "--model", "gpt-5"],
                 &acp,
             );
             assert_eq!(code, 2, "{role}: {stderr}");
-            assert!(stderr.contains("纯文本盲审") && stderr.contains(role), "{stderr}");
+            assert!(stderr.contains("只接盲") && stderr.contains(role), "{stderr}");
         }
         assert!(!root.join("roles.json").exists(), "拒绝时不写盘");
         let (code, _, stderr) = run_config_acp(
             &root,
-            &["aicross", "config", "set-role", "acceptance", "--agent", "agy", "--model", "gemini-3.8-flash-low"],
+            &["aicross", "config", "set-role", "acceptance", "--agent", "cursor", "--model", "gpt-5"],
             &acp,
         );
         assert_eq!(code, 0, "{stderr}");
-        // 旧 roles.json 里留下的非法执行角色默认：不补位（fix-fullcheck A5），
+        // 旧 roles.json 里留下的非法执行角色默认（已下线的 agy）：不补位，
         // config show 显示未指定并给原因。
         let mut roles = crate::orchestration::roles_from_strict(&root).unwrap();
         roles.execution = RoleProfile {
@@ -5960,11 +5945,14 @@ mod tests {
         assert_eq!(node["effective"], Value::Null, "{node}");
         assert_eq!(node["source"], "未指定");
         let reason = node["unfilledReason"].as_str().unwrap();
-        assert!(reason.contains("agy/gemini-3.8-flash-low") && reason.contains("纯文本盲审"), "{reason}");
+        assert!(
+            reason.contains("agy/gemini-3.8-flash-low") && reason.contains("已下线自动派发通道"),
+            "{reason}"
+        );
         let _ = fs::remove_dir_all(root);
     }
 
-    /// fix-fullcheck A5：验收角色默认设成 agy（只看得到文字，不填验收位），
+    /// fix-fullcheck A5 / TASK-91：旧 roles.json 里的验收角色默认留着已下线的 agy，
     /// 推荐凑不出合规的验收人选：保存后 `config show` 里验收位是未指定并
     /// 给原因，派发计划里验收节点也没有退回 agy。
     #[test]
@@ -5976,19 +5964,19 @@ mod tests {
             r#"{"version":1,"detectedAt":"2026-10-07T09:00:00+08:00","agents":[
                 {"id":"claude","name":"Claude Code","kind":"内置","detected":true,"models":[
                     {"id":"sonnet","agent":"claude","provider":"","vendor":"Anthropic","verification":"native"}
-                ]},
-                {"id":"agy","name":"Antigravity","kind":"内置","detected":true,"version":"1.3.1","models":[
-                    {"id":"gemini-3.8-flash-low","agent":"agy","provider":"","vendor":"Google","verification":"native"}
                 ]}
             ]}"#,
         )
         .unwrap();
-        let (code, _, stderr) = run_config_acp(
-            &root,
-            &["aicross", "config", "set-role", "acceptance", "--agent", "agy", "--model", "gemini-3.8-flash-low"],
-            &AcpOps::production(),
-        );
-        assert_eq!(code, 0, "{stderr}");
+        let mut roles = crate::orchestration::RoleSettings::default();
+        roles.acceptance = RoleProfile {
+            agent: "agy".into(),
+            provider: String::new(),
+            model: "gemini-3.8-flash-low".into(),
+            tier: String::new(),
+            thinking: "中".into(),
+        };
+        crate::orchestration::save_roles_in(&root, &roles).unwrap();
         let recommended =
             crate::recommend::recommend_at_home(&root, &home, Some("claude"), Some("economy"), true, None)
                 .unwrap();
@@ -6010,7 +5998,7 @@ mod tests {
         assert_eq!(acceptance["source"], "未指定", "{acceptance}");
         assert_eq!(acceptance["effective"], Value::Null);
         assert!(
-            acceptance["unfilledReason"].as_str().unwrap().contains("读不到项目副本"),
+            acceptance["unfilledReason"].as_str().unwrap().contains("已下线自动派发通道"),
             "{acceptance}"
         );
         // 派发计划：与派发同一份补人，验收节点的人选不是 agy。
@@ -6700,8 +6688,8 @@ mod tests {
         fs::write(
             root.join("resources.json"),
             r#"{"version":1,"agents":[
-                {"id":"agy","name":"Antigravity","kind":"内置","detected":true,"version":"1.3.1","models":[
-                    {"id":"gemini-3.8-flash-low","agent":"agy","provider":"","vendor":"Google","verification":"native"}
+                {"id":"cursor","name":"Cursor","kind":"内置","detected":true,"version":"1.0.0","untested":true,"models":[
+                    {"id":"gpt-5","agent":"cursor","provider":"","vendor":"OpenAI","verification":"verified"}
                 ]}
             ]}"#,
         )
@@ -6735,8 +6723,8 @@ mod tests {
                 1,
                 1,
                 SeatChoice {
-                    agent: "agy".into(),
-                    model: "gemini-3.8-flash-low".into(),
+                    agent: "cursor".into(),
+                    model: "gpt-5".into(),
                     ..SeatChoice::default()
                 },
             )
@@ -7810,14 +7798,13 @@ mod tests {
     }
 
     #[test]
-    fn task74_agy_1_5_6_allows_readonly_and_single_writer_but_blocks_worktree() {
-        let root = fixture_root("t74-agy-156");
+    fn task91_set_role_and_set_seat_reject_retired_agy() {
+        let root = fixture_root("t91-agy-retired");
         fs::write(
             root.join("resources.json"),
-            r#"{"version":1,"detectedAt":"2026-11-13T09:00:00+08:00","agents":[
-                {"id":"agy","name":"Antigravity","kind":"内置","detected":true,"version":"1.5.6","models":[
-                    {"id":"gemini-4-carbon-medium","agent":"agy","provider":"","vendor":"Google","verification":"native"},
-                    {"id":"gemini-4-carbon-low","agent":"agy","provider":"","vendor":"Google","verification":"native"}
+            r#"{"version":1,"detectedAt":"2026-11-30T09:00:00+08:00","agents":[
+                {"id":"claude","name":"Claude Code","kind":"内置","detected":true,"models":[
+                    {"id":"sonnet","agent":"claude","provider":"","vendor":"Anthropic","verification":"native"}
                 ]}
             ]}"#,
         )
@@ -7838,33 +7825,34 @@ mod tests {
                 ],
                 &acp,
             );
-            assert_eq!(code, 0, "{role}: {stderr}");
+            assert_eq!(code, 2, "{role}: {stderr}");
         }
-        let agy = |model: &str| SeatChoice {
+        let agy = SeatChoice {
             agent: "agy".into(),
-            model: model.into(),
+            model: "gemini-4-carbon-low".into(),
             ..SeatChoice::default()
         };
-        let shared = config_set_seat_at(&root, "claude", "shared", 1, 1, agy("gemini-4-carbon-low")).unwrap();
-        assert_eq!(shared["stages"][0][0]["seat"]["agent"], "agy");
-        let econ_plan = config_set_seat_at(&root, "claude", "economy", 1, 1, agy("gemini-4-carbon-medium")).unwrap();
-        assert_eq!(econ_plan["stages"][0][0]["seat"]["agent"], "agy");
-        let econ_exec = config_set_seat_at(&root, "claude", "economy", 2, 1, agy("gemini-4-carbon-low")).unwrap();
-        assert_eq!(econ_exec["stages"][1][0]["seat"]["agent"], "agy");
-        let econ_accept = config_set_seat_at(&root, "claude", "economy", 3, 1, agy("gemini-4-carbon-medium")).unwrap();
-        assert_eq!(econ_accept["stages"][2][0]["seat"]["agent"], "agy");
-
-        let arena = config_set_seat_at(&root, "claude", "builtin-arena", 1, 1, agy("gemini-4-carbon-low")).unwrap();
-        assert_eq!(arena["stages"][0][0]["seat"]["agent"], "agy");
-
-        fs::write(
-            root.join("presets.json"),
-            r#"{"version":1,"presets":[{"id":"custom-wt","name":"自定义工作树","builtin":false,"stages":[{"nodes":[{"role":"执行","thinking":"中","visibility":"共享","write":"worktree"}]}]}]}"#,
-        )
-        .unwrap();
-        let (code, message) = config_set_seat_at(&root, "claude", "custom-wt", 1, 1, agy("gemini-4-carbon-low")).unwrap_err();
-        assert_eq!(code, 2);
-        assert!(message.contains("不能执行命令") && message.contains("worktree"), "{message}");
+        for mode in ["shared", "blind"] {
+            let (code, _) = config_set_seat_at(&root, "claude", mode, 1, 1, agy.clone()).unwrap_err();
+            assert_eq!(code, 2, "{mode}");
+        }
+        // 旧 modes.json 里直接残留 agy：config show 标记 invalid 为下线说明。
+        let mut modes = crate::orchestration::modes_from(&root);
+        crate::orchestration::host_section_mut(&mut modes, "claude")
+            .seats
+            .insert("builtin-blind".into(), vec![vec![Some(agy)]]);
+        crate::orchestration::save_modes_in(&root, &modes).unwrap();
+        let show = config_show_value(&root, Some("claude"), &[]);
+        let blind = show["modes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|mode| mode["id"] == "builtin-blind")
+            .unwrap();
+        assert_eq!(
+            blind["stages"][0][0]["effective"]["invalid"],
+            crate::agent_catalog::AGY_RETIRED_REASON
+        );
         let _ = fs::remove_dir_all(root);
     }
 

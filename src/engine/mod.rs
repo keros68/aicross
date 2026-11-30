@@ -1718,18 +1718,6 @@ fn build_request(
             // 原样保留，这段只追加在末尾。TASK-74：出方案位置按方案要求改写。
             prompt.push_str("\n\n");
             prompt.push_str(honest_reporting_for_role(&target.role));
-            // TASK-61 / TASK-74：agy 按位置权限拼收尾句：单写者提示只改文件不跑
-            // 命令；盲位置先附「不要使用任何工具」（dispatch 遇到 >200 KB 或
-            // 只读副本时会摘掉改走 read_file）；非盲只读位置不附。
-            if crate::channels::normalize_agent(&target.agent) == "agy" {
-                if target.write == "单写者" {
-                    prompt.push('\n');
-                    prompt.push_str(crate::channels::AGY_SINGLE_WRITER_NOTE);
-                } else if target.visibility == "盲" {
-                    prompt.push('\n');
-                    prompt.push_str(crate::channels::AGY_NO_TOOLS);
-                }
-            }
             let fallback = target
                 .fallback
                 .as_ref()

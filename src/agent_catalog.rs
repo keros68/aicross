@@ -1,20 +1,12 @@
-//! agent 支持清单（TASK-61 / TASK-74）：资源库探测、派发通道与推荐共用的一张表。
+//! agent 支持清单（TASK-61 / TASK-74 / TASK-91）：资源库探测、派发通道与推荐共用的一张表。
 //!
 //! 每项写明命令名、版本参数、模型清单从哪读、官网，以及两条派发约束：
 //! `blind_only`（只接盲位置）与 `untested`（命令模板只照官方文档写、没在
 //! 真机跑通；一键推荐不选）。表随软件版本发布，新增 agent 在这里加一行，
 //! 再在 `resources` 的模型清单读法与 `channels` 的命令模板里各补一处。
 //!
-//! Antigravity（`agy`）实测分版本处理：
-//! - `< 1.5.0`（2026-09-16 1.2.3/1.3.1 实测）：无头模式下工具全被拒，只接盲位置且
-//!   只能接收内联纯文本。
-//! - `>= 1.5.0`（2026-11-13 1.5.6、11-14 1.5.8 实测）：无头模式下 read 工具可用
-//!   （含 >300 KB 文件分页读取）；`--settings <file>` 配合
-//!   `permissions.deny: ["write_file(*)","command(*)","mcp(*)"]` 可在
-//!   `trustedWorkspaces` 内禁止写盘与命令（规则必须带目标，只写类别名不生效）；
-//!   `permissions.allow: ["write_file(<dir>/)"]`（正斜杠加结尾 `/`）配合
-//!   `deny: ["command(*)","mcp(*)"]` 可放行单写者目录内写文件且禁止命令；
-//!   不支持需要跑命令的 `worktree` 位置；绝不传 `--dangerously-skip-permissions`。
+//! Antigravity（`agy`）已于 TASK-91 下线自动派发通道：官方消费套餐不支持外部应用
+//! 无头调用，仅保留宿主身份（`hosts.rs` / `skill_install.rs`）。
 
 use std::path::PathBuf;
 
@@ -29,8 +21,6 @@ pub(crate) enum ModelSource {
     KimiConfig,
     /// `pi --list-models`（provider 登录另查）。
     PiListModels,
-    /// `agy models`：「id<TAB>显示名」行。
-    AgyModels,
     /// `cursor-agent models`：「id - 显示名」行。
     CursorModels,
     /// 没有可靠的列模型命令：读随版本发布的 `data/agent-models.json`。
@@ -43,8 +33,6 @@ pub(crate) enum ModelSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FallbackBase {
     Home,
-    #[cfg_attr(not(windows), allow(dead_code))]
-    LocalAppData,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -70,8 +58,13 @@ pub(crate) struct SupportedAgent {
 }
 
 pub(crate) const UNTESTED_BLIND_ONLY: &str = "未实测通道只接盲（只读、看不到项目）位置";
-pub(crate) const AGY_BLIND_ONLY_REASON: &str = "Antigravity 无头模式下工具全被拒，只能做纯文本盲审";
-pub(crate) const AGY_NO_WORKTREE_REASON: &str = "Antigravity 无头模式不能执行命令，不支持 worktree 位置";
+pub(crate) const AGY_RETIRED_REASON: &str =
+    "Antigravity 个人消费套餐不支持外部应用无头调用，已下线自动派发通道；请改选其他模型，或在 Antigravity 内作主宿主使用";
+
+/// 是否为已下线的 Antigravity 派发通道。
+pub(crate) fn is_retired_agy(id: &str) -> bool {
+    matches!(id.trim().to_ascii_lowercase().as_str(), "agy" | "antigravity")
+}
 
 pub(crate) const SUPPORTED_AGENTS: &[SupportedAgent] = &[
     SupportedAgent {
@@ -129,24 +122,6 @@ pub(crate) const SUPPORTED_AGENTS: &[SupportedAgent] = &[
         native: false,
         blind_only: None,
         core: true,
-    },
-    SupportedAgent {
-        id: "agy",
-        name: "Antigravity",
-        command: "agy",
-        #[cfg(windows)]
-        fallback: Some((FallbackBase::LocalAppData, "agy/bin/agy.exe")),
-        // 其它系统的安装位置未实测，不设兜底，只查 PATH。
-        #[cfg(not(windows))]
-        fallback: None,
-        version_arg: "--version",
-        models: ModelSource::AgyModels,
-        homepage: "https://antigravity.google",
-        untested: false,
-        native: true,
-        // < 1.5.0 兜底说明；>= 1.5.0 按版本号在 seat_violation_for 中放开盲 / 只读 / 单写者。
-        blind_only: Some(AGY_BLIND_ONLY_REASON),
-        core: false,
     },
     SupportedAgent {
         id: "cursor",
@@ -250,68 +225,42 @@ pub(crate) fn version_at_least(version: Option<&str>, min: (u32, u32)) -> bool {
     (major, minor) >= min
 }
 
-pub(crate) fn agy_at_least_1_5(version: Option<&str>) -> bool {
-    version_at_least(version, (1, 5))
+/// 只能看到 stdin 文字、读不了任何文件的 agent（当前支持清单已无纯文本通道）。
+pub(crate) fn is_text_only(_id: &str) -> bool {
+    false
 }
 
-/// 只能看到 stdin 文字、读不了任何文件的 agent（`< 1.5.0` 的 agy：无头下工具全被拒）。
-/// `>= 1.5.0` 可读文件，不再算纯文本通道。
-pub(crate) fn is_text_only_for(id: &str, agy_version: Option<&str>) -> bool {
-    find(id).is_some_and(|agent| agent.id == "agy") && !agy_at_least_1_5(agy_version)
-}
-
-/// 兼容不传版本的既有调用方（按 `< 1.5.0` 处理）。
-pub(crate) fn is_text_only(id: &str) -> bool {
-    is_text_only_for(id, None)
-}
-
-/// 位置硬规则（TASK-61 / TASK-74）：
-/// - `< 1.5.0` 的 agy 与未实测四家：只接盲位置；
-/// - `>= 1.5.0` 的 agy：支持盲 / 只读 / 单写者位置，不支持需要跑命令的 `worktree` 位置。
+/// 位置硬规则（TASK-61 / TASK-91）：
+/// - 已下线的 Antigravity：一律拒绝，给出停用原因；
+/// - 未实测四家：只接盲位置。
 pub(crate) fn seat_violation_for(
     agent: &str,
     visibility: &str,
-    write: &str,
-    agy_version: Option<&str>,
+    _write: &str,
+    _agy_version: Option<&str>,
 ) -> Option<&'static str> {
-    let Some(entry) = find(agent) else {
-        return None;
-    };
-    if entry.id == "agy" {
-        if !agy_at_least_1_5(agy_version) {
-            return (visibility != "盲").then_some(AGY_BLIND_ONLY_REASON);
-        }
-        return if visibility == "盲" || matches!(write, "" | "只读" | "单写者") {
-            None
-        } else {
-            Some(AGY_NO_WORKTREE_REASON)
-        };
+    if is_retired_agy(agent) {
+        return Some(AGY_RETIRED_REASON);
     }
+    let entry = find(agent)?;
     (visibility != "盲").then_some(entry.blind_only).flatten()
 }
 
-/// 兼容只传可见性的既有调用方（agy 按 `< 1.5.0` 处理）。
+/// 兼容只传可见性的既有调用方。
 #[cfg(test)]
 pub(crate) fn seat_violation(agent: &str, visibility: &str) -> Option<&'static str> {
     seat_violation_for(agent, visibility, "", None)
 }
 
-/// 与资源库无关的位置硬规则（按版本与写入方式检查）：[`seat_violation_for`]，
-/// 加上仍为纯文本的 agent 不填验收位（验收要读项目副本）。
+/// 与资源库无关的位置硬规则。
 pub(crate) fn position_violation_for(
     agent: &str,
-    role: &str,
+    _role: &str,
     visibility: &str,
     write: &str,
     agy_version: Option<&str>,
 ) -> Option<String> {
-    if let Some(reason) = seat_violation_for(agent, visibility, write, agy_version) {
-        return Some(reason.to_string());
-    }
-    if is_text_only_for(agent, agy_version) && role == "验收" {
-        return Some(format!("{} 读不到项目副本，不填验收位", agent.trim()));
-    }
-    None
+    seat_violation_for(agent, visibility, write, agy_version).map(str::to_string)
 }
 
 /// 找 agent 的可执行文件：用户指定的路径（TASK-66）优先，其次支持清单登记的
@@ -491,7 +440,6 @@ pub(crate) fn fallback_path(id: &str) -> Option<PathBuf> {
     let (base, relative) = find(id)?.fallback?;
     let root = match base {
         FallbackBase::Home => dirs::home_dir(),
-        FallbackBase::LocalAppData => dirs::data_local_dir(),
     }?;
     Some(root.join(relative))
 }
@@ -514,12 +462,12 @@ mod tests {
         let ids: Vec<&str> = SUPPORTED_AGENTS.iter().map(|agent| agent.id).collect();
         assert_eq!(
             ids,
-            vec!["claude", "codex", "kimi", "pi", "agy", "cursor", "codebuddy", "copilot", "qoder"]
+            vec!["claude", "codex", "kimi", "pi", "cursor", "codebuddy", "copilot", "qoder"]
         );
         for agent in SUPPORTED_AGENTS {
             assert!(agent.homepage.starts_with("https://"), "{}", agent.id);
             assert_eq!(agent.core, matches!(agent.id, "claude" | "codex" | "kimi" | "pi"));
-            // 新增五家都只接盲位置；未实测的四家另标 untested
+            // 未实测的四家只接盲位置且标 untested
             assert_eq!(agent.blind_only.is_some(), !agent.core, "{}", agent.id);
             assert_eq!(
                 agent.untested,
@@ -528,46 +476,37 @@ mod tests {
                 agent.id
             );
         }
-        assert_eq!(find("AGY").map(|agent| agent.command), Some("agy"));
+        assert!(find("agy").is_none());
         assert_eq!(find("cursor").map(|agent| agent.command), Some("cursor-agent"));
         assert_eq!(find("qoder").map(|agent| agent.command), Some("qodercli"));
         assert_eq!(find("codebuddy").map(|agent| agent.name), Some("WorkBuddy / CodeBuddy"));
         assert_eq!(find("codebuddy").map(|agent| agent.homepage), Some("https://www.workbuddy.ai"));
-        assert!(is_text_only("agy") && !is_text_only("claude") && !is_text_only("cursor"));
-        assert!(seat_violation("agy", "共享").is_some());
-        assert!(seat_violation("agy", "盲").is_none());
+        assert!(!is_text_only("agy") && !is_text_only("claude") && !is_text_only("cursor"));
+        assert_eq!(seat_violation("agy", "共享"), Some(AGY_RETIRED_REASON));
+        assert_eq!(seat_violation("agy", "盲"), Some(AGY_RETIRED_REASON));
         assert!(seat_violation("claude", "共享").is_none());
-        assert!(find("agy").unwrap().native);
-        assert!(blind_only_reason("agy").unwrap().contains("纯文本盲审"));
         assert!(blind_only_reason("claude").is_none());
-        #[cfg(windows)]
-        assert!(fallback_path("agy").is_some_and(|path| path.ends_with("agy/bin/agy.exe")));
-        #[cfg(not(windows))]
         assert_eq!(fallback_path("agy"), None);
         #[cfg(not(windows))]
         assert!(fallback_path("kimi").is_some_and(|path| path.ends_with(".kimi-code/bin/kimi")));
     }
 
     #[test]
-    fn task74_agy_version_gates_text_only_and_seat_rules() {
-        assert!(!agy_at_least_1_5(None));
-        assert!(!agy_at_least_1_5(Some("")));
-        assert!(!agy_at_least_1_5(Some("1.3.1")));
-        assert!(!agy_at_least_1_5(Some("v1.4.9")));
-        assert!(agy_at_least_1_5(Some("1.5.0")));
-        assert!(agy_at_least_1_5(Some("1.5.6")));
-        assert!(agy_at_least_1_5(Some("v2.0.0-beta")));
+    fn task91_retired_agy_is_rejected_for_all_seats() {
+        assert!(is_retired_agy("agy"));
+        assert!(is_retired_agy("AGY"));
+        assert!(is_retired_agy("Antigravity"));
+        assert!(!is_retired_agy("claude"));
 
-        assert!(is_text_only_for("agy", Some("1.3.1")));
-        assert!(!is_text_only_for("agy", Some("1.5.6")));
-        assert!(seat_violation_for("agy", "共享", "只读", Some("1.3.1")).is_some());
-        assert!(seat_violation_for("agy", "共享", "只读", Some("1.5.6")).is_none());
-        assert!(seat_violation_for("agy", "共享", "单写者", Some("1.5.6")).is_none());
-        assert_eq!(
-            seat_violation_for("agy", "共享", "worktree", Some("1.5.6")),
-            Some(AGY_NO_WORKTREE_REASON)
-        );
-        assert!(position_violation_for("agy", "验收", "盲", "只读", Some("1.3.1")).is_some());
-        assert!(position_violation_for("agy", "验收", "盲", "只读", Some("1.5.6")).is_none());
+        for (visibility, write) in [("盲", "只读"), ("共享", "只读"), ("共享", "单写者"), ("共享", "worktree")] {
+            assert_eq!(
+                seat_violation_for("agy", visibility, write, Some("1.5.20")),
+                Some(AGY_RETIRED_REASON)
+            );
+            assert_eq!(
+                position_violation_for("agy", "验收", visibility, write, Some("1.5.20")),
+                Some(AGY_RETIRED_REASON.to_string())
+            );
+        }
     }
 }

@@ -286,11 +286,11 @@ describe('模式卡片的位置行（TASK-49、TASK-51、fix-51-r1）', () => {
 
   it('引擎标了 invalid（主选或备选违反位置规则）：标红、给出原因、不算配好（fix-fullcheck C6）', () => {
     const reasons = [
-      'Antigravity 无头模式下工具全被拒，只能做纯文本盲审：agy 不能放在可见性为「共享」的位置',
-      'Antigravity 无头模式下工具全被拒，只能做纯文本盲审：agy 不能放在可见性为「共享」的位置（备选）',
+      'Antigravity 个人消费套餐不支持外部应用无头调用，已下线自动派发通道；请改选其他模型，或在 Antigravity 内作主宿主使用',
+      '未实测通道只接盲（只读、看不到项目）位置：cursor 不能放在可见性为「共享」的位置',
     ];
     const person = { ...glmSeat, agent: 'agy', model: 'gemini-3-pro', state: '已验证' };
-    const fallback = { ...glmSeat, state: '已验证', fallback: { agent: 'agy', provider: null, model: 'gemini-3-pro' } };
+    const fallback = { ...glmSeat, state: '已验证', fallback: { agent: 'cursor', provider: null, model: 'gpt-5' } };
     for (const [index, effective] of [person, fallback].entries()) {
       const seatNode = node({ visibility: '共享', effective: { ...effective, invalid: reasons[index] }, source: '位置' });
       expect(seatInvalidState(seatNode)).toBe(reasons[index]);

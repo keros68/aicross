@@ -102,7 +102,7 @@ worktree 时取该 worktree；多路上游各附一份，`project-2/` 起递增�
 先摘掉引擎拼在提示词末尾的那一段，定下最终外发文本（续接会话时发的当前消息、
 盲审材料说明与 diff、agy 的内联材料之后）再在最末尾追加一次，文本已以它结尾
 时不再追加；ACP 与一次性 CLI 两条通道都一样。用户原文、diff、内联源码里引用
-的同样文字不改动。Kimi 一次性通道超过 24,000 个 UTF-16 码元时不再裁剪，改为把全文写入任务文件（盲位置写盲目录 `KIMI_TASK.md`，共享与单写者写 `.aicross/runs/<派发>/`），命令行 `-p` 只传一句单行短指路句（先读该文件再完成任务）；未超过时照常直接传全文，收尾句留在原文末尾。Kimi `--output-format stream-json` 或 ACP 未返回用量字段时，派发记录的 `tokens_in`/`tokens_out`/`cache_read` 记为 `未报告`。agy 的节点在材料已全内联的盲位置且未读文件时，在这句之后追加 `不要使用任何工具，直接用文字回答。`；版本 1.5.0 起落在需用工具读文件的盲 / 只读位置时追加 `只用只读文件工具（read_file、view_file、list_dir、find_by_name、grep_search），不能执行命令或修改文件。`，落在单写者位置时改为追加 `不能执行命令，改完文件后直接汇报，验证由引擎跑。`（因 `--settings` 只在调用时拒绝、不会从工具表隐藏被禁工具，提示里一并写明边界）。盲位置的 claude 通道按盲目录里是否仍有未内联文件分流：全部材料已内联进提示词时传 `--tools ""`，存在 `ACCEPT.md`、大于 30 KB 或二进制附件、未内联 diff / `changed/` / `project/` 等文件时改传只读工具 `--tools Read,Grep,Glob`，其余限制参数（`--restricted --no-session-persistence`）不变。
+的同样文字不改动。Kimi 一次性通道超过 24,000 个 UTF-16 码元时不再裁剪，改为把全文写入任务文件（盲位置写盲目录 `KIMI_TASK.md`，共享与单写者写 `.aicross/runs/<派发>/`），命令行 `-p` 只传一句单行短指路句（先读该文件再完成任务）；未超过时照常直接传全文，收尾句留在原文末尾。Kimi `--output-format stream-json` 或 ACP 未返回用量字段时，派发记录的 `tokens_in`/`tokens_out`/`cache_read` 记为 `未报告`。盲位置的 claude 通道按盲目录里是否仍有未内联文件分流：全部材料已内联进提示词时传 `--tools ""`，存在 `ACCEPT.md`、大于 30 KB 或二进制附件、未内联 diff / `changed/` / `project/` 等文件时改传只读工具 `--tools Read,Grep,Glob`，其余限制参数（`--restricted --no-session-persistence`）不变。
 
 审查位的模板看有没有上游产物（直接父节点里有模型节点）：有时验收位用验收
 模板，审查位附两条固定关注点（契约变没变、回退修复后测试红不红）；没有时
@@ -110,19 +110,8 @@ worktree 时取该 worktree；多路上游各附一份，`project-2/` 起递增�
 原始材料」的模板（`fixtures/prompts/independent-review.txt`），固定关注点
 不附；评审模式的视角句照常。
 
-cursor、codebuddy、copilot、qoder 与 1.5.0 以下的 agy 只接盲位置：落在共享或单写者位置时
-节点派发前直接失败（不做首次验证、不建 worktree），错误写明原因。agy 跑 `agy --model <m> --input-format stream-json --output-format stream-json
---print-timeout <超时>s [--effort low|medium|high] [--project aicross]`（模型 id 自带 `-low` /
-`-medium` / `-high` 等档位后缀时不传 `--effort`，两者冲突 agy 直接报错；盲位置、冒烟与首次验证带 `--project aicross` 并复用 `<AICROSS_HOME>/blind/agy-1..8` 固定槽位目录，非盲共享与单写者位置不带 `--project` 也不走槽位），
-材料是 stdin 的一行 NDJSON；
-最后一行 `{"event":"result"}` 的 `status` 不是 SUCCESS 或 `response` 为空即失败；stderr 含 `jetski: no output produced` 时带上该行原因（截到 300 字符），错误含 `exceeded the output token limit` 时错误写「回答超过输出上限」。
-1.5.0 以下的 agy 读不了文件：盲目录里的材料（REQUEST.md、diff.patch、changed/、ANSWER.md、
-ACCEPT.md、VALIDATION.txt、附件）全部以文本内联进提示词（提示词里已有的不重复），
-提示词与材料合计上限 200 KB；超上限、有二进制材料、或节点要读项目只读副本
-（如有上游产物的盲验收）时派发前失败，不发出。1.5.0 及以上（1.5.6、1.5.8 实测）可读文件并分页读取超过 300 KB 的大文件：盲位置材料不超过 200 KB 纯文本时照旧内联；超过 200 KB、含二进制附件或需读 `project/` 只读副本时不再拒发（纯文本超 200 KB 写入盲目录 `REQUEST.md`），改传运行目录外生成的 `--settings <文件>`（`permissions.deny` 写 `write_file(*)`、`command(*)`、`mcp(*)`，在 `trustedWorkspaces` 内同样生效；规则必须带目标，只写类别名不生效）；非盲「单写者」位置允许派发，经 `--settings` 的 `permissions.allow` 仅放行当前工作目录（`write_file(<dir>/)`，正斜杠目录前缀）并以 `command(*)`、`mcp(*)` 禁止命令；仍不支持 `worktree` 位置；任何情况下绝不传 `--dangerously-skip-permissions`。模型 id 自带档位时思考强度由
-模型决定，留痕的 `thinking`、run 摘要节点的 `thinking`（仅此时写出）与
-`config show` 的 `effective.thinking` 都记「由模型决定：low」这类实际生效值。
-cursor、codebuddy、copilot、qoder 是未实测通道，派发直接失败并提示「未实测通道」。
+Antigravity（`agy`）已于 TASK-91 下线自动派发通道（官方消费套餐不支持外部应用无头调用，仅保留主宿主身份）：旧配置里若仍指向 `agy`，派发前、角色与位置配置时直接失败并给出停用说明。
+cursor、codebuddy、copilot、qoder 只接盲位置：落在共享或单写者位置时节点派发前直接失败（不做首次验证、不建 worktree），错误写明原因；四家均为未实测通道，盲位置派发也会直接失败并提示「未实测通道」。
 
 首个响应带真实的 `graph_id` 与本次新建的 `node_ids`：
 
@@ -353,8 +342,8 @@ aicross config recommend --host claude --mode blind --all
 顶层 `detected_at` 是最近一次成功写回的探测时间（RFC3339；从未探测过为
 null）。从未探测过时（`detected_at` 为 null）每个 agent 与其下模型都显示
 「未探测」，agent 的 note 为「尚未探测」；探测过后只有 可用 / 未安装 两态。
-agent 按支持清单列出（claude、codex、kimi、pi、agy、cursor、codebuddy、
-copilot、qoder），没装的也列（`state` 未安装、`models` 为空）。每个 agent
+agent 按支持清单列出（claude、codex、kimi、pi、cursor、codebuddy、
+copilot、qoder；Antigravity 已于 TASK-91 下线派发通道，加载旧资源库时自动移除），没装的也列（`state` 未安装、`models` 为空）。每个 agent
 另带 `untested`（布尔：命令模板只照官方文档写、没在真机跑通，一键推荐不选）
 与 `homepage`（官网链接）、`custom_path`（用户指定的可执行文件路径，没指定为空串）。
 未安装的 agent 的 note 写明找的是哪个命令（「没找到 pi；安装后重新探测，或指定路径」），
@@ -367,14 +356,13 @@ agent 探测完发一次 `resources-detect-progress` 事件
 （`{ "agent": …, "done": …, "total": … }`）。cc-switch 发现提示的路径取派发设置里的
 `ccSwitchPath`。单个 agent 探不到或事实源读取失败时逐行写 stderr，退出码仍
 为 0；claude、codex、kimi、pi 以外的 agent 没装时只记未安装，不写 stderr。
-模型清单：agy 读 `agy models`（30 秒超时），cursor 读 `cursor-agent models`，
+模型清单：cursor 读 `cursor-agent models`，
 copilot、codebuddy 读随版本发布的内置小表，qoder 固定五档
 （lite / efficient / auto / performance / ultimate）。`cursor-agent models` 解析失败时
 写一条错误，cursor 已有模型标「未在事实源中」、不再可选。这几家的模型厂商按模型名推，
 认不出的记「未知」，只能当执行位（出方案、拆分、顾问与审查位都不进推荐）。`resources smoke <agent>` 对该 agent 的第三方模型各发一次短请求并核对
 真身；`--model` 只冒烟这一个，`--provider` 在同名模型挂多个 provider 时指定
-端点；原生模型不冒烟，退出 0。agy 例外：`resources smoke agy --model <m>`
-真发一次最小派发，回答非空即通过，失败退出 1（验证档仍为原生）；它带 `--project aicross` 并在固定槽位目录 `$AICROSS_HOME/blind/agy-1..8` 里抢占一格跑，结束（含失败、超时）即清空并放锁。模型状态为「未发现」（资源库 `meta` 带
+端点；原生模型不冒烟，退出 0。模型状态为「未发现」（资源库 `meta` 带
 「未在事实源中」标记，即最近一次探测没有发现它；原生模型同样适用）时不发
 请求：单个模型冒烟退出 1 并说明；按 agent 冒烟跳过它，逐行写 stderr，不算
 失败。可冒烟的模型全被跳过时，输出仍保留该 agent 的条目与跳过说明。冒烟、
@@ -583,7 +571,7 @@ version 1 的旧格式不做迁移（从未发布过）：宽松读取当空配�
   `--fallback-provider` 要跟着另两项。模式不存在、阶段或位置超出范围、
   `--thinking` 非法、备选项缺配对退出 2（模式不存在时列出可选的 id 与名称）；
   人选或备选不在资源库、或指向「未发现」的模型，都退出 2 并列出该 agent 下可
-  选的模型（列表里去掉未发现的）；人选或备选是未实测四家或 1.5.0 以下的 agy 而位置可见性不是「盲」，或 1.5.0 及以上的 agy 落在 `worktree` 位置时退出 2；
+  选的模型（列表里去掉未发现的）；人选或备选是已下线的 agy，或是未实测四家而位置可见性不是「盲」时退出 2；
   资源库读不了退出 3。写入的人选 `origin`
   一律为 `manual`。写入后输出该模式那一项（同 `config show` 的 `modes[i]`）。
 - `config clear-seat <模式> [<阶段> <位置>] [--host <h>]`：给了位置只清这一个
@@ -622,7 +610,7 @@ provider 名可带后缀，如 `zai-coding-cn` 命中 `zai`）、模型名包含
 不同于主 agent 的实际厂商（主 agent 厂商「未知」时
 不设这条限制，并在 notes 里说明「主 agent 厂商未知，无法保证跨厂商」），同
 一阶段的验收 / 验证位置之间厂商互不相同，尽量也不同于该模式里执行位置的厂
-商，已验证的第三方与订阅优先。验收与验证位置在一键推荐中不选 agy 的 `-high`、`-xhigh` 模型（出方案、执行不受此限）。主 agent 的原生模型（provider 为空，claude /
+商，已验证的第三方与订阅优先。主 agent 的原生模型（provider 为空，claude /
 codex / kimi）与主 agent 走同一配置端点，厂商按主 agent 的实际厂商算，不会
 被当成另一家选为审查者；pi 下的模型各带 provider，一律按资源库厂商算。认
 不出厂商（「其他」）与没有厂商信息的模型不参与同阶段去重与主 agent 避让，
