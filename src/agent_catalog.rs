@@ -136,9 +136,9 @@ pub(crate) const SUPPORTED_AGENTS: &[SupportedAgent] = &[
         command: "agy",
         #[cfg(windows)]
         fallback: Some((FallbackBase::LocalAppData, "agy/bin/agy.exe")),
-        // 其它系统的安装位置未实测，不设兜底，只查 PATH。
+        // macOS 上 agy 默认装在 ~/.local/bin/agy（2026-12-02 实测）。
         #[cfg(not(windows))]
-        fallback: None,
+        fallback: Some((FallbackBase::Home, ".local/bin/agy")),
         version_arg: "--version",
         models: ModelSource::AgyModels,
         homepage: "https://antigravity.google",
@@ -543,7 +543,7 @@ mod tests {
         #[cfg(windows)]
         assert!(fallback_path("agy").is_some_and(|path| path.ends_with("agy/bin/agy.exe")));
         #[cfg(not(windows))]
-        assert_eq!(fallback_path("agy"), None);
+        assert!(fallback_path("agy").is_some_and(|path| path.ends_with(".local/bin/agy")));
         #[cfg(not(windows))]
         assert!(fallback_path("kimi").is_some_and(|path| path.ends_with(".kimi-code/bin/kimi")));
     }

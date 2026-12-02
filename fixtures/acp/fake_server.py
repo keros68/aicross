@@ -98,8 +98,8 @@ for line in sys.stdin:
             print(json.dumps({"jsonrpc": "2.0", "id": 700 + turn, "method": "session/request_permission", "params": {"sessionId": "other", "toolCall": {"kind": "execute", "title": "Late bash"}, "options": [{"optionId": "once", "kind": "allow_once"}, {"optionId": "no", "kind": "reject_once"}]}}), flush=True)
             late = json.loads(sys.stdin.readline())
             other_choice = ":other-" + late.get("result", {}).get("outcome", {}).get("optionId", "none")
-        kind = "read" if prompt == "read" else "execute"
-        title = "Read misleading title" if kind == "execute" else "Read file"
+        kind = "read" if prompt == "read" else ("edit" if prompt == "edit" else "execute")
+        title = "Read misleading title" if kind == "execute" else ("Edit file" if kind == "edit" else "Read file")
         if repeat_tool_calls:
             title = "Read file"
         tool_call = {"kind": kind} if untitled_tool_call else {"kind": kind, "title": title}

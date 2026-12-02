@@ -935,11 +935,20 @@ impl AcpClient {
         writable: bool,
         blind: bool,
     ) -> Result<(), AcpError> {
-        let wanted = if is_read_request(message) || (writable && !blind) {
-            "allow_once"
+        // agy 单写者只允许读与改文件，拒绝执行命令与 MCP（macOS 实测即使 settings.json 配了
+        // permissions.deny，agy acp 仍可能把 run_command 转给客户端审批，这里作第二道防线）。
+        let allow = if is_read_request(message) {
+            true
+        } else if writable && !blind {
+            if self.agent == "agy" {
+                is_edit_request(message)
+            } else {
+                true
+            }
         } else {
-            "reject_once"
+            false
         };
+        let wanted = if allow { "allow_once" } else { "reject_once" };
         let selected = message
             .pointer("/params/options")
             .and_then(Value::as_array)
@@ -2039,5 +2048,14 @@ mod tests {
             .unwrap();
         assert_eq!(resumed.channel.session_id, suffixed.channel.session_id);
         assert_eq!(resumed.channel.text, "config:gemini-4-hydrogen:default:low");
+        // agy 单写者（writable=true, blind=false）：放行写文件，但客户端侧仍拒绝执行命令
+        let allow_edit = resumed_client
+            .prompt("gemini-4-hydrogen-low", Some(&suffixed.channel.session_id), "edit", &cwd, Instant::now() + Duration::from_secs(5), "高", true, false, "")
+            .unwrap();
+        assert_eq!(allow_edit.channel.text, "turn-2:once");
+        let deny_exec = resumed_client
+            .prompt("gemini-4-hydrogen-low", Some(&suffixed.channel.session_id), "execute", &cwd, Instant::now() + Duration::from_secs(5), "高", true, false, "")
+            .unwrap();
+        assert_eq!(deny_exec.channel.text, "turn-3:no");
     }
 }

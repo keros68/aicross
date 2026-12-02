@@ -175,13 +175,17 @@ def fail(msg, code=2):
 # ---------- 探测 ----------
 
 def find_cli(name):
-    """PATH 里找不到时补试已知的安装位置（kimi、agy 在 Windows 上装完不进 PATH）。"""
+    """PATH 里找不到时补试已知的安装位置（kimi、agy 常不在默认 PATH 里）。"""
     found = shutil.which(name)
     if found:
         return found
+    agy_fallbacks = [HOME / ".local" / "bin" / "agy"]
+    local_app_data = os.environ.get("LOCALAPPDATA", "")
+    if local_app_data:
+        agy_fallbacks.insert(0, Path(local_app_data) / "agy" / "bin" / "agy.exe")
     fallbacks = {
         "kimi": [HOME / ".kimi-code" / "bin" / "kimi.exe", HOME / ".kimi-code" / "bin" / "kimi"],
-        "agy": [Path(os.environ.get("LOCALAPPDATA", "")) / "agy" / "bin" / "agy.exe"],
+        "agy": agy_fallbacks,
     }
     for cand in fallbacks.get(name, []):
         if str(cand) not in ("", ".") and cand.is_file():

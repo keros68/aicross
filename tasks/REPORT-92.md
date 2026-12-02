@@ -19,7 +19,11 @@
   - `resolve_model_value` 增加剥离末尾档位后缀（`-xhigh`/`-high`/`-medium`/`-low`/`-max`）以匹配 `agy acp` 返回的基础模型名；`configure_session` 对自带档位后缀的 `agy` 模型优先以该后缀设置 `thought_level`，不带后缀模型按位置 `thinking` 映射。
   - `prompt_with_activity` 将 `agy` 加入跨进程 `session/resume` 列表。
   - 补充 `agy_acp_strips_model_effort_suffix_locks_thought_level_and_isolates_pool` 单测与 `#[ignore]` 真机测试 `live_agy_acp_two_turn_continuation`。
-- `fixtures/acp/fake_server.py`：新增 `--agy-config` 模拟 `agy acp` 的 `configOptions` 与 `session/resume`。
+- `fixtures/acp/fake_server.py`：新增 `--agy-config` 模拟 `agy acp` 的 `configOptions` 与 `session/resume`，新增 `edit` 权限请求场景。
+- 根据 macOS 侧先期实测反馈补做三项跨平台与权限加固：
+  - `src/agent_catalog.rs` 与 `skills/ai-cross/references/inventory.py`（及内置 `skill-bundle/ai-cross/`）：补充非 Windows 的 `agy` 兜底路径 `~/.local/bin/agy`。
+  - `src/channels/mod.rs`：`resolve_binary` 在非 Windows 下查找 `python` 时自动回退 `python3`。
+  - `src/channels/acp.rs`：`answer_permission` 对 `agy` 单写者（`writable && !blind`）仅放行读类与写文件类（`is_read_request || is_edit_request`），拒绝 `execute` 等命令请求，作为 `settings.json` 之外的第二道防线。
 
 ### 3. 文档更新
 - 更新 `docs/PRODUCT.md`、`docs/CONSOLE-CHANNEL.md`、`docs/MANUAL.md`，补充 `agy` 无头 CLI、原生 `agy acp`（`--cli_dir_name` 隔离、后缀映射与回退机制）及合规调用说明。

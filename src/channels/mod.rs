@@ -897,7 +897,11 @@ pub(crate) fn resolve_binary(binary: &str, fallback: Option<PathBuf>) -> Result<
         format!("{binary}.bat"),
     ];
     #[cfg(not(windows))]
-    let names = [binary.to_string()];
+    let names: Vec<String> = if binary == "python" {
+        vec!["python".to_string(), "python3".to_string()]
+    } else {
+        vec![binary.to_string()]
+    };
     for name in names {
         let mut command = Command::new(lookup);
         command
