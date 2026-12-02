@@ -72,7 +72,7 @@ ln -s /Applications/aicross.app/Contents/MacOS/aicross /usr/local/bin/aicross
 连续无输出超限提示「连续 N 秒无输出」。
 
 ACP 默认关闭，派发走各家 CLI 自带的续聊。要用 ACP 时执行
-`aicross config set acpEnabled true`，或在窗口设置对话框打开 ACP：写入设置后当场
+`aicross config set acpEnabled true`，或在窗口设置对话框打开 ACP：kimi 与 Antigravity（`agy`）走各自原生内置的 ACP 接口，无需额外安装适配器；写入设置后当场
 安装 claude、codex 的 ACP 适配器并输出每家结果；对话框里可以看到各适配器状态。安装需要 npm 与
 对应的 CLI；装不上的，命令退出 1 并说明原因，派发对它们回退一次性 CLI。
 `aicross config show` 的 `acp` 一项显示各家适配器是否就绪。
@@ -249,9 +249,9 @@ aicross 在项目里只建一个目录 `.aicross/`：
 
 ## 清理 CLI 历史遗留条目
 
-盲审位置复用固定槽位目录（`blind/kimi-1..8`）或不保存会话；
+盲审位置复用固定槽位目录（`blind/kimi-1..8`、`blind/agy-1..8`）或不保存会话；
 非盲位置首次外发的文本首行是 `[aicross 派发]`，在项目自己的历史列表里据此
-识别派发对话。各家 CLI 历史里指向 aicross 数据目录的其他条目（含旧版 Antigravity 遗留记录）用
+识别派发对话。各家 CLI 历史里指向 aicross 数据目录的其他条目用
 `aicross leftovers` 查看，命令只列清单，不删除。要清理时按各家 CLI 的保存方式
 手动处理：
 

@@ -174,24 +174,14 @@ def fail(msg, code=2):
 
 # ---------- 探测 ----------
 
-AGY_RETIRED_REASON = (
-    "Antigravity 个人消费套餐不支持外部应用无头调用，已下线自动派发通道；"
-    "请改选其他条目，或在 Antigravity 内作主宿主使用。"
-)
-
-
-def is_retired_agy(channel):
-    base = (channel or "").split(":", 1)[0].strip().lower()
-    return base in ("agy", "antigravity")
-
-
 def find_cli(name):
-    """PATH 里找不到时补试已知的安装位置（kimi 在 Windows 上装完不进 PATH）。"""
+    """PATH 里找不到时补试已知的安装位置（kimi、agy 在 Windows 上装完不进 PATH）。"""
     found = shutil.which(name)
     if found:
         return found
     fallbacks = {
         "kimi": [HOME / ".kimi-code" / "bin" / "kimi.exe", HOME / ".kimi-code" / "bin" / "kimi"],
+        "agy": [Path(os.environ.get("LOCALAPPDATA", "")) / "agy" / "bin" / "agy.exe"],
     }
     for cand in fallbacks.get(name, []):
         if str(cand) not in ("", ".") and cand.is_file():
@@ -309,6 +299,17 @@ def probe_kimi(path):
     return ch
 
 
+def probe_agy(path):
+    code, out = run_cli(path, ["models"])
+    models = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2 and parts[0].strip() and " " not in parts[0].strip():
+            models.append(model(parts[0].strip(), note=parts[1].strip()))
+    return {"models": models,
+            "source": "读:agy models" if models else "未读到模型清单（agy models 没有输出，可能未登录）"}
+
+
 def probe_pi(path):
     """pi 是壳：每个已登录的 provider 各算一个通道。--list-models 只列已鉴权的。"""
     code, out = run_cli(path, ["--list-models"])
@@ -353,7 +354,7 @@ def probe_cc_switch():
 
 
 def detect():
-    probes = {"claude": probe_claude, "codex": probe_codex, "kimi": probe_kimi}
+    probes = {"claude": probe_claude, "codex": probe_codex, "kimi": probe_kimi, "agy": probe_agy}
     names = list(probes) + ["pi"] + list(EXTRA_CLIS)
     paths = {n: find_cli(n) for n in names}
     with ThreadPoolExecutor(max_workers=8) as pool:  # 各家互不依赖，并行跑省等待
@@ -544,8 +545,6 @@ def build_entry(item, channels):
         entry.update(kind="manual", isolation="partial", source=f"申报({today()})")
         vendors, unknown = set(), []
     else:
-        if is_retired_agy(channel):
-            fail(AGY_RETIRED_REASON)
         ch = channels.get(channel)
         if not ch:
             fail(f"本机没有探测到通道「{channel}」。可用：{'、'.join(channels) or '（无）'}；"
@@ -848,8 +847,6 @@ def choose_reviewers(data, host, author=None, n=None, tier=None):
     late = [i for i in order if recently_failed(entries[i]) or entries[i].get("billing_source") in dry]
     for entry_id in [i for i in order if i not in late] + late:
         entry = entries[entry_id]
-        if is_retired_agy(entry.get("channel")):
-            continue
         if entry["vendor"] == author or entry["vendor"] in seen:
             continue
         if (entry.get("smoke") or {}).get("status") == "fail":

@@ -144,7 +144,7 @@ struct AcpClient {
     prelude_raw: String,
     /// 进程工作目录（命令清单按 agent + 目录缓存：项目级技能各目录不同）。
     cwd: String,
-    /// 归一化后的 agent（kimi / claude / codex）；配置项取值按它分支。
+    /// 归一化后的 agent（kimi / agy / claude / codex）；配置项取值按它分支。
     agent: String,
     /// 本轮是 interactive 会话（宿主对话里派发的单线会话）时为
     /// `Some(dispatch_key)`：非读非写的权限请求走授权询问路径。
@@ -184,11 +184,13 @@ fn pool() -> &'static Mutex<HashMap<String, Arc<ClientSlot>>> {
     static POOL: OnceLock<Mutex<HashMap<String, Arc<ClientSlot>>>> = OnceLock::new();
     POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
-/// kimi 在流水线与 interactive 会话都走 ACP；claude / codex 只在 interactive 会话走 ACP——
-/// 流水线里的盲节点仍用一次性 CLI（claude 盲审 `--tools ""` 无工具，ACP 适配器做不到）。
+/// kimi 与 agy 在流水线与 interactive 会话都走 ACP（agy 通过 `--cli_dir_name` 隔离设置目录与权限，
+/// 避免受用户 `trustedWorkspaces` 影响；若本机 agy 版本过低不支持 `acp` 子命令，启动失败自动回退一次性 CLI）；
+/// claude / codex 只在 interactive 会话走 ACP——流水线里的盲节点仍用一次性 CLI（claude 盲审 `--tools ""` 无工具，
+/// ACP 适配器做不到）。
 pub fn supports(agent: &str, interactive: bool) -> bool {
     match super::normalize_agent(agent) {
-        "kimi" => true,
+        "kimi" | "agy" => true,
         "claude" | "codex" => interactive,
         _ => false,
     }
@@ -217,7 +219,7 @@ pub fn run(
         ));
     }
     let deadline = Instant::now() + timeout;
-    let key = pool_key(agent, provider, model, cwd, blind);
+    let key = pool_key(agent, provider, model, cwd, blind, writable);
     let shared = pool()
         .lock()
         .map_err(|_| AcpError::new(AcpErrorKind::Process, "ACP 进程池不可用"))?
@@ -229,7 +231,14 @@ pub fn run(
         return Err(AcpError::new(AcpErrorKind::Cancelled, "派发已取消"));
     }
     if guard.is_none() {
-        let client = start_agent(agent, provider, cwd, deadline.saturating_duration_since(Instant::now()))?;
+        let client = start_agent(
+            agent,
+            provider,
+            cwd,
+            deadline.saturating_duration_since(Instant::now()),
+            writable,
+            blind,
+        )?;
         shared.pid.store(client.process.process_id(), Ordering::Release);
         *guard = Some(client);
     }
@@ -287,7 +296,49 @@ fn acquire_slot<'a>(
     }
 }
 
-fn start_agent(agent: &str, _provider: &str, cwd: &Path, timeout: Duration) -> Result<AcpClient, AcpError> {
+fn agy_acp_cli_dir_name(writable: bool, blind: bool) -> &'static str {
+    if writable && !blind {
+        "aicross-writable"
+    } else {
+        "aicross-readonly"
+    }
+}
+
+/// 为 `agy acp --cli_dir_name <name>` 写入独立 `settings.json`（位于 `~/.gemini/antigravity-cli/<name>/`），
+/// 复用本机官方登录态但不读取用户的 `trustedWorkspaces` 与全局放行规则：
+/// - 只读 / 盲 / interactive：禁止 `write_file(*)`、`command(*)`、`mcp(*)`；
+/// - 单写者（`writable && !blind`）：禁止 `command(*)`、`mcp(*)`，写文件经 `session/request_permission` 按次放行。
+fn ensure_agy_acp_settings(writable: bool, blind: bool) -> Result<&'static str, AcpError> {
+    let dir_name = agy_acp_cli_dir_name(writable, blind);
+    let home = dirs::home_dir()
+        .ok_or_else(|| AcpError::new(AcpErrorKind::Process, "找不到用户主目录，无法初始化 agy ACP 设置"))?;
+    let settings_dir = home.join(".gemini").join("antigravity-cli").join(dir_name);
+    let settings_path = settings_dir.join("settings.json");
+    let content = if writable && !blind {
+        super::cli_agents::agy_acp_writable_settings_json()
+    } else {
+        super::cli_agents::agy_readonly_settings_json()
+    };
+    let unchanged = std::fs::read_to_string(&settings_path)
+        .ok()
+        .is_some_and(|existing| existing == content);
+    if !unchanged {
+        std::fs::create_dir_all(&settings_dir)
+            .map_err(|e| AcpError::new(AcpErrorKind::Process, format!("创建 agy ACP 配置目录失败：{e}")))?;
+        std::fs::write(&settings_path, content.as_bytes())
+            .map_err(|e| AcpError::new(AcpErrorKind::Process, format!("写入 agy ACP 配置失败：{e}")))?;
+    }
+    Ok(dir_name)
+}
+
+fn start_agent(
+    agent: &str,
+    _provider: &str,
+    cwd: &Path,
+    timeout: Duration,
+    writable: bool,
+    blind: bool,
+) -> Result<AcpClient, AcpError> {
     let normalized = super::normalize_agent(agent).to_string();
     #[cfg(test)]
     if let Some((script, _, args)) = super::test_provider_parts(_provider) {
@@ -300,8 +351,23 @@ fn start_agent(agent: &str, _provider: &str, cwd: &Path, timeout: Duration) -> R
         return Ok(client);
     }
     // claude / codex 的适配器在打开 ACP 时安装（acp_setup）；派发途中不装，缺了以 Process 错误回退一次性 CLI。
+    // kimi 与 agy 原生内置 `acp` 子命令，直接拉起未修改的官方可执行文件。
     let (program, args) = match normalized.as_str() {
         "claude" | "codex" => (adapter_program(&normalized, &super::acp_setup::resolve_adapter)?, Vec::new()),
+        "agy" => {
+            let program = super::resolve_binary("agy", crate::agent_catalog::fallback_path("agy"))
+                .map_err(|e| AcpError::new(AcpErrorKind::Process, e))?;
+            let cli_dir_name = ensure_agy_acp_settings(writable, blind)?;
+            (
+                program,
+                vec![
+                    "acp".to_string(),
+                    "--stdio".to_string(),
+                    "--cli_dir_name".to_string(),
+                    cli_dir_name.to_string(),
+                ],
+            )
+        }
         _ => (
             super::resolve_binary("kimi", super::kimi_fallback()).map_err(|e| AcpError::new(AcpErrorKind::Process, e))?,
             vec!["acp".to_string()],
@@ -383,9 +449,9 @@ impl AcpClient {
         }
         let (session_id, new_config_options, resumed) = match session_id.filter(|v| !v.is_empty()) {
             Some(id) if self.sessions.contains_key(id) => (id.to_string(), None, false),
-            // claude / codex 的 ACP 会话 id 就是 CLI 自己的会话 id：进程重启或上一轮走的一次性
+            // claude / codex / agy 的 ACP 会话 id 就是 CLI 自己的会话 id：进程重启或上一轮走的一次性
             // CLI，都能用 session/resume 接回原会话；接不回再按「所属进程已退出」回退。
-            Some(id) if self.can_resume_session && matches!(self.agent.as_str(), "claude" | "codex") => {
+            Some(id) if self.can_resume_session && matches!(self.agent.as_str(), "claude" | "codex" | "agy") => {
                 let response = self
                     .request(
                         "session/resume",
@@ -570,15 +636,21 @@ impl AcpClient {
         if self.request("session/set_config_option", json!({"sessionId":session_id,"configId":"mode","value":mode}), deadline, None, writable, blind, cancel_key, None).is_err() {
             notes.push(format!("ACP 未能设置 {mode} 模式"));
         }
-        // 思考档位的配置项 id 各家不同（kimi thinking / claude effort / codex reasoning_effort），
+        // 思考档位的配置项 id 各家不同（kimi thinking / claude effort / codex reasoning_effort / agy thought_level），
         // 按类别 thought_level 找；取值缺「medium」的（kimi 只有 low/high）中档按 high。
+        // agy 模型 id 自带档位后缀（如 `gemini-4-hydrogen-low`）时由模型决定，不让位置默认思考覆盖它。
+        let effective_thinking = if self.agent == "agy" {
+            super::cli_agents::model_effort_suffix(model).unwrap_or(thinking)
+        } else {
+            thinking
+        };
         let thought_option = config_options
             .iter()
             .find(|option| option.get("category").and_then(Value::as_str) == Some("thought_level"));
         let (thought_id, thought) = match thought_option {
             Some(option) => {
                 let values = option_values(option);
-                let wanted = match thinking.strip_prefix("已调整为：").unwrap_or(thinking) {
+                let wanted = match effective_thinking.strip_prefix("已调整为：").unwrap_or(effective_thinking) {
                     "关" | "off" | "minimal" | "低" | "low" => "low",
                     "超高" | "xhigh" if values.iter().any(|value| value == "xhigh") => "xhigh",
                     "高" | "超高" | "high" | "xhigh" | "max" => "high",
@@ -587,7 +659,7 @@ impl AcpClient {
                 let value = if values.iter().any(|value| value == wanted) { wanted } else if wanted == "medium" { "high" } else { wanted };
                 (option.get("id").and_then(Value::as_str).unwrap_or("thinking").to_string(), value)
             }
-            None => ("thinking".to_string(), if matches!(thinking.strip_prefix("已调整为：").unwrap_or(thinking), "关" | "off" | "minimal" | "低" | "low") { "low" } else { "high" }),
+            None => ("thinking".to_string(), if matches!(effective_thinking.strip_prefix("已调整为：").unwrap_or(effective_thinking), "关" | "off" | "minimal" | "低" | "low") { "low" } else { "high" }),
         };
         if self.request("session/set_config_option", json!({"sessionId":session_id,"configId":thought_id,"value":thought}), deadline, None, writable, blind, cancel_key, None).is_err() {
             notes.push(format!("ACP 未能设置 thinking={thought}"));
@@ -1109,9 +1181,12 @@ fn model_family(model: &str) -> Option<&'static str> {
     ["opus", "sonnet", "haiku", "fable"].into_iter().find(|family| lower.contains(family))
 }
 
-/// ACP 模型选项的取值与资源库里的模型 ID 不一定相同：claude-agent-acp 只给 `opus[1m]` /
-/// `sonnet` / `haiku` 这类别名。先精确匹配，再试 `[1m]` 后缀，最后按家族词（opus/sonnet/haiku/fable）
-/// 找唯一别名；都不中返回 None（调用方报「不支持声明模型」，派发回退一次性 CLI）。
+/// ACP 模型选项的取值与资源库里的模型 ID 不一定相同：
+/// - claude-agent-acp 只给 `opus[1m]` / `sonnet` / `haiku` 这类别名；
+/// - agy acp 的 `configOptions[model]` 只列不带档位后缀的基础模型名（如 `gemini-4-hydrogen`），
+///   而 `agy models` 记入资源库的是带后缀的模型 ID（如 `gemini-4-hydrogen-low`）。
+/// 先精确匹配，再试 `[1m]` 后缀，再剥离末尾思考档位后缀匹配，最后按家族词找唯一别名；
+/// 都不中返回 None（调用方报「不支持声明模型」，派发回退一次性 CLI）。
 fn resolve_model_value(model: &str, values: &[&str]) -> Option<String> {
     if values.contains(&model) {
         return Some(model.to_string());
@@ -1119,6 +1194,14 @@ fn resolve_model_value(model: &str, values: &[&str]) -> Option<String> {
     let long_context = format!("{model}[1m]");
     if values.contains(&long_context.as_str()) {
         return Some(long_context);
+    }
+    if let Some(suffix) = super::cli_agents::model_effort_suffix(model) {
+        let base_len = model.len().saturating_sub(suffix.len() + 1);
+        if let Some(base) = model.get(..base_len) {
+            if let Some(matched) = values.iter().find(|value| value.eq_ignore_ascii_case(base)) {
+                return Some((*matched).to_string());
+            }
+        }
     }
     let family = model_family(model)?;
     let mut matches = values.iter().filter(|value| value.to_ascii_lowercase().contains(family));
@@ -1225,15 +1308,13 @@ pub(crate) fn test_pool_guard() -> MutexGuard<'static, ()> {
     ACTIVITY.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn pool_key(agent: &str, provider: &str, model: &str, cwd: &Path, blind: bool) -> String {
-    format!(
-        "{}/{}/{}/{}/{}",
-        super::normalize_agent(agent),
-        provider,
-        model,
-        cwd.display(),
-        blind
-    )
+fn pool_key(agent: &str, provider: &str, model: &str, cwd: &Path, blind: bool, writable: bool) -> String {
+    let normalized = super::normalize_agent(agent);
+    if normalized == "agy" && writable && !blind {
+        format!("{normalized}/{provider}/{model}/{}/{blind}/rw", cwd.display())
+    } else {
+        format!("{normalized}/{provider}/{model}/{}/{blind}", cwd.display())
+    }
 }
 
 #[cfg(test)]
@@ -1246,7 +1327,7 @@ pub(crate) fn test_wait_for_process_exit(
     timeout: Duration,
 ) -> bool {
     // 与生产共用同一个键函数：键格式若改了，这里不会静默找不到进程而直接放行。
-    let key = pool_key(agent, provider, model, cwd, blind);
+    let key = pool_key(agent, provider, model, cwd, blind, false);
     let deadline = Instant::now() + timeout;
     loop {
         let shared = pool()
@@ -1623,6 +1704,8 @@ mod tests {
     fn claude_and_codex_use_acp_only_for_interactive_console_turns() {
         assert!(supports("kimi-code", false));
         assert!(supports("kimi", true));
+        assert!(supports("agy", false));
+        assert!(supports("agy", true));
         assert!(!supports("codex", false));
         assert!(!supports("claude", false));
         assert!(supports("codex", true));
@@ -1669,6 +1752,49 @@ mod tests {
         assert!(!first.channel.session_id.is_empty());
         // kimi ACP 的 session/prompt 结果只有 stopReason，不报用量（2026-09-14 真机）；
         // 用量缺口由 dispatch::annotate_kimi_metadata 记进 runner_note。
+        assert!(second.channel.text.contains(&nonce));
+        assert_eq!(second.channel.session_id, first.channel.session_id);
+        shutdown_all();
+    }
+    #[test]
+    #[ignore = "编排者在沙箱外使用已登录的 agy 运行"]
+    fn live_agy_acp_two_turn_continuation() {
+        let cwd = std::env::current_dir().unwrap();
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let first = run(
+            "agy",
+            "",
+            "gemini-4-hydrogen-low",
+            None,
+            &format!("不要调用任何工具，只回复记住这个代号：{nonce}"),
+            &cwd,
+            Duration::from_secs(120),
+            "高",
+            false,
+            false,
+            false,
+            "live-agy-acp-1",
+            ProcessActivity::new(),
+        )
+        .unwrap();
+        let second = run(
+            "agy",
+            "",
+            "gemini-4-hydrogen-low",
+            Some(&first.channel.session_id),
+            "不要调用任何工具，刚才的代号是什么？只回复代号",
+            &cwd,
+            Duration::from_secs(120),
+            "高",
+            false,
+            false,
+            false,
+            "live-agy-acp-2",
+            ProcessActivity::new(),
+        )
+        .unwrap();
+        assert!(!first.channel.session_id.is_empty());
+        assert!(first.channel.usage.input > 0);
         assert!(second.channel.text.contains(&nonce));
         assert_eq!(second.channel.session_id, first.channel.session_id);
         shutdown_all();
@@ -1874,5 +2000,44 @@ mod tests {
         assert_eq!(error.message, super::super::acp_setup::unavailable_reason("codex"));
         let found = adapter_program("claude", &|_| Ok(PathBuf::from("claude-agent-acp"))).unwrap();
         assert_eq!(found, PathBuf::from("claude-agent-acp"));
+    }
+
+    #[test]
+    fn agy_acp_strips_model_effort_suffix_locks_thought_level_and_isolates_pool() {
+        let cwd = std::env::current_dir().unwrap();
+        // 读写进程池键分离，避免只读配置与单写者配置串台
+        assert_ne!(
+            pool_key("agy", "", "gemini-4-hydrogen-low", &cwd, false, false),
+            pool_key("agy", "", "gemini-4-hydrogen-low", &cwd, false, true)
+        );
+        assert_eq!(agy_acp_cli_dir_name(false, false), "aicross-readonly");
+        assert_eq!(agy_acp_cli_dir_name(true, true), "aicross-readonly");
+        assert_eq!(agy_acp_cli_dir_name(true, false), "aicross-writable");
+
+        let Some(mut client) = fake_client_with(&["--agy-config"]) else { return };
+        client.agent = "agy".into();
+        // 模型自带 `-low` 后缀：即使位置设「高」，仍设基础模型名且 thought_level 锁定为 low
+        let suffixed = client
+            .prompt("gemini-4-hydrogen-low", None, "config", &cwd, Instant::now() + Duration::from_secs(5), "高", false, true, "")
+            .unwrap();
+        assert_eq!(suffixed.channel.text, "config:gemini-4-hydrogen:default:low");
+        // 模型自带 `-xhigh` 后缀：映射到 xhigh
+        let xhigh = client
+            .prompt("gemini-4-neon-xhigh", None, "config", &cwd, Instant::now() + Duration::from_secs(5), "中", false, false, "")
+            .unwrap();
+        assert_eq!(xhigh.channel.text, "config:gemini-4-neon:default:xhigh");
+        // 不带档位后缀的模型：按位置 thinking 映射（含「超高」→ xhigh）
+        let unsuffixed = client
+            .prompt("gemini-pro-orchestrator-neon", None, "config", &cwd, Instant::now() + Duration::from_secs(5), "超高", true, false, "")
+            .unwrap();
+        assert_eq!(unsuffixed.channel.text, "config:gemini-pro-orchestrator-neon:default:xhigh");
+        // 跨进程 session/resume 接回原会话
+        let Some(mut resumed_client) = fake_client_with(&["--agy-config"]) else { return };
+        resumed_client.agent = "agy".into();
+        let resumed = resumed_client
+            .prompt("gemini-4-hydrogen-low", Some(&suffixed.channel.session_id), "config", &cwd, Instant::now() + Duration::from_secs(5), "高", false, false, "")
+            .unwrap();
+        assert_eq!(resumed.channel.session_id, suffixed.channel.session_id);
+        assert_eq!(resumed.channel.text, "config:gemini-4-hydrogen:default:low");
     }
 }

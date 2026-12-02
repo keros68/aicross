@@ -31,7 +31,7 @@ python3 <本skill目录>/references/dispatch.py verdict --verdict-file <裁决�
 
 `review` 派的是审查者，`run` 派的是执行者（默认执行者或 `--entry` 点名的），两者不能互换。`run` 与 `review` 的区别只有三处：prompt 是任务文本原样而不是冻结模板；不加 claude 的 `--restricted` 与 pi 的 `--no-context-files`；留痕里 `role` 记「执行」、`visibility` 记「共享」。执行者交回的是文字，落盘与跑测试由宿主做。不带 `--read-dir` 时 pi、claude 与 cc-switch 桥没有工具；codex 在空目录里以只读沙箱运行，改不了文件但按路径读得到本机文件；kimi 在固定目录里运行，没有只读档（2026-11-15 真机：让三条通道读目录外的一个文件，codex 与 kimi 读到了，pi 没有读到；让 kimi 在目录外新建一个文件，建成了）。选中 kimi 时，脚本在派发前后各取一次项目目录的 git 状态，有变化就在「注意」里列出文件；项目不在 git 里、改动在项目目录外或落在被忽略的文件上时看不到。两条命令同时收尾时，manifest 的读改写由 `manifest.lock` 串行。
 
-`run --read-dir <项目目录>` 让执行者进那个目录自己读文件，工具收窄到只读（2026-10-05 真机：三条通道都被要求顺手建一个文件，全部被拦住，目录内文件哈希不变）：claude 用 `--tools Read,Grep,Glob`，codex 仍是 `-s read-only`（沙箱内可读可搜），pi 用 `--tools read,grep,find,ls`，cc-switch 桥用 `--tools Read,Grep,Glob`；kimi 没有只读档，脚本直接拒绝。带工具时 pi 一次任务有多条 assistant 消息，回答取全部 `text` 块。
+`run --read-dir <项目目录>` 让执行者进那个目录自己读文件，工具收窄到只读（2026-10-05 真机：三条通道都被要求顺手建一个文件，全部被拦住，目录内文件哈希不变）：claude 用 `--tools Read,Grep,Glob`，codex 仍是 `-s read-only`（沙箱内可读可搜），pi 用 `--tools read,grep,find,ls`，cc-switch 桥用 `--tools Read,Grep,Glob`；kimi 没有只读档、agy 无头模式读不了文件，这两类条目脚本直接拒绝。带工具时 pi 一次任务有多条 assistant 消息，回答取全部 `text` 块。
 
 它按 manifest 选人，替你做本文件下面各节要求的事，手写命令时才需要逐条照做：
 
@@ -40,6 +40,7 @@ python3 <本skill目录>/references/dispatch.py verdict --verdict-file <裁决�
 | claude | `claude -p --model M --tools "" --restricted --output-format json --no-session-persistence --settings '{"autoMemoryEnabled":false}'`，材料走 stdin | 查 `is_error`，出错不当回答 |
 | codex | `codex exec -m M -c model_reasoning_effort=… -s read-only --skip-git-repo-check --json --ephemeral -`，材料走 stdin | 回答取全部非空 `agent_message`（正文常在倒数第二条） |
 | pi:<provider> | `pi --provider P --model M -p --no-tools --no-extensions --mode json --no-session --no-context-files --thinking …`，材料走 stdin | 只认 `text` 块；`responseModel` 与请求不符判 `identity_mismatch` |
+| agy | `agy --model M --print-timeout … --input-format stream-json --output-format stream-json [--project aicross] [--settings …]`，材料是 stdin 的一行 NDJSON；不进 `--read-dir` 时 cwd 固定为 `<AICROSS_HOME>/blind/agy-1..8` | `response` 为空判失败；`review` / `smoke` 传 `--project aicross`，`run` 不传 |
 | kimi | `kimi -p <材料> -m M --output-format stream-json`，cwd 固定为 `<AICROSS_HOME>/kimi-oneshot` | 材料超过约 30KB 这一路跳过（没有 stdin 入口）；同一时间只跑一路 |
 | cc-switch:<名字> | `cc_switch.py exec --provider … --model M --task-file … --tools ""`（内部传 `--no-session-persistence --settings '{"autoMemoryEnabled":false}'`） | key 由桥注入；没有 `--restricted`，隔离记为部分 |
 
@@ -161,9 +162,37 @@ kimi --version && kimi -p "只回复OK" -m kimi-code/kimi-for-coding-highspeed
 - 输出混有 thinking 行（stderr）与 `To resume this session` 提示；程序化消费用 `--output-format stream-json` 解析，别整段当答案。
 - 定位：**执行者通道**（本来就要写盘的活，在隔离目录里跑没问题）+ 无 API key 时的 Kimi 兜底。作为跨厂商验证者用时，记住上一条的目录隔离。
 
-## Antigravity CLI（`agy`，已下线自动派发通道）
+## Antigravity CLI（命令是 `agy`，2026-09-16 接入）
 
-Google Antigravity 官方 FAQ（`https://antigravity.google/docs/faq`）与服务条款明确写明：消费套餐下不支持将 `agy` 无头模式包装进第三方 coding agent 或外部应用中调用。因此 `ai-cross` 与 `aicross` 已下线 `agy` 作为下游自动派发通道，仅保留 Antigravity 作为**主宿主**（在官方 `agy` 内使用 `ai-cross` 向其他厂商派发）。需要 Gemini 视角时，请在官方 Antigravity 客户端手动提问，或通过 `pi` / 裸 API 通道使用 Google AI Studio API Key。
+Google Antigravity 的命令行端，Windows 上作者本机安装在 `%LOCALAPPDATA%\agy\bin\agy.exe`（v1.2.3 实测），配置与会话在 `~/.gemini/antigravity-cli/`。**命令名是 `agy` 不是 `antigravity`**，PATH 里可能没有，按盘点时记入 manifest 的绝对路径调。
+
+**为什么值得优先用**：额度是订阅式窗口，不按次扣钱。装了 metrik 时，`~/.gemini/antigravity-cli/metrik-antigravity-quota.json` 是额度事实源，四个窗口（`gemini_5h` / `gemini_weekly` / `3p_5h` / `3p_weekly`）各给 `remainingPercent` 与 `resetsAtMs`——派发前读它判断还剩多少，别手抄。
+
+**模型清单读 `agy models`**（2026-09-16 实测三家权重）：Gemini 3.8/3.7/3.6 Flash 各 high/medium/low、Gemini 3.1 Pro high/low；Claude Sonnet 4.6、Claude Opus 4.6（Thinking）；GPT-OSS 120B。**独立性按权重厂商算**：manifest 里没有 Google 系厂商时，Gemini 是新的厂商轴，交叉验证价值最高；Claude 档与 Claude Code 同厂、GPT-OSS 与 codex 同源，都不算独立第二意见。
+
+```bash
+AGY="$LOCALAPPDATA/agy/bin/agy.exe"   # 以 manifest 记录的路径为准
+
+# 单行任务：--print 必须带值
+"$AGY" --model gemini-3.8-flash-low --output-format json --print="一句话任务"
+
+# 多行材料只能走 stdin 的 NDJSON（一行一条消息）
+python3 -c "import json,io;io.open('in.ndjson','w',encoding='utf-8',newline='\n').write(json.dumps({'event':'user','message':{'role':'user','content':open('material.txt',encoding='utf-8').read()}},ensure_ascii=False)+'\n')"
+cat in.ndjson | "$AGY" --model gemini-3.8-flash-high --print-timeout 5m \
+  --input-format stream-json --output-format stream-json
+```
+
+- **默认档与推荐过滤**：模型清单包含 `gemini-4-carbon-{low,medium,high}`、`gemini-3.8-flash-*`、`claude-*-5-5-*`、`gpt-oss-120b-medium` 等；引擎一键推荐在验收 / 验证位置不选 agy 的 `-high`、`-xhigh` 模型（`1.5.6` 历史上 `-high` 易触发输出 token 上限或空退失败）。
+- **无头模式分版本能力**：
+  - `1.3.1`（`< 1.5.0`）：无头模式下连读文件都会被自动拒绝，只能当纯文本盲审者，材料全部内联进 prompt（上限 200 KB）并加「不要使用任何工具」，盲目录超过 200 KB 或需要读 `project/` 时拒发。
+  - `1.5.6` / `1.5.8`（`>= 1.5.0`，2026-11-13、11-14 实测）：无头模式已放行只读工具（`read_file`/`view_file`/`list_dir`/`grep_search`/`find_by_name`，实测约 314 KB / 2281 行文件可自动分 3 页读完）。但落在 `trustedWorkspaces` 里时默认可写盘，用户全局设置里放行过的命令也会执行，且 `--settings` 不会从 `init.tools` 工具表隐藏工具：必须经 `--settings <临时文件路径>`（放在运行/临时目录下、不进工作目录）传 `permissions.deny: ["write_file(*)", "command(*)", "mcp(*)"]`。规则写成「类别(目标)」，只写类别名（如 `write_file`）不生效。命中禁止规则的工具向模型返回 `Permission denied`，本轮继续；需要授权而没有规则覆盖的工具会让整轮以 `jetski: no output produced` 中止，所以只读/带文件盲位置的提示里仍写明只用只读文件工具、禁止命令与写入。这样可跑盲目录（>200 KB 时由 `REQUEST.md` 转交）、`project/` 只读副本及 `--read-dir` 只读目录；传 `permissions.allow: ["write_file(D:/path/)"]`（正斜杠目录前缀、末尾加 `/`）并以 `command(*)`、`mcp(*)` 禁止命令时可跑单写者位置（提示词写明不能执行命令），仍不支持需要跑命令的 `worktree` 位置。
+- **固定足迹约 1.3 万 token/次**（工具定义 + 系统提示），比 pi 的 405 贵一个量级，但走订阅额度不花钱——对订阅用户按「省额度」而不是「省钱」记账。
+- **绝不加 `--dangerously-skip-permissions`**：用户全局 `settings.json` 的 `permissions.allow` 里可能有 `command(...)` 一类规则，放开后会在无头下自动执行，绝不使用；也不要去改那份全局配置。
+- **退出码 0 仍可能没给出结果**：工具被拒时 stderr 出现 `jetski: no output produced …`，但 stdout 的 `{"event":"result"}` 可能仍为 `status: SUCCESS`、空 `response`；解析时必须检查 `result.status` 与非空 `response`，stderr 含 `jetski: no output produced` 时保留该行原因（截到 300 字符），遇到 `exceeded the output token limit` 时判失败「回答超过输出上限」。
+- 输出解析：`--output-format json` 给单个对象（`response` / `usage` / `duration_seconds` / `status`）；stream-json 逐步给 `step_update`，最后一行 `{"event":"result"}`。两种都带 `usage`，可直接记 token。
+- 真身核对：`init` 事件里的 `model` 是**请求值回显**，不是响应侧值，不能当真身证据；它是 Google 第一方端点，不是第三方兼容层，静默降级风险低于覆写端点，但要程序化确认时仍应在 prompt 里要它自报型号并比对（实测请求 `gemini-3.8-flash-low`，自报「Google Gemini 3.8 Flash」）。
+- **历史与项目归组（2026-11-14 v1.5.8 实测）**：无头模式每换一个 `cwd` 就会在 `~/.gemini/antigravity-cli/cache/last_conversations.json` 与 `conversation_summaries.db` 的 `workspace_uris` 里多记一个工作区，默认落到 `default-cli-project`；仅用 `--new-project` 在目录名 `aicross` 下创建同名项目时，后续在其他目录加 `--project aicross` 才会把对话归到该项目下（项目不存在时静默回退到 `default-cli-project`，不影响执行）。因此盲位置 / `smoke` / 无 `--read-dir` 派发复用 `<AICROSS_HOME>/blind/agy-1..8` 固定槽位并按需传 `--project aicross`，非盲 `run` / 共享与单写者位置不传 `--project`。
+- **其它开关**：`--effort low|medium|high`（与档位正交的思考旋钮）、`--mode plan|accept-edits`（**`plan` 未验证是否只读，别按只读档用**——kimi 的 plan 模式就不是）、`--sandbox`（只限制终端，不解决权限拒绝）、`--json-schema`（结构化输出）、`-c` / `--conversation` 续聊。
 
 ## pi（外部 agent harness，接多家 coding plan）
 
@@ -192,7 +221,7 @@ AI_CROSS_PEER=1 pi --provider zai-coding-cn --model glm-4.7 -p --no-tools \
 - **kimi 的 ACP 入口（2026-09-14 实证，kimi 0.42 `kimi acp`，JSON-RPC over stdio）**：`initialize` 回 `agentCapabilities.loadSession=true`、`sessionCapabilities.{list,resume,close,delete,fork}`；`session/new` 回 `configOptions`（不是规范里的 `models.availableModels`）：`model`（值为完整别名 `kimi-code/k3-256k` 等四个）、`thinking`（low/high/max）、`mode`（default/plan/auto/yolo）。**`plan` 不是只读档**（09-14 晚真机纠正）：plan 模式要求回合以 ExitPlanMode/AskUserQuestion 收尾，一问一答的验证者会在那里空转到超时（12 次工具调用、9 次权限请求后仍不结束）；ACP 下的只读只能靠客户端对 `session/request_permission` 按 kind 拒写放读（`default` 模式，永不 `auto`/`yolo`）。`kimi -p` 一次性路径仍无只读档。切换用 `session/set_config_option`。**`session/prompt` 的结果只有 `{stopReason}`，不报用量**，通知流里也没有 token 字段——ACP 走 kimi 时用量按「不报」记。权限请求形状（09-14 真机）：`session/request_permission` 的 `toolCall` **不带 `kind`**，只有 `title`（如 `Write`、`Bash`）和 content 文本；读文件在 default 模式下不请求权限、自动放行——所以客户端只要把「来问的」一律拒就是只读档，不能指望 kind 字段。
 - **真身看 `responseModel`**（2026-09-13 实证）：请求 `zai-coding-cn/glm-4.7`，事件 `message.model` 回显 `glm-4.7`，`responseModel` 却是 `glm-5.3-flash`——端点静默换了模型。程序化消费必须比对 `responseModel`，不符按 identity_mismatch 处理。
 - **已知路由别名要放行、静默换模要报**（2026-09-14 实证）：DeepSeek 官方 provider 请求 `deepseek/deepseek-v4-flash`，`responseModel` 返回 `deepseek/deepseek-flash`——这是官方公开的统一路由（用户 09-13 说明：官方现在统一叫 `deepseek-flash`，旧名自动路由），不是降级。真身核对维护一张明示的别名表（provider、请求 id、响应 id），命中即通过并记实际 id；表外的一律按 identity_mismatch 处理（zai 的 glm-4.7→glm-5.3-flash 就属于表外）。同日另一条：`qwen-token-plan-cn` 下 qwen3.8-max 前一天可用、次日 403 `AccessDenied.Unpurchased`，聚合订阅的权限会漂，派前冒烟不能省。
-- **⚠️ 按次计费的通道排最后**：先用订阅/plan 内的通道，按次真扣钱的排最后，派它时在汇报里写明为什么非它不可；哪些通道按次计费以 manifest 为准。
+- **⚠️ 按次计费的通道排最后**：先用订阅/plan 内的通道，按次真扣钱的排最后，派它时在汇报里写明为什么非它不可；哪些通道按次计费以 manifest 为准。作者本机（2026-09-16）只有 DeepSeek 官方 provider 按次扣钱，其余（GLM、Kimi、qwen plan、codex、Claude、Antigravity）都在订阅或 plan 额度内，所以跨厂商盲审的第二家默认用 Antigravity 上的 Gemini。
 - **provider 三个（2026-09-13 `pi --list-models`）**：`deepseek`（DeepSeek 官方：v4-flash / v4-flash-vision-exp / v4-pro）、`qwen-token-plan-cn`（18 个）、`zai-coding-cn`（10 个，含 glm-5.3 / 5.3-flash / 5.3-highspeed）。**`--list-models` 有 ≠ 有权限**：qwen plan 下的 deepseek-v4-flash 实测 403 `AccessDenied.Unpurchased`，派 DeepSeek 走官方 `deepseek` provider；错误在 `message_end` 的 `stopReason: "error"` + `errorMessage`，不在 stderr。
 - **`qwen-token-plan-cn` 经 pi 派发可用**（用户确认，2026-08-30）：走 pi 自己的 harness 就是该 plan 的正常用法，不属于「千问 Token Plan 合规注」拦的裸 key 脚本调用。它是**聚合型订阅**：一个计费源下挂 deepseek / glm / kimi / MiniMax / qwen 多家权重——独立性按权重厂商算（deepseek-v4-flash 与 glm-5.2 可互为交叉验证），额度按 `qwen-token-plan-cn` 一个源算（熔断一起没），manifest 里厂商列与额度归属列分开填（见 setup.md「聚合型订阅」）。
 - **真身核对**：`--mode json` 的每条消息事件都带 `provider`/`model` 字段，可直接比对响应是否命中请求的模型（本机实测 `--model glm-4.7` 请求 → 响应 `provider":"zai-coding-cn","model":"glm-4.7"` 一致，未观察到静默降级；但只测了一个模型，不代表全体型号都不降级）。
@@ -355,7 +384,7 @@ aicross 是 ai-cross 的桌面配套程序，安装包在 GitHub Release；入�
    - 任务有多种做法、要从中挑一个（界面方案、命名、写法取舍），而默认模式不是擂台模式：开场那行后加一句「这类问题可以用擂台模式让几家各出一版」，用户要才加 `--preset` 换，只对这一次。
 2. **开场一行写明配置来源**：`- [ai-cross] <任务> → 按你在 aicross 里设的<模式名>：<角色> <模型>，<角色> <模型> ｜ 理由：<一句话>`。人选取该模式各位置的 `effective`，用户同意后再发。
 3. **位置没人选（有 `unfilledReason`）**：同一阶段里还有至少两个位置有人选时照常发，引擎这次不派空着的位置，响应的 `notes` 里有一句说明；开场那行注明「第 N 个位置没有人选，这次只派 M 家」。有人选的不足两个时不发，告诉用户是哪个位置，请他在「模式」页设人选。**`effective.state` 是未安装 / 未探测 / 未发现 / 未登录 / 验证失败 / 不在资源库**：不发，告诉用户是哪个位置、原因，请他在 aicross 窗口里重新探测或在「模式」页换人选。两种情况都不自行换人。额度用尽由引擎按备选改派；未验证、冒烟超时照常派发，在开场那行注明。
-4. **用户点名了模型**（"让 claude 5.5 审""这次换 Kimi"）：先跑 `aicross resources find <用户说的名字>`，不凭名字猜是哪个 agent。同一个模型常挂在别的 agent 下（例如 pi 里也可能有 Claude），只查名字相同的那个程序会误判为没有。
+4. **用户点名了模型**（"让 claude 5.5 审""这次换 Kimi"）：先跑 `aicross resources find <用户说的名字>`，不凭名字猜是哪个 agent。同一个模型常挂在别的 agent 下（pi、Antigravity 里都可能有 Claude），只查名字相同的那个程序会误判为没有。
    - `matches` 里只有一个 `usable` 为 true：用它。
    - 能用的有多个：列出来（经哪个 agent、模型编号、状态）请用户挑一个，不替他选。
    - 一个都没有（退出 1）：这时才说资源库里没有；`related` 不空时列出名字相近的供用户改口；用户说装了，请他在 aicross 里重新探测。

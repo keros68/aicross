@@ -7,7 +7,10 @@ pub(crate) mod acp;
 pub(crate) mod acp_setup;
 mod cli_agents;
 
-pub(crate) use cli_agents::{apply_execution_thinking_floor, effective_thinking};
+pub(crate) use cli_agents::{
+    agy_readonly_settings_json, agy_single_writer_settings_json, apply_execution_thinking_floor,
+    effective_thinking, AgyToolMode, AGY_NO_TOOLS, AGY_READONLY_NOTE, AGY_SINGLE_WRITER_NOTE,
+};
 
 pub(crate) const KNOWN_MODEL_ROUTES: &[(&str, &str, &str)] = &[
     ("deepseek", "deepseek-v4-flash", "deepseek-flash"),
@@ -440,6 +443,8 @@ pub fn build_invocation_with_blind_files(
         cc_switch_path,
         writable,
         timeout,
+        AgyToolMode::NoTools,
+        None,
     )
 }
 
@@ -452,7 +457,7 @@ pub(crate) fn build_invocation_full(
     thinking: &str,
     blind: bool,
     blind_files: bool,
-    _write: &str,
+    write: &str,
     session_id: Option<&str>,
     prompt: &str,
     task_file: Option<&Path>,
@@ -460,17 +465,22 @@ pub(crate) fn build_invocation_full(
     cc_switch_path: Option<&Path>,
     writable: bool,
     timeout: std::time::Duration,
+    agy_mode: AgyToolMode,
+    agy_settings: Option<&Path>,
 ) -> Result<Invocation, String> {
     let normalized = normalize_agent(agent);
-    // 支持清单里新增的 agent（TASK-61 / TASK-91）走自己的模板。
+    // 支持清单里新增的 agent（TASK-61 / TASK-74）走自己的模板。
     if cli_agents::handles(normalized) {
-        let spec = cli_agents::spec(
+        let spec = cli_agents::spec_with_agy(
             normalized,
             model,
             thinking,
             blind,
+            write,
             prompt,
             timeout,
+            agy_mode,
+            agy_settings,
         )?;
         #[cfg(test)]
         if let Some((_, oneshot, _)) = test_provider_parts(provider) {

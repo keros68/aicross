@@ -2895,14 +2895,18 @@ fn run_one_attempt(
     let mut verify_error = String::new();
     let mut verify_note = String::new();
     let mut verify_quota_resets_at = None;
-    // TASK-61 / TASK-91：已下线的 Antigravity 或只接盲位置的未实测四家落在非盲位置时，
-    // 派发前直接失败，不验证、不建 worktree、不铺材料。
-    let seat_violation = crate::agent_catalog::seat_violation_for(
+    let agy_version = crate::resources::detected_agent_version("agy");
+    let agy_1_5 = crate::agent_catalog::agy_at_least_1_5(agy_version.as_deref());
+    // TASK-61 / TASK-74：只接盲位置的 agent（< 1.5.0 的 agy 与未实测四家）落在共享 /
+    // 单写者位置时，或 >= 1.5.0 的 agy 落在 worktree 位置时，派发前直接失败，
+    // 不验证、不建 worktree、不铺材料。
+    let blind_only = crate::agent_catalog::seat_violation_for(
         &node.agent,
         &node.visibility,
         &node.write,
-        None,
+        agy_version.as_deref(),
     );
+    // fix-61-r1 5：agy 模型自带档位时思考强度由模型决定，留痕记实际生效值。
     // TASK-74：执行位置在多步任务下思考不低于「中」（粗略启发式）。
     let task_text = if node.original_request.trim().is_empty() {
         &node.prompt
@@ -2913,9 +2917,12 @@ fn run_one_attempt(
     node.thinking = channels::effective_thinking(&node.agent, &node.provider, &node.model, &raised_thinking);
     if is_cancelled(&cancel_key) {
         verify_error = "派发已取消".to_string();
-    } else if let Some(reason) = seat_violation {
-        verify_error = if crate::agent_catalog::is_retired_agy(&node.agent) {
-            reason.to_string()
+    } else if let Some(reason) = blind_only {
+        verify_error = if agy_1_5 && node.write == "worktree" {
+            format!(
+                "{reason}；本位置写入方式为「{}」，请改派到盲、只读或单写者位置或换 agent",
+                node.write
+            )
         } else {
             format!("{reason}；本位置可见性为「{}」，请改派到盲位置或换 agent", node.visibility)
         };
@@ -3052,6 +3059,72 @@ fn run_one_attempt(
     // TASK-12：审查材料附带验证输出（盲目录物化后、派发前；一处调用）。
     let (prepared, validation_attached) =
         attach_review_validation(run_id, project, settings, &node, &workdir, blind, timeout, prepared);
+    // fix-61-r1 1 / TASK-74：
+    // - < 1.5.0 的 agy 只看得到 stdin 文字：盲目录材料全部内联，超 200 KB、含 project/ 或二进制时不发出；
+    // - >= 1.5.0 的 agy：<= 200 KB 纯文本仍内联并标无需工具；超 200 KB、含 project/ 或二进制时
+    //   不再拒发，改为经 `--settings` 禁止写入，让 agy 用只读工具读盲目录文件；
+    //   共享只读与单写者位置同样由 `--settings` 约束权限。
+    let (prepared, agy_mode) = if channels::normalize_agent(&node.agent) == "agy" {
+        if agy_1_5 {
+            match prepared {
+                Ok(OutboundPreparation::Materialized(prompt, mut names, count)) if blind => {
+                    match inline_materials_for_text_only(&node.agent, &prompt, &workdir, &names) {
+                        Ok(inlined) => (
+                            Ok(OutboundPreparation::Materialized(inlined, names, count)),
+                            channels::AgyToolMode::NoTools,
+                        ),
+                        Err(_) => {
+                            if names.is_empty() {
+                                match fs::write(workdir.join("REQUEST.md"), prompt.as_bytes()) {
+                                    Ok(()) => {
+                                        names.push("REQUEST.md".into());
+                                        (
+                                            Ok(OutboundPreparation::Materialized(
+                                                "完整任务与待审材料在当前目录的 REQUEST.md，请先完整读取后再按其要求作答。".to_string(),
+                                                names,
+                                                count,
+                                            )),
+                                            channels::AgyToolMode::ReadOnlyFiles,
+                                        )
+                                    }
+                                    Err(err) => (
+                                        Err(format!("写入 REQUEST.md 失败：{err}")),
+                                        channels::AgyToolMode::ReadOnlyFiles,
+                                    ),
+                                }
+                            } else {
+                                let updated = if node.upstream_artifacts.is_empty()
+                                    && !prompt.contains(channels::BLIND_ARTIFACT_NOTICE)
+                                {
+                                    format!("{prompt}\n\n待审材料文件位于当前目录，请用只读工具读取后作答。")
+                                } else {
+                                    prompt
+                                };
+                                (
+                                    Ok(OutboundPreparation::Materialized(updated, names, count)),
+                                    channels::AgyToolMode::ReadOnlyFiles,
+                                )
+                            }
+                        }
+                    }
+                }
+                other if !blind && node.write == "单写者" => (other, channels::AgyToolMode::SingleWriter),
+                other if !blind => (other, channels::AgyToolMode::ReadOnlyFiles),
+                other => (other, channels::AgyToolMode::NoTools),
+            }
+        } else {
+            match prepared {
+                Ok(OutboundPreparation::Materialized(prompt, names, count)) if blind => (
+                    inline_materials_for_text_only(&node.agent, &prompt, &workdir, &names)
+                        .map(|prompt| OutboundPreparation::Materialized(prompt, names, count)),
+                    channels::AgyToolMode::NoTools,
+                ),
+                other => (other, channels::AgyToolMode::NoTools),
+            }
+        }
+    } else {
+        (prepared, channels::AgyToolMode::NoTools)
+    };
     let suppress_blind_session =
         blind && crate::blind_slot::blind_slot_prefix(&node.agent).is_some();
     let effective_session = if suppress_blind_session {
@@ -3067,7 +3140,7 @@ fn run_one_attempt(
     let continuing = is_continuing(&node);
     let (prompt, material_names, prepared_redacted, preparation_error) = match prepared {
         Ok(OutboundPreparation::Materialized(prompt, names, count)) => {
-            let prompt = with_closing_for_node(&node.agent, &node.role, &prompt);
+            let prompt = with_closing_for_node(&node.agent, &node.role, agy_mode, &prompt);
             let prompt = if should_prepend_session_tag(&node.agent, blind, continuing) {
                 format!("{NON_BLIND_SESSION_TAG}\n{prompt}")
             } else {
@@ -3083,7 +3156,7 @@ fn run_one_attempt(
             (prompt.clone(), prepared_redacted)
         } else {
             let (message, count) = redact_text(&node.current_message, settings.redact);
-            (with_closing_for_node(&node.agent, &node.role, &message), count)
+            (with_closing_for_node(&node.agent, &node.role, agy_mode, &message), count)
         }
     } else {
         (prompt.clone(), prepared_redacted)
@@ -3272,25 +3345,45 @@ fn run_one_attempt(
         } else {
             Ok(sent_oneshot.clone())
         };
+        // TASK-74：agy >= 1.5.0 在运行时目录（run_root/agy-settings）写入 --settings，
+        // 绝不写进盲审工作目录或项目目录。
+        let agy_settings_result = if channels::normalize_agent(&node.agent) == "agy" && agy_1_5 {
+            let file = run_root
+                .join("agy-settings")
+                .join(format!("{}-{}.json", safe_name(&node.node_id), safe_name(attempt)));
+            let json = match agy_mode {
+                channels::AgyToolMode::SingleWriter => channels::agy_single_writer_settings_json(&workdir),
+                channels::AgyToolMode::NoTools | channels::AgyToolMode::ReadOnlyFiles => {
+                    channels::agy_readonly_settings_json()
+                }
+            };
+            write_atomic(&file, json.as_bytes()).map(|()| Some(file))
+        } else {
+            Ok(None)
+        };
         match cli_outbound.and_then(|cli_prompt| {
-            channels::build_invocation_full(
-                &node.agent,
-                &node.provider,
-                &node.model,
-                &node.tier,
-                &node.thinking,
-                blind,
-                blind_files,
-                &node.write,
-                (!oneshot_session.is_empty()).then_some(oneshot_session.as_str()),
-                &cli_prompt,
-                Some(&task_file),
-                session_dir.as_deref(),
-                (!settings.cc_switch_path.trim().is_empty())
-                    .then(|| Path::new(settings.cc_switch_path.trim())),
-                writable,
-                channel_timeout,
-            )
+            agy_settings_result.and_then(|agy_settings| {
+                channels::build_invocation_full(
+                    &node.agent,
+                    &node.provider,
+                    &node.model,
+                    &node.tier,
+                    &node.thinking,
+                    blind,
+                    blind_files,
+                    &node.write,
+                    (!oneshot_session.is_empty()).then_some(oneshot_session.as_str()),
+                    &cli_prompt,
+                    Some(&task_file),
+                    session_dir.as_deref(),
+                    (!settings.cc_switch_path.trim().is_empty())
+                        .then(|| Path::new(settings.cc_switch_path.trim())),
+                    writable,
+                    channel_timeout,
+                    agy_mode,
+                    agy_settings.as_deref(),
+                )
+            })
         })
         .and_then(|mut invocation| {
             let Some(hardening) = hardening.as_ref() else {
@@ -3945,19 +4038,40 @@ pub(crate) fn blind_has_uninlined_files(
     false
 }
 
-/// 固定收尾（fix-fullcheck B5 / TASK-74）：如实汇报要求（按角色区分）。
-fn closing_text_for_node(_agent: &str, role: &str) -> String {
-    crate::engine::honest_reporting_for_role(role).to_string()
+/// 固定收尾（fix-fullcheck B5 / TASK-74）：如实汇报要求（按角色区分），
+/// agy 按工具模式决定追加「不要使用任何工具」或单写者不跑命令说明。
+fn closing_text_for_node(agent: &str, role: &str, agy_mode: channels::AgyToolMode) -> String {
+    let honest = crate::engine::honest_reporting_for_role(role);
+    if channels::normalize_agent(agent) == "agy" {
+        match agy_mode {
+            channels::AgyToolMode::NoTools => format!("{honest}\n{}", channels::AGY_NO_TOOLS),
+            channels::AgyToolMode::SingleWriter => {
+                format!("{honest}\n{}", channels::AGY_SINGLE_WRITER_NOTE)
+            }
+            channels::AgyToolMode::ReadOnlyFiles => {
+                format!("{honest}\n{}", channels::AGY_READONLY_NOTE)
+            }
+        }
+    } else {
+        honest.to_string()
+    }
 }
 
 /// 去掉引擎拼在 node.prompt 末尾的固定收尾（只认末尾那一段，正文里引用的
 /// 同样文字不动）。派发层在铺材料之前调它，最终外发文本定下后再由
 /// [`with_closing_for_node`] 放回最末尾。
-fn strip_engine_closing(_agent: &str, prompt: &str) -> String {
-    let candidates = [
-        crate::engine::HONEST_REPORTING_PLANNING,
-        crate::engine::HONEST_REPORTING,
+fn strip_engine_closing(agent: &str, prompt: &str) -> String {
+    let mut candidates = vec![
+        closing_text_for_node(agent, "出方案", channels::AgyToolMode::NoTools),
+        closing_text_for_node(agent, "出方案", channels::AgyToolMode::SingleWriter),
+        closing_text_for_node(agent, "出方案", channels::AgyToolMode::ReadOnlyFiles),
+        crate::engine::HONEST_REPORTING_PLANNING.to_string(),
+        closing_text_for_node(agent, "", channels::AgyToolMode::NoTools),
+        closing_text_for_node(agent, "", channels::AgyToolMode::SingleWriter),
+        closing_text_for_node(agent, "", channels::AgyToolMode::ReadOnlyFiles),
+        crate::engine::HONEST_REPORTING.to_string(),
     ];
+    candidates.dedup();
     for closing in candidates {
         if let Some(body) = prompt.strip_suffix(&format!("\n\n{closing}")) {
             return body.to_string();
@@ -3974,8 +4088,13 @@ fn strip_engine_closing(_agent: &str, prompt: &str) -> String {
 /// current_message。铺材料前先用 [`strip_engine_closing`] 摘掉引擎那一段，
 /// 定下最终外发文本后在这里追加一次；文本已以收尾句结尾时不再追加。
 /// 只在末尾操作，用户原文、diff 与内联源码一个字不改。
-fn with_closing_for_node(agent: &str, role: &str, text: &str) -> String {
-    let closing = closing_text_for_node(agent, role);
+fn with_closing_for_node(
+    agent: &str,
+    role: &str,
+    agy_mode: channels::AgyToolMode,
+    text: &str,
+) -> String {
+    let closing = closing_text_for_node(agent, role, agy_mode);
     if text.trim_end().ends_with(&closing) {
         return text.to_string();
     }
@@ -3993,13 +4112,13 @@ fn should_prepend_session_tag(agent: &str, blind: bool, continuing: bool) -> boo
         && !continuing
         && matches!(
             channels::normalize_agent(agent),
-            "claude" | "codex" | "kimi"
+            "claude" | "codex" | "kimi" | "agy"
         )
 }
 
 #[cfg(test)]
 fn with_closing(agent: &str, text: &str) -> String {
-    with_closing_for_node(agent, "", text)
+    with_closing_for_node(agent, "", channels::AgyToolMode::NoTools, text)
 }
 
 fn reset_acp_fallback(full_prompt: &str) -> (String, String) {
@@ -5702,7 +5821,34 @@ mod tests {
     }
 
     /// fix-61-r1 1：agy 落在有上游产物的盲验收位（要读项目副本）时，节点在
-    /// TASK-61 / TASK-91：已下线的 agy 与只接盲位置的未实测四家落在非盲位置时
+    /// 派发前失败，不进通道。
+    #[test]
+    fn task61_r1_text_only_agent_on_acceptance_with_project_copy_fails_before_channel() {
+        let root = crate::paths::test_temp_dir().join(format!("aicross-t61-accept-{}", Uuid::new_v4()));
+        let project = root.join("project");
+        let run_root = root.join("runs");
+        let log_dir = root.join("logs");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(project.join("README.md"), "demo").unwrap();
+        let settings = DispatchSettings { timeout_secs: 5, ..DispatchSettings::default() };
+        let mut request = node(Vec::new());
+        request.agent = "agy".into();
+        // 不存在的模型名：万一拦截失效进了通道，agy 也只会报模型选择错误，不消耗额度
+        request.model = "aicross-test-no-such-model".into();
+        request.role = "验收".into();
+        request.upstream_artifacts = vec![DispatchArtifacts {
+            diff: "+x".into(),
+            changed_files: vec![ChangedFile { path: "README.md".into(), content: "demo2".into() }],
+            ..DispatchArtifacts::default()
+        }];
+        let result = run_one("t61-accept", &project, &run_root, &log_dir, &settings, request);
+        assert_eq!(result.status, "error");
+        assert!(result.error.contains("项目只读副本"), "{}", result.error);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// TASK-61：只接盲位置的 agent（agy、未实测四家）落在共享 / 单写者位置时
     /// 派发前直接失败：不做首次验证、不建 worktree、不进通道。
     #[test]
     fn task61_blind_only_agent_on_shared_seat_fails_before_dispatch() {
@@ -5714,8 +5860,8 @@ mod tests {
         fs::create_dir_all(&log_dir).unwrap();
         let settings = DispatchSettings { timeout_secs: 2, ..DispatchSettings::default() };
         for (agent, write, expected) in [
-            ("agy", "单写者", "已下线自动派发通道"),
-            ("agy", "worktree", "已下线自动派发通道"),
+            ("agy", "单写者", "纯文本盲审"),
+            ("agy", "worktree", "纯文本盲审"),
             ("cursor", "只读", "只接盲"),
         ] {
             let mut request = node(Vec::new());
@@ -5727,10 +5873,12 @@ mod tests {
             let failed = run_one("t61-blind-only", &project, &run_root, &log_dir, &settings, request.clone());
             assert_eq!(failed.status, "error", "{agent}/{write}");
             assert!(failed.error.contains(expected), "{}", failed.error);
-            if agent != "agy" {
-                assert!(failed.error.contains("共享"), "{}", failed.error);
-            }
+            assert!(failed.error.contains("共享"), "{}", failed.error);
             assert!(FIRST_USE_CALLS.with(|cell| cell.borrow().is_empty()), "不该做首次验证");
+            // fix-61-r1 5：agy 模型自带档位，留痕记实际生效值而不是位置设的「中」
+            if agent == "agy" {
+                assert!(failed.frontmatter.contains("由模型决定：low"), "{}", failed.frontmatter);
+            }
             assert!(!run_root.join(&request.node_id).join("wt").exists(), "不该建 worktree");
         }
         let _ = fs::remove_dir_all(root);
@@ -8733,18 +8881,43 @@ mod tests {
         assert_eq!(sent.matches(honest).count(), 1, "{sent}");
     }
 
-    /// fix-fullcheck 第三轮：跨 agent 切备选时，按主目标摘掉引擎拼的收尾并追加一次。
-    /// 已下线的 agy 主目标失败后切到假 cc-switch 备选：实际外发的 task-file 只以
-    /// 如实汇报句收尾一次，材料里引用的原文保留。
+    /// fix-fullcheck B5：agy 的两句固定收尾在内联材料之后、按顺序各一次。
+    #[test]
+    fn fullcheck_b5_agy_closing_follows_inlined_materials() {
+        let honest = crate::engine::HONEST_REPORTING;
+        let no_tools = channels::AGY_NO_TOOLS;
+        let engine_prompt = format!("审查\n\n{honest}\n{no_tools}");
+        let stripped = strip_engine_closing("agy", &engine_prompt);
+        assert_eq!(stripped, "审查");
+        let inlined = format!("{stripped}\n\n{TEXT_ONLY_INLINE_NOTE}\n\n[材料全文 REQUEST.md]\n正文");
+        let finished = with_closing("agy", &inlined);
+        assert!(finished.ends_with(&format!("[材料全文 REQUEST.md]\n正文\n\n{honest}\n{no_tools}")), "{finished}");
+        assert_eq!(finished.matches(honest).count(), 1);
+        assert_eq!(finished.matches(no_tools).count(), 1);
+        // 再处理一次不变（已在末尾的不重复追加）。
+        assert_eq!(with_closing("agy", &finished), finished);
+    }
+
+    /// fix-fullcheck 第三轮：跨 agent 切备选时，按主目标的 agent 摘掉引擎拼的
+    /// 收尾、按备选的 agent 追加一次。agy 主目标（资源库标验证失败，不进
+    /// 通道）→ 假 cc-switch 备选：实际外发的 task-file 只以如实汇报句收尾一次、
+    /// 不带「不要使用任何工具」，材料里引用的两句原样保留。反方向（非 agy →
+    /// agy）不能真跑 agy，按 run_fallback_attempt 的同一步骤在函数层断言。
     #[test]
     fn r3_cross_agent_fallback_swaps_closing() {
         let honest = crate::engine::HONEST_REPORTING;
-        let quoted = format!("材料引用：「{honest}」\n+ {honest}\n- 结束");
-        let stripped = strip_engine_closing("claude", &format!("{quoted}\n\n{honest}"));
-        assert_eq!(stripped, quoted);
-        assert_eq!(with_closing("cc-switch", &stripped), format!("{quoted}\n\n{honest}"));
+        let no_tools = channels::AGY_NO_TOOLS;
+        let quoted = format!("材料引用：「{honest}」与「{no_tools}」\n+ {honest}\n{no_tools}\n- 结束");
+        // 反方向：非 agy 主目标的 prompt → agy 备选。
+        let from_other = strip_engine_closing("cc-switch", &format!("{quoted}\n\n{honest}"));
+        assert_eq!(from_other, quoted);
+        let to_agy = with_closing("agy", &from_other);
+        assert_eq!(to_agy, format!("{quoted}\n\n{honest}\n{no_tools}"));
+        // agy → 非 agy，函数层。
+        let from_agy = strip_engine_closing("agy", &format!("{quoted}\n\n{honest}\n{no_tools}"));
+        assert_eq!(with_closing("cc-switch", &from_agy), format!("{quoted}\n\n{honest}"));
 
-        // agy（已下线）→ cc-switch，走真实派发回退路径。
+        // agy → cc-switch，走真实派发路径。
         if channels::resolve_binary("python", None).is_err() { return; }
         let root = crate::paths::test_temp_dir().join(format!("aicross-r3-{}", Uuid::new_v4()));
         let project = root.join("project");
@@ -8761,12 +8934,17 @@ mod tests {
         request.agent = "agy".into();
         request.provider = String::new();
         request.model = "gemini-3.8-flash-low".into();
-        request.prompt = format!("{quoted}\n\n{honest}");
+        request.prompt = format!("{quoted}\n\n{honest}\n{no_tools}");
         request.fallback = Some(FallbackSpec {
             agent: "cc-switch".into(), provider: "p1".into(), model: "m".into(), vendor: String::new(),
         });
+        RESOURCE_MODELS_STUB.with(|cell| *cell.borrow_mut() = Some(vec![crate::resources::ResourceModel {
+            agent: "agy".into(), id: "gemini-3.8-flash-low".into(),
+            verification: crate::resources::VERIFICATION_FAILED.into(), ..Default::default()
+        }]));
         let settings = DispatchSettings { cc_switch_path: stub.to_string_lossy().into_owned(), ..Default::default() };
         let result = run_one("r3", &project, &root.join("runs"), &log_dir, &settings, request);
+        RESOURCE_MODELS_STUB.with(|cell| *cell.borrow_mut() = None);
         assert_eq!(result.status, "ok", "{}", result.error);
         assert_eq!(result.fallback_to, "cc-switch/m");
         let sent = fs::read_to_string(&capture).unwrap();
@@ -10924,30 +11102,132 @@ mod tests {
     }
 
     #[test]
-    fn task91_retired_agy_is_rejected_before_dispatch_for_all_positions() {
-        let root = crate::paths::test_temp_dir().join(format!("aicross-t91-agy-{}", Uuid::new_v4()));
+    fn task74_agy_1_5_6_blind_large_project_copy_single_writer_and_worktree_gate() {
+        if channels::resolve_binary("python", None).is_err() { return; }
+        let root = crate::paths::test_temp_dir().join(format!("aicross-t74-agy156-{}", Uuid::new_v4()));
         let project = root.join("project");
         let run_root = root.join("runs");
         let log_dir = root.join("logs");
         fs::create_dir_all(&project).unwrap();
         fs::create_dir_all(&log_dir).unwrap();
-        let settings = DispatchSettings { timeout_secs: 10, write_project_dispatch: true, ..DispatchSettings::default() };
+        fs::write(project.join("README.md"), "before\n").unwrap();
 
-        for (id, visibility, write) in [
-            ("agy-blind", "盲", "只读"),
-            ("agy-sw", "共享", "单写者"),
-            ("agy-wt", "共享", "worktree"),
-        ] {
-            let mut req = node(Vec::new());
-            req.node_id = id.into();
-            req.agent = "agy".into();
-            req.model = "gemini-4-carbon-medium".into();
-            req.visibility = visibility.into();
-            req.write = write.into();
-            let res = run_one(id, &project, &run_root, &log_dir, &settings, req);
-            assert_eq!(res.status, "error");
-            assert_eq!(res.error, crate::agent_catalog::AGY_RETIRED_REASON);
-        }
+        let captured = root.join("captured.json");
+        let stub = root.join("agy_stub.py");
+        fs::write(
+            &stub,
+            format!(
+                "import json, pathlib, sys\n\
+                 raw = sys.stdin.readline()\n\
+                 req = json.loads(raw)\n\
+                 argv = sys.argv[1:]\n\
+                 settings_path = argv[argv.index('--settings') + 1] if '--settings' in argv else None\n\
+                 settings_body = pathlib.Path(settings_path).read_text(encoding='utf-8') if settings_path else ''\n\
+                 if 'MODIFY_README' in req['message']['content']: (pathlib.Path.cwd() / 'README.md').write_text('after\\n', encoding='utf-8')\n\
+                 pathlib.Path(r'{}').write_text(json.dumps({{'argv': argv, 'cwd': str(pathlib.Path.cwd()), 'prompt': req['message']['content'], 'settings_path': settings_path, 'settings_body': settings_body}}), encoding='utf-8')\n\
+                 print(json.dumps({{'event': 'result', 'result': {{'status': 'SUCCESS', 'response': 'PASS', 'usage': {{'input_tokens': 10, 'output_tokens': 2}}}}}}))\n",
+                captured.display()
+            ),
+        )
+        .unwrap();
+        let settings = DispatchSettings { timeout_secs: 10, write_project_dispatch: true, ..DispatchSettings::default() };
+        let provider = format!("__aicross_test__||{}", stub.display());
+
+        let base_agy = || {
+            let mut r = node(Vec::new());
+            r.agent = "agy".into();
+            r.provider = provider.clone();
+            r.model = "gemini-4-carbon-medium".into();
+            r
+        };
+
+        crate::resources::with_agent_version_stub("agy", Some("1.5.6"), || {
+            // 1. 盲位置 > 200 KB 纯文本：写入 REQUEST.md，走固定槽位 blind/agy-1，跑完归档并清空，传 --project aicross。
+            let mut large = base_agy();
+            large.node_id = "agy-large".into();
+            large.prompt = "A".repeat(210 * 1024);
+            let res1 = run_one("t74-agy-1", &project, &run_root, &log_dir, &settings, large);
+            assert_eq!(res1.status, "ok", "{}", res1.error);
+            let c1: Value = serde_json::from_str(&fs::read_to_string(&captured).unwrap()).unwrap();
+            let workdir1 = PathBuf::from(c1["cwd"].as_str().unwrap());
+            assert_eq!(workdir1, root.join("blind").join("agy-1"));
+            assert!(fs::read_dir(&workdir1).unwrap().next().is_none(), "跑完槽位应清空");
+            assert!(PathBuf::from(&res1.workdir).join("REQUEST.md").is_file());
+            assert!(c1["argv"].as_array().unwrap().windows(2).any(|w| w == ["--project", "aicross"]));
+            let sp1 = PathBuf::from(c1["settings_path"].as_str().unwrap());
+            assert!(sp1.starts_with(run_root.join("agy-settings")) && !sp1.starts_with(&workdir1));
+            let s1: Value = serde_json::from_str(c1["settings_body"].as_str().unwrap()).unwrap();
+            assert!(s1["permissions"]["deny"].as_array().unwrap().iter().any(|v| v == "write_file(*)"));
+            assert!(s1["permissions"]["deny"].as_array().unwrap().iter().any(|v| v == "command(*)"));
+            assert!(!c1["prompt"].as_str().unwrap().contains(channels::AGY_NO_TOOLS));
+            assert!(c1["prompt"].as_str().unwrap().contains(channels::AGY_READONLY_NOTE));
+
+            // 2. 盲验收含 project/ 只读副本：不再拒发，走槽位并归档，传只读 --settings 与 --project aicross。
+            let mut accept = base_agy();
+            accept.node_id = "agy-accept".into();
+            accept.role = "验收".into();
+            accept.upstream_artifacts = vec![DispatchArtifacts {
+                diff: "+x".into(),
+                changed_files: vec![ChangedFile { path: "README.md".into(), content: "before\n".into() }],
+                ..DispatchArtifacts::default()
+            }];
+            let res2 = run_one("t74-agy-2", &project, &run_root, &log_dir, &settings, accept);
+            assert_eq!(res2.status, "ok", "{}", res2.error);
+            let c2: Value = serde_json::from_str(&fs::read_to_string(&captured).unwrap()).unwrap();
+            assert!(!c2["prompt"].as_str().unwrap().contains(channels::AGY_NO_TOOLS));
+            assert!(c2["prompt"].as_str().unwrap().contains(channels::AGY_READONLY_NOTE));
+            let workdir2 = PathBuf::from(c2["cwd"].as_str().unwrap());
+            assert_eq!(workdir2, root.join("blind").join("agy-1"));
+            assert!(fs::read_dir(&workdir2).unwrap().next().is_none());
+            assert!(PathBuf::from(&res2.workdir).join("project").is_dir());
+            assert!(c2["argv"].as_array().unwrap().windows(2).any(|w| w == ["--project", "aicross"]));
+
+            // 3. 单写者位置允许派发，带禁止命令说明与目录前缀 allow 规则，不带 --project aicross，绝不含 --dangerously-skip-permissions。
+            let mut sw = base_agy();
+            sw.node_id = "agy-sw".into();
+            sw.role = "执行".into();
+            sw.visibility = "共享".into();
+            sw.write = "单写者".into();
+            sw.prompt = "MODIFY_README".into();
+            let res3 = run_one("t74-agy-3", &project, &run_root, &log_dir, &settings, sw);
+            assert_eq!(res3.status, "ok", "{}", res3.error);
+            let c3: Value = serde_json::from_str(&fs::read_to_string(&captured).unwrap()).unwrap();
+            assert!(c3["prompt"].as_str().unwrap().contains(channels::AGY_SINGLE_WRITER_NOTE));
+            assert!(!c3["argv"].as_array().unwrap().iter().any(|a| a == "--project"));
+            assert!(!c3["argv"].as_array().unwrap().iter().any(|a| a == "--dangerously-skip-permissions"));
+            let s3: Value = serde_json::from_str(c3["settings_body"].as_str().unwrap()).unwrap();
+            let allow = s3["permissions"]["allow"][0].as_str().unwrap();
+            assert!(allow.starts_with("write_file(") && allow.ends_with("/)") && !allow.contains('*'), "{allow}");
+            assert!(s3["permissions"]["deny"].as_array().unwrap().iter().any(|v| v == "command(*)"));
+            assert!(!project.join("agy-settings").exists());
+
+            // 4. worktree 位置派发前直接拒绝。
+            let mut wt = base_agy();
+            wt.node_id = "agy-wt".into();
+            wt.visibility = "共享".into();
+            wt.write = "worktree".into();
+            let res4 = run_one("t74-agy-4", &project, &run_root, &log_dir, &settings, wt);
+            assert_eq!(res4.status, "error");
+            assert!(res4.error.contains("不能执行命令") && res4.error.contains("worktree"), "{}", res4.error);
+        });
+
+        // 5. < 1.5.0 仍拒绝 > 200 KB 与非盲位置。
+        crate::resources::with_agent_version_stub("agy", Some("1.3.1"), || {
+            let mut legacy = base_agy();
+            legacy.node_id = "agy-legacy-big".into();
+            legacy.prompt = "A".repeat(210 * 1024);
+            let err1 = run_one("t74-agy-old1", &project, &run_root, &log_dir, &settings, legacy);
+            assert_eq!(err1.status, "error");
+            assert!(err1.error.contains("上限"), "{}", err1.error);
+
+            let mut legacy_sw = base_agy();
+            legacy_sw.node_id = "agy-legacy-sw".into();
+            legacy_sw.visibility = "共享".into();
+            legacy_sw.write = "单写者".into();
+            let err2 = run_one("t74-agy-old2", &project, &run_root, &log_dir, &settings, legacy_sw);
+            assert_eq!(err2.status, "error");
+            assert!(err2.error.contains("纯文本盲审"), "{}", err2.error);
+        });
 
         let _ = fs::remove_dir_all(root);
     }
@@ -11325,11 +11605,97 @@ print(json.dumps({{'type': 'result', 'subtype': 'success', 'result': 'OK'}}))\n"
     }
 
     #[test]
+    fn task75_agy_blind_slots_archive_and_project_flag() {
+        if channels::resolve_binary("python", None).is_err() { return; }
+        let root = crate::paths::test_temp_dir().join(format!("aicross-t75-agy-{}", Uuid::new_v4()));
+        let project = root.join("project");
+        let run_root = root.join("runs").join("r-agy");
+        let log_dir = root.join("logs");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&log_dir).unwrap();
+
+        let stub = root.join("agy_slot_stub.py");
+        fs::write(
+            &stub,
+            "import json, pathlib, sys, time\n\
+             req = json.loads(sys.stdin.readline())\n\
+             cwd = pathlib.Path.cwd()\n\
+             time.sleep(0.35)\n\
+             (cwd / 'note.txt').write_text('ok', encoding='utf-8')\n\
+             argv_file = cwd / 'argv.json'\n\
+             argv_file.write_text(json.dumps({'argv': sys.argv[1:], 'cwd': str(cwd)}), encoding='utf-8')\n\
+             print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'PASS', 'usage': {'input_tokens': 5, 'output_tokens': 1}}}))\n",
+        )
+        .unwrap();
+
+        let settings = DispatchSettings { timeout_secs: 10, ..DispatchSettings::default() };
+        let provider = format!("__aicross_test__||{}", stub.display());
+        let make_agy = |id: &str| {
+            let mut r = node(Vec::new());
+            r.node_id = id.into();
+            r.agent = "agy".into();
+            r.provider = provider.clone();
+            r.model = "gemini-4-carbon-low".into();
+            r
+        };
+
+        let p1 = project.clone();
+        let rr1 = run_root.clone();
+        let lg1 = log_dir.clone();
+        let st1 = settings.clone();
+        let n1 = make_agy("agy-1");
+        let t1 = std::thread::spawn(move || run_one("r-agy", &p1, &rr1, &lg1, &st1, n1));
+
+        let p2 = project.clone();
+        let rr2 = run_root.clone();
+        let lg2 = log_dir.clone();
+        let st2 = settings.clone();
+        let n2 = make_agy("agy-2");
+        let t2 = std::thread::spawn(move || run_one("r-agy", &p2, &rr2, &lg2, &st2, n2));
+
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        assert_eq!(r1.status, "ok", "{}", r1.error);
+        assert_eq!(r2.status, "ok", "{}", r2.error);
+
+        let a1: Value = serde_json::from_str(&fs::read_to_string(run_root.join("agy-1").join("argv.json")).unwrap()).unwrap();
+        let a2: Value = serde_json::from_str(&fs::read_to_string(run_root.join("agy-2").join("argv.json")).unwrap()).unwrap();
+        let cwds: std::collections::HashSet<PathBuf> = [
+            PathBuf::from(a1["cwd"].as_str().unwrap()),
+            PathBuf::from(a2["cwd"].as_str().unwrap()),
+        ].into_iter().collect();
+        let slot1 = root.join("blind").join("agy-1");
+        let slot2 = root.join("blind").join("agy-2");
+        assert_eq!(cwds, [slot1.clone(), slot2.clone()].into_iter().collect());
+        assert!(fs::read_dir(&slot1).unwrap().next().is_none());
+        assert!(fs::read_dir(&slot2).unwrap().next().is_none());
+        assert_eq!(PathBuf::from(&r1.workdir), run_root.join("agy-1"));
+        assert_eq!(PathBuf::from(&r2.workdir), run_root.join("agy-2"));
+        assert!(a1["argv"].as_array().unwrap().windows(2).any(|w| w == ["--project", "aicross"]));
+        assert!(a2["argv"].as_array().unwrap().windows(2).any(|w| w == ["--project", "aicross"]));
+
+        // 非盲共享只读位置（>= 1.5.0）不走槽位、不传 --project aicross。
+        crate::resources::with_agent_version_stub("agy", Some("1.5.8"), || {
+            let mut ro = make_agy("agy-ro");
+            ro.role = "执行".into();
+            ro.visibility = "共享".into();
+            ro.write = "只读".into();
+            let res_ro = run_one("r-agy-ro", &project, &root.join("runs").join("r-agy-ro"), &log_dir, &settings, ro);
+            assert_eq!(res_ro.status, "ok", "{}", res_ro.error);
+            let aro: Value = serde_json::from_str(&fs::read_to_string(project.join("argv.json")).unwrap()).unwrap();
+            assert_eq!(PathBuf::from(aro["cwd"].as_str().unwrap()), project);
+            assert!(!aro["argv"].as_array().unwrap().iter().any(|v| v == "--project"));
+        });
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn task75_non_blind_session_tag_rules() {
         assert!(should_prepend_session_tag("claude", false, false));
         assert!(should_prepend_session_tag("codex", false, false));
         assert!(should_prepend_session_tag("kimi", false, false));
-        assert!(!should_prepend_session_tag("agy", false, false));
+        assert!(should_prepend_session_tag("agy", false, false));
         assert!(!should_prepend_session_tag("claude", true, false));
         assert!(!should_prepend_session_tag("claude", false, true));
         assert!(!should_prepend_session_tag("pi", false, false));
@@ -11345,7 +11711,10 @@ print(json.dumps({{'type': 'result', 'subtype': 'success', 'result': 'OK'}}))\n"
         let captured = root.join("captured_prompt.txt");
         let stub = root.join("tag_stub.py");
         let stub_src = r#"import json, pathlib, sys
-if 'exec' in sys.argv:
+if '--input-format' in sys.argv:
+    kind = 'agy'
+    prompt = json.loads(sys.stdin.read())['message']['content']
+elif 'exec' in sys.argv:
     kind = 'codex'
     prompt = sys.stdin.read()
 elif '--mode' in sys.argv:
@@ -11364,6 +11733,8 @@ elif kind == 'codex':
     print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'OK'}}))
 elif kind == 'kimi':
     print(json.dumps({'role': 'assistant', 'content': [{'type': 'text', 'text': 'OK'}]}))
+elif kind == 'agy':
+    print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'OK', 'usage': {'input_tokens': 1, 'output_tokens': 1}}}))
 else:
     print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'OK'}], 'stopReason': 'stop', 'model': 'm', 'usage': {'input': 1, 'output': 1}}}))
 "#
@@ -11378,6 +11749,7 @@ else:
             r.agent = agent.into();
             r.provider = provider.clone();
             r.model = match agent {
+                "agy" => "gemini-4-carbon-low",
                 "kimi" => "kimi-code/k3",
                 _ => "m",
             }
@@ -11389,11 +11761,13 @@ else:
             r
         };
 
-        // 1. 首次非盲（claude / codex / kimi）首行带 [aicross 派发]
-        for agent in ["claude", "codex", "kimi"] {
+        // 1. 首次非盲（claude / codex / kimi / agy）首行带 [aicross 派发]
+        for agent in ["claude", "codex", "kimi", "agy"] {
             let _ = fs::remove_file(&captured);
             let run_id = format!("t75-{agent}");
-            let res = run_one(&run_id, &project, &root.join("runs").join(&run_id), &log_dir, &settings, make(&format!("n-{agent}"), agent, "共享", "只读"));
+            let res = crate::resources::with_agent_version_stub("agy", Some("1.5.8"), || {
+                run_one(&run_id, &project, &root.join("runs").join(&run_id), &log_dir, &settings, make(&format!("n-{agent}"), agent, "共享", "只读"))
+            });
             assert_eq!(res.status, "ok", "{agent}: {}", res.error);
             let sent = fs::read_to_string(&captured).unwrap();
             assert!(sent.starts_with("[aicross 派发]\n请检查代码"), "{agent} sent: {sent:?}");

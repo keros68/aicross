@@ -31,7 +31,7 @@ def channel(cid, models, kind="cli", isolation="partial", **extra):
 FAKE = {"channels": [
     channel("claude", ["haiku", "sonnet", "opus"], isolation="full"),
     channel("codex", ["gpt-6-luna", "gpt-6.1-sol"], path="C:/bin/codex.cmd"),
-    channel("pi:multi", ["gemini-3.8-flash-low", "gemini-3.8-flash-high", "claude-opus-5-5-high"], kind="pi", isolation="full"),
+    channel("agy", ["gemini-3.8-flash-low", "gemini-3.8-flash-high", "claude-opus-5-5-high"]),
     channel("pi:zai-coding-cn", ["glm-5.3-flash", "glm-5.3"], kind="pi", isolation="full"),
     channel("pi:opencode-go", ["hy3", "grok-4.7"], kind="pi", isolation="full"),
     channel("cc-switch:DeepSeek", ["deepseek-v4-flash"], kind="cc-switch"),
@@ -146,13 +146,11 @@ class TestProbes(Base):
         self.assertEqual(sorted(provs), ["opencode-go", "zai-coding-cn"])
         self.assertEqual(provs["zai-coding-cn"][0]["vendor"], "Zhipu")
 
-    def test_agy_channel_is_retired_from_save_and_pick(self):
-        code, _, err = self.save({"entries": [{"channel": "agy", "tiers": {"low": "gemini-3.8-flash-low"}}]})
-        self.assertEqual(code, 2)
-        self.assertIn("已下线自动派发通道", err)
-        # 保留 Antigravity 作为主宿主厂商映射
-        self.assertEqual(inventory.HOST_VENDOR["antigravity"], "Google")
-        self.assertEqual(inventory.HOST_VENDOR["agy"], "Google")
+    def test_agy_list(self):
+        out = "gemini-3.8-flash-high\tGemini 3.8 Flash (High)\nFetching available models...\n"
+        with mock.patch.object(inventory, "run_cli", return_value=(0, out)):
+            ch = inventory.probe_agy("agy")
+        self.assertEqual([m["id"] for m in ch["models"]], ["gemini-3.8-flash-high"])
 
     def test_cc_switch_only_dispatchable_and_no_token(self):
         db = str(self.home / "cc.db")
@@ -181,8 +179,8 @@ class TestSave(Base):
         self.assertFalse(inventory.manifest_path().exists())
 
     def test_one_entry_one_vendor(self):
-        mixed = {"entries": [{"channel": "pi:multi", "tiers": {"low": "gemini-3.8-flash-low",
-                                                               "high": "claude-opus-5-5-high"}}]}
+        mixed = {"entries": [{"channel": "agy", "tiers": {"low": "gemini-3.8-flash-low",
+                                                          "high": "claude-opus-5-5-high"}}]}
         self.assertEqual(self.save(mixed)[0], 2)
         unknown = {"entries": [{"channel": "pi:opencode-go", "tiers": {"low": "hy3"}}]}
         self.assertEqual(self.save(unknown)[0], 2)               # 认不出厂商必须申报
@@ -319,11 +317,11 @@ class TestSet(Base):
         self.assertEqual(self.call(inventory.cmd_show, human=False)[0], 3)
 
 
-# 一段时间后：codex 出了新模型、换掉了旧的高档，pi:multi 多列了一个 Claude，新登录了一个 pi provider
+# 一段时间后：codex 出了新模型、换掉了旧的高档，agy 多列了一个 Claude，新登录了一个 pi provider
 LATER = {"channels": [
     channel("claude", ["haiku", "sonnet", "opus"], isolation="full"),
     channel("codex", ["gpt-6-luna", "gpt-6.2-sol"], path="C:/bin/codex.cmd"),
-    channel("pi:multi", ["gemini-3.8-flash-low", "gemini-3.8-flash-high", "claude-opus-5-5-high", "claude-fable-5-1"], kind="pi", isolation="full"),
+    channel("agy", ["gemini-3.8-flash-low", "gemini-3.8-flash-high", "claude-opus-5-5-high", "claude-fable-5-1"]),
     channel("pi:zai-coding-cn", ["glm-5.3-flash", "glm-5.3"], kind="pi", isolation="full"),
     channel("pi:opencode-go", ["hy3", "grok-4.7"], kind="pi", isolation="full"),
     channel("pi:minimax", ["minimax-m3"], kind="pi", isolation="full"),
@@ -334,7 +332,7 @@ class TestDiff(Base):
     def setUp(self):
         super().setUp()
         plan = json.loads(json.dumps(PLAN))
-        plan["entries"].append({"channel": "pi:multi", "billing": "subscription",
+        plan["entries"].append({"channel": "agy", "billing": "subscription",
                                 "tiers": {"low": "gemini-3.8-flash-low"}})
         self.save(plan)
 
@@ -367,7 +365,7 @@ class TestDiff(Base):
         self.assertEqual([m["id"] for m in rows["codex.openai"]["new"]], ["gpt-6.2-sol"])
         self.assertEqual(rows["codex.openai"]["gone"], {"high": "gpt-6.1-sol"})
         self.assertEqual(rows["codex.openai"]["candidates"], ["gpt-6.2-sol"])
-        self.assertNotIn("pi-multi.google", rows)               # 新增的 Claude 不算 Google 条目的新模型
+        self.assertNotIn("agy.google", rows)                    # 新增的 Claude 不算 Google 条目的新模型
         self.assertIn("pi:minimax", [c["id"] for c in report["new_channels"]])
         self.assertIn("cc-switch-deepseek.deepseek", [u["id"] for u in report["unread"]])
         self.assertEqual(self.manifest()["checked"], date.today().isoformat())
@@ -386,7 +384,7 @@ class TestDiff(Base):
         before = self.manifest()
         with mock.patch.object(inventory, "detect", return_value=LATER):
             self.assertEqual(self.setm(tier=["codex.openai:high=gpt-7"])[0], 2)
-            self.assertEqual(self.setm(tier=["pi-multi.google:high=claude-fable-5-1"])[0], 2)
+            self.assertEqual(self.setm(tier=["agy.google:high=claude-fable-5-1"])[0], 2)
             self.assertEqual(self.setm(tier=["codex.openai:top=gpt-6.2-sol"])[0], 2)
         self.assertEqual(self.manifest(), before)
 

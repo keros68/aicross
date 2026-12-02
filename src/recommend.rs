@@ -123,11 +123,8 @@ fn candidate_pool(store: &ResourceStore, table: &TierTable) -> Vec<Candidate> {
     let now_millis = chrono::Local::now().timestamp_millis();
     let mut pool = Vec::new();
     for agent in &store.agents {
-        // 未实测与已下线的 agent（TASK-61 / TASK-91）一律不进推荐。
-        if !agent.detected
-            || crate::agent_catalog::is_untested(&agent.id)
-            || crate::agent_catalog::is_retired_agy(&agent.id)
-        {
+        // 未实测的 agent（TASK-61）一律不进推荐；手动选仍可。
+        if !agent.detected || crate::agent_catalog::is_untested(&agent.id) {
             continue;
         }
         for model in &agent.models {
@@ -296,13 +293,22 @@ fn participates_in_vendor_rules(vendor: &str) -> bool {
     !vendor.is_empty() && vendor != "其他" && vendor != resources::VENDOR_UNKNOWN
 }
 
-/// 位置硬规则（TASK-61 / TASK-91）：违反时返回原因，候选与角色默认都按它筛。
-/// - 已下线的 Antigravity：一律拒绝；
+/// TASK-74：Antigravity `-high` / `-xhigh` 档位容易在长审查里耗尽额度或
+/// 无响应，一键推荐在验收 / 验证位置不选这两档。
+fn agy_is_high_variant(model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    model.ends_with("-high") || model.ends_with("-xhigh")
+}
+
+/// 位置硬规则（TASK-61 / fix-61-r1 / TASK-74）：违反时返回原因，候选与角色默认都按它筛。
+/// - `< 1.5.0` 的 agy 与未实测四家：只接盲位置；`< 1.5.0` 的 agy 不填验收位；
+/// - `>= 1.5.0` 的 agy：支持盲 / 只读 / 单写者位置，不支持 `worktree` 位置；
+/// - 一键推荐在验收 / 验证位置不选 agy 的 `-high` / `-xhigh` 模型；
 /// - 未实测的 agent 不进推荐；
 /// - 厂商「未知」的模型只当执行位（出方案 / 拆分 / 顾问 / 审查位都不进）。
 fn seat_rule_violation_for(
     agent: &str,
-    _model: &str,
+    model: &str,
     vendor: &str,
     role: &str,
     visibility: &str,
@@ -320,6 +326,12 @@ fn seat_rule_violation_for(
     }
     if crate::agent_catalog::is_untested(agent) {
         return Some(format!("{agent} 是未实测通道，不进推荐"));
+    }
+    if matches!(role, "验收" | "验证")
+        && agent.trim().eq_ignore_ascii_case("agy")
+        && agy_is_high_variant(model)
+    {
+        return Some("Antigravity -high/-xhigh 模型不用于验收/验证推荐".to_string());
     }
     // 「其他」（pi 等事实源认不出时的旧写法）与空厂商同样算未知：放进审查位
     // 既核对不了是不是另一家，又不参与同阶段厂商去重，会让同一家占满整个阶段。
@@ -2099,10 +2111,16 @@ mod tests {
         let seats = &pick_of(&picks, "builtin-economy").seats;
         let all: Vec<String> = seats.iter().flatten().flatten().map(seat_desc).collect();
         assert!(!all.iter().any(|seat| seat.starts_with("cursor/")), "{all:?}");
-        // TASK-91：已下线的 agy 任何位置都不进推荐。
-        assert!(!all.iter().any(|seat| seat.starts_with("agy/")), "{all:?}");
+        // 出方案、执行是共享位置：agy 不进
+        for stage in &seats[..2] {
+            for seat in stage.iter().flatten() {
+                assert_ne!(seat.agent, "agy", "{all:?}");
+            }
+        }
+        // 验收：agy 读不到项目副本不填（fix-61-r1 1），未知厂商不进 → 留空；
+        // 验证：主 agent 厂商 Anthropic 避开（含 agy 的 claude 档），且验证位跳过 agy 的 -high 档 → agy 的 medium 档
         assert!(seats[2][0].is_none(), "{:?}", seats[2]);
-        assert!(seats[2][1].is_none(), "{:?}", seats[2]);
+        assert_eq!(seat_desc(seats[2][1].as_ref().unwrap()), "agy//gemini-3.8-flash-medium");
         // 未知厂商只当执行位：出方案 / 拆分 / 顾问 / 审查位都筛掉（fix-61-r1 6）
         let only_unknown = vec![Candidate {
             agent: "pi".into(),
@@ -2215,7 +2233,18 @@ mod tests {
     }
 
     #[test]
-    fn task91_recommend_never_picks_retired_agy() {
+    fn task74_agy_carbon_tiers_and_1_5_seat_recommendation() {
+        let table = TierTable::load();
+        assert_eq!(table.tier_of("agy", "", "gemini-4-carbon-high"), "高");
+        assert_eq!(table.tier_of("agy", "", "gemini-4-carbon-medium"), "中");
+        assert_eq!(table.tier_of("agy", "", "gemini-4-carbon-low"), "低");
+        assert_eq!(table.tier_of("agy", "", "gemini-4-carbon"), "中");
+        assert_eq!(table.tier_of("agy", "", "gemini-4-hydrogen-xhigh"), "高");
+        assert_eq!(table.tier_of("agy", "", "gemini-4-argon-low"), "低");
+        assert_eq!(table.tier_of("agy", "", "gemini-3.8-flash-high"), "低");
+        assert_eq!(table.tier_of("agy", "", "claude-opus-5-5-medium"), "中");
+        assert_eq!(table.tier_of("agy", "", "gemini-pro-orchestrator"), "中");
+
         let store = ResourceStore {
             extra_hosts: Vec::new(),
             version: 1,
@@ -2223,7 +2252,7 @@ mod tests {
                 id: "agy".into(),
                 name: "Antigravity".into(),
                 detected: true,
-                version: "1.5.20".into(),
+                version: "1.5.6".into(),
                 models: vec![
                     model("agy", "", "gemini-4-carbon-high", "Google", "native"),
                     model("agy", "", "gemini-4-carbon-medium", "Google", "native"),
@@ -2233,7 +2262,33 @@ mod tests {
             }],
             detected_at: None,
         };
-        let presets = vec![preset("builtin-economy"), preset("builtin-blind")];
+        let custom_wt = crate::orchestration::Preset {
+            id: "custom-wt".into(),
+            name: "worktree验证".into(),
+            description: String::new(),
+            builtin: false,
+            stages: vec![
+                crate::orchestration::Stage {
+                    nodes: vec![crate::orchestration::Target {
+                        role: "执行".into(),
+                        thinking: "中".into(),
+                        visibility: "共享".into(),
+                        write: "worktree".into(),
+                        ..crate::orchestration::Target::default()
+                    }],
+                },
+                crate::orchestration::Stage {
+                    nodes: vec![crate::orchestration::Target {
+                        role: "验收".into(),
+                        thinking: "中".into(),
+                        visibility: "盲".into(),
+                        write: "只读".into(),
+                        ..crate::orchestration::Target::default()
+                    }],
+                },
+            ],
+        };
+        let presets = vec![preset("builtin-economy"), custom_wt];
         let (picks, _) = recommend_into(
             &store,
             &fixture_modes(),
@@ -2245,12 +2300,49 @@ mod tests {
             None,
             false,
         );
-        for id in ["builtin-economy", "builtin-blind"] {
-            let seats = &pick_of(&picks, id).seats;
-            assert!(
-                seats.iter().flatten().all(Option::is_none),
-                "{id} 不应推荐已下线的 agy：{seats:?}"
-            );
-        }
+        let economy = &pick_of(&picks, "builtin-economy").seats;
+        // 出方案（只读）仍可选 -high；执行（单写者）偏好中低档；验收（盲+project/）跳过 -high/-xhigh；
+        // 验证位与验收位同属第 3 阶段审查位且同厂商 Google 去重，空位后再由下方手动占住验收位测验证位。
+        assert_eq!(seat_desc(economy[0][0].as_ref().unwrap()), "agy//gemini-4-carbon-high");
+        assert_eq!(seat_desc(economy[1][0].as_ref().unwrap()), "agy//gemini-4-carbon-medium");
+        assert_eq!(seat_desc(economy[2][0].as_ref().unwrap()), "agy//gemini-4-carbon-medium");
+        assert!(economy[2][1].is_none());
+
+        let mut verify_modes = fixture_modes();
+        verify_modes.hosts.get_mut("claude").unwrap().seats.insert(
+            "builtin-economy".into(),
+            vec![
+                vec![],
+                vec![],
+                vec![
+                    Some(SeatChoice {
+                        agent: "pi".into(),
+                        provider: Some("zai".into()),
+                        model: "glm-4.7".into(),
+                        origin: SEAT_ORIGIN_MANUAL.into(),
+                        ..SeatChoice::default()
+                    }),
+                    None,
+                ],
+            ],
+        );
+        let (verify_picks, _) = recommend_into(
+            &store,
+            &verify_modes,
+            "claude",
+            "Anthropic",
+            true,
+            &[preset("builtin-economy")],
+            &crate::orchestration::RoleSettings::default(),
+            None,
+            false,
+        );
+        let economy_verify = &pick_of(&verify_picks, "builtin-economy").seats;
+        assert_eq!(seat_desc(economy_verify[2][1].as_ref().unwrap()), "agy//gemini-4-carbon-medium");
+
+        let wt_picks = &pick_of(&picks, "custom-wt").seats;
+        // worktree 阶段：agy >= 1.5.0 也不填，但下一阶段盲验收仍可填（且跳过 -high/-xhigh）
+        assert!(wt_picks[0].iter().all(Option::is_none), "{:?}", wt_picks[0]);
+        assert_eq!(seat_desc(wt_picks[1][0].as_ref().unwrap()), "agy//gemini-4-carbon-medium");
     }
 }
