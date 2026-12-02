@@ -164,7 +164,7 @@ kimi --version && kimi -p "只回复OK" -m kimi-code/kimi-for-coding-highspeed
 
 ## Antigravity CLI（命令是 `agy`，2026-09-16 接入）
 
-Google Antigravity 的命令行端，Windows 上作者本机安装在 `%LOCALAPPDATA%\agy\bin\agy.exe`（v1.2.3 实测），配置与会话在 `~/.gemini/antigravity-cli/`。**命令名是 `agy` 不是 `antigravity`**，PATH 里可能没有，按盘点时记入 manifest 的绝对路径调。
+Google Antigravity 的命令行端，Windows 默认安装在 `%LOCALAPPDATA%\agy\bin\agy.exe`，macOS 默认安装在 `~/.local/bin/agy`（v1.5.21 双端实测），配置与会话在 `~/.gemini/antigravity-cli/`。**命令名是 `agy` 不是 `antigravity`**，PATH 里可能没有，按盘点时记入 manifest 的绝对路径调。依据最新 Google Antigravity 附加服务条款，通过官方支持的无头 CLI 或原生 ACP 运行未修改的官方 `agy` 运行时在允许范围内；绝不读取或复用 OAuth 凭据。
 
 **为什么值得优先用**：额度是订阅式窗口，不按次扣钱。装了 metrik 时，`~/.gemini/antigravity-cli/metrik-antigravity-quota.json` 是额度事实源，四个窗口（`gemini_5h` / `gemini_weekly` / `3p_5h` / `3p_weekly`）各给 `remainingPercent` 与 `resetsAtMs`——派发前读它判断还剩多少，别手抄。
 
@@ -192,7 +192,8 @@ cat in.ndjson | "$AGY" --model gemini-3.8-flash-high --print-timeout 5m \
 - 输出解析：`--output-format json` 给单个对象（`response` / `usage` / `duration_seconds` / `status`）；stream-json 逐步给 `step_update`，最后一行 `{"event":"result"}`。两种都带 `usage`，可直接记 token。
 - 真身核对：`init` 事件里的 `model` 是**请求值回显**，不是响应侧值，不能当真身证据；它是 Google 第一方端点，不是第三方兼容层，静默降级风险低于覆写端点，但要程序化确认时仍应在 prompt 里要它自报型号并比对（实测请求 `gemini-3.8-flash-low`，自报「Google Gemini 3.8 Flash」）。
 - **历史与项目归组（2026-11-14 v1.5.8 实测）**：无头模式每换一个 `cwd` 就会在 `~/.gemini/antigravity-cli/cache/last_conversations.json` 与 `conversation_summaries.db` 的 `workspace_uris` 里多记一个工作区，默认落到 `default-cli-project`；仅用 `--new-project` 在目录名 `aicross` 下创建同名项目时，后续在其他目录加 `--project aicross` 才会把对话归到该项目下（项目不存在时静默回退到 `default-cli-project`，不影响执行）。因此盲位置 / `smoke` / 无 `--read-dir` 派发复用 `<AICROSS_HOME>/blind/agy-1..8` 固定槽位并按需传 `--project aicross`，非盲 `run` / 共享与单写者位置不传 `--project`。
-- **其它开关**：`--effort low|medium|high`（与档位正交的思考旋钮）、`--mode plan|accept-edits`（**`plan` 未验证是否只读，别按只读档用**——kimi 的 plan 模式就不是）、`--sandbox`（只限制终端，不解决权限拒绝）、`--json-schema`（结构化输出）、`-c` / `--conversation` 续聊。
+- **其它开关**：`--effort low|medium|high|xhigh|max`（与档位正交的思考旋钮）、`--mode plan|accept-edits|auto`（`plan` 会改走产出计划并等待审批，别按普通只读档用）、`--sandbox`（只限制终端，不解决权限拒绝）、`--json-schema`（结构化输出）、`-c` / `--conversation` 续聊。
+- **原生 ACP 入口（2026-12-02 实测，agy 1.5.21 `agy acp --stdio`，JSON-RPC over stdio）**：支持 `session/new`、`session/resume`、`session/close`、`configOptions`（`model` 列出不带档位后缀的基础模型名，`thought_level` 含 `low`/`medium`/`high`/`xhigh`）与标准 `usage` 上报。引擎开启 ACP 后，通过 `--cli_dir_name` 在 `~/.gemini/antigravity-cli/{aicross-readonly|aicross-writable}/settings.json` 隔离权限设置（不含 `trustedWorkspaces`）并按次审批，避免污染主目录 `cache/last_conversations.json`；若本机 agy 版本过低无 `acp` 子命令，自动回退无头 CLI。
 
 ## pi（外部 agent harness，接多家 coding plan）
 

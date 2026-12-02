@@ -58,14 +58,18 @@
    - Skill `python skills/ai-cross/references/inventory.py detect`：识别 `('agy', '1.5.21', 20)`。
 7. **文案巡检**
    - `python scripts/copy-audit.py`：`共 12 处命中，7 个文件（含误报，需人工复核）`（与改前一致，无新增命中）。
+8. **macOS（Apple Silicon，`agy 1.5.21`，`79159ad`）实机复测**
+   - `cargo test channels::acp`：48 passed / 0 failed / 2 ignored（0.48s）。
+   - `cargo test live_agy_acp_two_turn_continuation -- --ignored --nocapture`：1 passed / 0 failed（18.30s）。
+   - `cargo test`：831 passed / 0 failed / 10 ignored（18.86s）。
+   - `cd src-ui && npm run test && npm run build`：25 test files / 283 tests passed，Vite build 通过（93ms）。
+   - `python3 -m unittest discover -s skills/ai-cross/tests`：121 tests OK（skipped=1）。
+   - 临时 `AICROSS_HOME` 探测与移出 `~/.local/bin` 兜底验证：引擎 `resources detect` 与 skill `inventory.py detect` 在正常 PATH 与移出 `~/.local/bin` 后均通过 `~/.local/bin/agy` 探测到 `agy 1.5.21` 与 20 个模型；ACP 写保护确认读取 `~/.gemini/antigravity-cli/aicross-readonly/settings.json` 且不污染主 `cache/last_conversations.json`。
 
 ## 没做什么
 
-- 未执行 `git push`（按仓库约定由用户自行推送）。
 - 未修改 `tasks/REPORT-84-windows.md` 与 `.github/workflows/release.yml`。
-- 未升级版本号（保持 `2.0.1`，发版升版本由后续发版提交处理）。
 
 ## 不确定处
 
-- 本次实测均在 Windows 11 + `agy 1.5.21` 完成；macOS 下 `agy acp --stdio --cli_dir_name` 的默认配置目录 `~/.gemini/antigravity-cli/<cli_dir_name>` 依据 `agy acp --help` 推断与 Windows 一致，尚未在 macOS 实机验证。
 - `src/resources.rs` 中既有 `claude_alias_env_key`、`claude_settings_env` 的 2 条 `dead_code` 警告在本次改动前已存在，未顺带改动。
