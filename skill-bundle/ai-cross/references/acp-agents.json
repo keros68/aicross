@@ -1,0 +1,10 @@
+[
+  {"id": "gemini", "name": "Gemini CLI", "find": ["gemini"], "args": ["--acp"], "vendor": "Google", "login": "gemini（首次运行按提示登录）"},
+  {"id": "qwen", "name": "Qwen Code", "find": ["qwen"], "args": ["--acp"], "vendor": "Alibaba", "login": "qwen（首次运行按提示登录）"},
+  {"id": "grok", "name": "Grok Build", "find": ["grok"], "args": ["agent", "stdio"], "vendor": "xAI", "login": "grok login"},
+  {"id": "deepseek", "name": "DeepSeek Harness", "find": ["dsh"], "args": ["--profile", "acp"], "vendor": "DeepSeek"},
+  {"id": "minimax", "name": "MiniMax Code", "find": ["mcode"], "args": ["acp"], "vendor": "MiniMax", "login": "mcode login"},
+  {"id": "opencode", "name": "OpenCode", "find": ["opencode"], "args": ["acp"]},
+  {"id": "hermes", "name": "Hermes Agent", "find": ["hermes"], "args": ["acp"]},
+  {"id": "codebuddy", "name": "CodeBuddy", "find": ["codebuddy", "cbc"], "args": ["--acp"]}
+]

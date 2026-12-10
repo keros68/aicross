@@ -731,6 +731,21 @@ class TestRun(DBase):
         for needle in ('role: "执行"', 'visibility: "共享"', 'isolation: "部分"', "写一个函数 slugify"):
             self.assertIn(needle, trace)
 
+    def test_kind_plan_picks_other_vendor_and_appends_plan_format(self):
+        # 宿主是 Claude Code，没设默认执行者也能出方案：按审查者的规则避开 Anthropic
+        code, out, err = self.run_task(kind="plan")
+        self.assertEqual((code, self.calls), (0, []), err)
+        self.assertIn("[ai-cross] 出方案 →", out)
+        self.assertNotIn("Anthropic", out.split("\n")[2])
+        code, out, err = self.run_task({"exec": (0, CODEX_OUT, ""), "--provider": (0, pi_out("## 结论\n可行"), ""),
+                                        "agy": (0, "", "")}, kind="plan", go=True)
+        stdin = self.calls[0][2]
+        self.assertTrue(stdin.startswith("写一个函数 slugify(title)"))
+        self.assertIn("这一轮只出方案", stdin)
+        self.assertIn("## 要用户拍板", stdin)
+        self.assertIn("- 对照：", out)
+        self.assertIn("- 出方案：", out)
+
     def test_named_executor_and_claude_not_restricted(self):
         code, out, _ = self.run_task({"claude": (0, CLAUDE_OUT, "")}, entry="claude.anthropic", go=True)
         self.assertEqual(code, 0)

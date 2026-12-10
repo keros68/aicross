@@ -28,12 +28,13 @@ python <本skill目录>/references/inventory.py detect           # JSON：每个
 
 Windows 上若 `python` 不存在，改用 `py -3`。脚本一次做完这些事，约十秒：
 
-- 找 `claude` / `codex` / `kimi` / `pi` / `agy` 并取版本号（kimi、agy 在 Windows 上装完不进 PATH，脚本会补试默认安装位置）；`aichat` / `qoder` / `codebuddy` / `hermes` 只查在不在。
+- 找 `claude` / `codex` / `kimi` / `pi` / `agy` 并取版本号（kimi、agy 在 Windows 上装完不进 PATH，脚本会补试默认安装位置）；`aichat` / `qoder` 只查在不在。
+- 找 `acp-agents.json` 登记的 ACP 工具（Gemini CLI、Qwen Code、Grok Build、DeepSeek Harness、MiniMax Code、OpenCode、Hermes Agent、CodeBuddy，以及用户在 `$AICROSS_HOME/skill/acp-agents.json` 里加的），找到的各开一个空会话读模型清单，通道名 `acp:<id>`；读不到时照列并写明原因（多半是未登录或启动参数不对）。写法见 channels.md「ACP 通道」。
 - 读各家的模型清单事实源：codex 的 `~/.codex/models_cache.json`、kimi 的 `~/.kimi-code/config.toml` `[models]` 段、`agy models`、`pi --list-models`（只列已登录的 provider）、cc-switch 里已存 key 的 Anthropic 兼容供应商。claude 没有清单，用静态档位 haiku / sonnet / opus。
 - 按模型 ID 标出权重厂商；认不出的留空，不猜。
 - 读 `~/.claude/settings.json`、`~/.codex/config.toml`、kimi 配置里的当前默认模型，作为 `preferred_model`。
 
-**这是"探测"，不是"盲扫"，默认直接执行**：在同一条消息里告知用户"正在只读检测本机模型入口"即满足知情原则（白名单见 `security.md`），无需停下等许可。它不登录、不发模型请求、不读密钥字段、不写任何文件、零费用。
+**这是"探测"，不是"盲扫"，默认直接执行**：在同一条消息里告知用户"正在只读检测本机模型入口"即满足知情原则（白名单见 `security.md`），无需停下等许可。它不登录、不发模型请求、不读密钥字段、零费用；只有 ACP 工具会在 `$AICROSS_HOME/scratch/acp-probe/` 下各建一个空目录开会话，部分工具会把这个空会话记进自己的历史。
 
 **不要自己再逐条跑 `--version`，也不要凭记忆写模型 ID**——后面每一步用到的模型 ID 只从这份输出里取。输出里带 `warning` 的通道原样转告用户（例如 `settings.json` 里被写了全局 `ANTHROPIC_BASE_URL`）。
 
@@ -152,7 +153,7 @@ python <本skill目录>/references/dispatch.py smoke --entry <条目>     # 只�
 
 条目名看 `save` 的输出（形如 `codex.openai`、`cc-switch-zhipu-glm.zhipu`）。冒烟失败的条目留在清单里并标失败，选人时自动跳过，避免下次重复试错；失败原因按下面的分支排查，修好后重跑该条。`cc-switch:` 条目通过后，再按提示跑一次 `verify_model.py` 核对真身。
 
-脚本调不了的条目（`manual:` 申报的通道、hermes）按下面分支里的命令手动冒烟，再用 `inventory.py set --smoke <条目>=ok` 或 `"<条目>=fail:<一句话原因>"` 记录。
+脚本调不了的条目（`manual:` 申报的通道）按下面分支里的命令手动冒烟，再用 `inventory.py set --smoke <条目>=ok` 或 `"<条目>=fail:<一句话原因>"` 记录。
 
 用户是带着具体任务来的、盘点只是顺带时，不做这一步：那次派发就是被选中条目的第一次实测，其余留到第一次用到时（SKILL.md「从这里开始」第 2 条）。
 
@@ -167,7 +168,7 @@ python <本skill目录>/references/dispatch.py smoke --entry <条目>     # 只�
 | kimi | `kimi -p "只回复OK" -m <低档模型>`（不在 PATH 时用 manifest 里记的 `path`） |
 | agy | `agy --model <低档模型> --output-format json --print="只回复OK"`（解析 `response`，为空即失败） |
 | pi | `pi --provider <provider> --model <低档模型> -p --no-tools --no-extensions --mode json --no-context-files "只回复OK"`（真身看 `responseModel`） |
-| hermes | `hermes chat -q "只回复OK" -Q`（以其配置为准，额度归属问用户） |
+| acp:<id> | 跑 `dispatch.py smoke --entry <条目>`；手动复现时直接在终端运行登记表里的启动命令看是否报错或要求登录 |
 
 - **CLI 不存在**：按下方附录给出安装命令，征得同意后代为安装；装不了则不登记。
 - **版本**：版本号已由探测记入 manifest，**不自动升级**（可能有破坏性变更）；仅冒烟失败且疑似过旧时才建议升级。

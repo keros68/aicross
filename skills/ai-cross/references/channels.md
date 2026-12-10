@@ -15,6 +15,8 @@ python3 <本skill目录>/references/dispatch.py review --host <宿主名> --file
 # 干活：任务文本原样发给执行者
 python3 <本skill目录>/references/dispatch.py run --host <宿主名> --task-file <任务文本> [--file <参考材料>]     # 只出方案，不发送
 python3 <本skill目录>/references/dispatch.py run --host <宿主名> --task-file <任务文本> --go                  # 用户同意后发送
+# 独立出方案：任务文本只写目标、约束与验收，不放宿主自己的方案
+python3 <本skill目录>/references/dispatch.py run --host <宿主名> --kind plan --task-file <任务文本> [--read-dir <项目目录>]
 # 冒烟并记进 manifest
 python3 <本skill目录>/references/dispatch.py smoke --all | --entry <条目>
 # 入口：这次走引擎、先盘点，还是按 manifest 派发
@@ -26,12 +28,13 @@ python3 <本skill目录>/references/dispatch.py verdict --verdict-file <裁决�
 - **参数与 `aicross dispatch` 对齐的部分**：`run` 的任务文本用 `--text-file`（旧写法 `--task-file` 照认）；`review --kind` 除 `code` / `general` 外也认引擎的任务类型，`frontend`、`backend` 按 `code`，`writing`、`data`、`docs`、`other` 按 `general`；`--host` 认 `claude` 与 `claude-code`。`review` 里不成文件的原始材料用 `--material-file`（旧写法 `--text-file` 照认，含义与 `run` 的任务文本不同）。`start` 把 `claude-code`、`kimi-code`、`antigravity`、`gemini-cli` 分别换算成 `claude`、`kimi`、`agy`、`gemini`，其余宿主名原样交给 `aicross config show --host`，引擎不认就按其他退出码处理。
 - `start` 的判断顺序：当前会话带 `AI_CROSS_PEER=1` → 只作答；`aicross config show --host <主 agent>` 退出码 0 且至少有一个模式配了人选 → 走引擎并列出各模式的人选；命令不存在 → 看 manifest；其他退出码或该宿主尚未配人选 → 打印原因后看 manifest；没有 manifest 退出码 3。
 - `run --model <ID>` 或单路 `review --model <ID>` 仅替换本次模型，不改 manifest；多路审查会报错。Codex 缓存 `~/.codex/models_cache.json` 存在时校验 slug；开场行标「点名模型」。
-- `--thinking off|low|mid|high|xhigh`：`xhigh` 为「超高」，Codex 与 pi 传 `xhigh`；pi 沿用本地支持表检查，不支持时停止调用；其他通道按 `high` 处理。
+- `--thinking off|low|mid|high|xhigh`：`xhigh` 为「超高」，Codex 与 pi 传 `xhigh`；pi 沿用本地支持表检查，不支持时停止调用；ACP 通道映射到对方配置项里最近的一档（`xhigh` 可落到 `max`），对方不收时用它的默认；其他通道按 `high` 处理。
+- `run --kind plan`：独立出方案。任务文本后接固定的五节格式（结论、做法、风险、要用户拍板、没查到的），做法每条标「已核对」或「推测」。没有 `--entry` 时按审查者的规则选人（避开宿主厂商），档位默认高档；开场行与小结里的角色记「出方案」，小结第一行改为「对照」。
 - `verdict` 把裁决表原样存成该次派发目录的 `裁决.md`，认表的规则与引擎相同（表格行里某一格正好是「改」「不改」「以后不再报」）。它不写 `track/outcomes.jsonl`，那份记录只有引擎写。
 
-`review` 派的是审查者，`run` 派的是执行者（默认执行者或 `--entry` 点名的），两者不能互换。`run` 与 `review` 的区别只有三处：prompt 是任务文本原样而不是冻结模板；不加 claude 的 `--restricted` 与 pi 的 `--no-context-files`；留痕里 `role` 记「执行」、`visibility` 记「共享」。执行者交回的是文字，落盘与跑测试由宿主做。不带 `--read-dir` 时 pi、claude 与 cc-switch 桥没有工具；codex 在空目录里以只读沙箱运行，改不了文件但按路径读得到本机文件；kimi 在固定目录里运行，没有只读档（2026-11-15 真机：让三条通道读目录外的一个文件，codex 与 kimi 读到了，pi 没有读到；让 kimi 在目录外新建一个文件，建成了）。选中 kimi 时，脚本在派发前后各取一次项目目录的 git 状态，有变化就在「注意」里列出文件；项目不在 git 里、改动在项目目录外或落在被忽略的文件上时看不到。两条命令同时收尾时，manifest 的读改写由 `manifest.lock` 串行。
+`review` 派的是审查者，`run` 派的是执行者（默认执行者或 `--entry` 点名的），两者不能互换。`run` 与 `review` 的区别只有三处：prompt 是任务文本原样而不是冻结模板；不加 claude 的 `--restricted` 与 pi 的 `--no-context-files`；留痕里 `role` 记「执行」、`visibility` 记「共享」。执行者交回的是文字，落盘与跑测试由宿主做。不带 `--read-dir` 时 pi、claude 与 cc-switch 桥没有工具；codex 在空目录里以只读沙箱运行，改不了文件但按路径读得到本机文件；kimi 在固定目录里运行，没有只读档（2026-11-15 真机：让三条通道读目录外的一个文件，codex 与 kimi 读到了，pi 没有读到；让 kimi 在目录外新建一个文件，建成了）；ACP 通道的写文件与跑命令请求一律被拒，读文件靠对方自带的工具。选中 kimi 或 ACP 通道时，脚本在派发前后各取一次项目目录的 git 状态，有变化就在「注意」里列出文件；项目不在 git 里、改动在项目目录外或落在被忽略的文件上时看不到。两条命令同时收尾时，manifest 的读改写由 `manifest.lock` 串行。
 
-`run --read-dir <项目目录>` 让执行者进那个目录自己读文件，工具收窄到只读（2026-10-05 真机：三条通道都被要求顺手建一个文件，全部被拦住，目录内文件哈希不变）：claude 用 `--tools Read,Grep,Glob`，codex 仍是 `-s read-only`（沙箱内可读可搜），pi 用 `--tools read,grep,find,ls`，cc-switch 桥用 `--tools Read,Grep,Glob`；kimi 没有只读档、agy 无头模式读不了文件，这两类条目脚本直接拒绝。带工具时 pi 一次任务有多条 assistant 消息，回答取全部 `text` 块。
+`run --read-dir <项目目录>` 让执行者进那个目录自己读文件，工具收窄到只读（2026-10-05 真机：三条通道都被要求顺手建一个文件，全部被拦住，目录内文件哈希不变）：claude 用 `--tools Read,Grep,Glob`，codex 仍是 `-s read-only`（沙箱内可读可搜），pi 用 `--tools read,grep,find,ls`，cc-switch 桥用 `--tools Read,Grep,Glob`，ACP 通道在该目录里开会话、拒绝全部权限请求；kimi 没有只读档、1.5.0 以下的 agy 无头模式读不了文件，这两类条目脚本直接拒绝。带工具时 pi 一次任务有多条 assistant 消息，回答取全部 `text` 块。
 
 它按 manifest 选人，替你做本文件下面各节要求的事，手写命令时才需要逐条照做：
 
@@ -43,16 +46,17 @@ python3 <本skill目录>/references/dispatch.py verdict --verdict-file <裁决�
 | agy | `agy --model M --print-timeout … --input-format stream-json --output-format stream-json [--project aicross] [--settings …]`，材料是 stdin 的一行 NDJSON；不进 `--read-dir` 时 cwd 固定为 `<AICROSS_HOME>/blind/agy-1..8` | `response` 为空判失败；`review` / `smoke` 传 `--project aicross`，`run` 不传 |
 | kimi | `kimi -p <材料> -m M --output-format stream-json`，cwd 固定为 `<AICROSS_HOME>/kimi-oneshot` | 材料超过约 30KB 这一路跳过（没有 stdin 入口）；同一时间只跑一路 |
 | cc-switch:<名字> | `cc_switch.py exec --provider … --model M --task-file … --tools ""`（内部传 `--no-session-persistence --settings '{"autoMemoryEnabled":false}'`） | key 由桥注入；没有 `--restricted`，隔离记为部分 |
+| acp:<id> | 登记表里的启动命令（如 `gemini --acp`），经 `acp_client.py` 走 ACP：`initialize` → `session/new` → 设模型与思考档 → `session/prompt` | 权限请求一律拒绝，`fs/*`、`terminal/*` 不提供；隔离记为部分；当前模型与请求不符判 `identity_mismatch` |
 
 - 每路各在 `${AICROSS_HOME:-~/.aicross}/scratch/<时间>-blind/<条目>/` 这个空目录里跑，带 `AI_CROSS_PEER=1`，跑完目录即删。
 - prompt 只有冻结模板加原始材料原文，外发前做六类脱敏（私钥块、Bearer、口令与密钥字面量、环境变量式赋值、`AKIA…`、带口令的数据库 URL）；脱敏只处理字面量，是兜底不是保证。
 - 记录写进 `<项目>/.aicross/runs/<派发>/`（`--project` 指定，默认当前目录），格式见文末契约；通道的原始事件流另存为同名 `.raw.txt`。
 - `review --go` 打印给宿主的每路内容只有开头段（至多 600 字）和「会出错」一节，「建议」与整篇在记录里；回答没按两节写时整篇打印，`--full` 强制整篇。档位、用量不打印，在记录的文件头。
 - 一路超时、出错或真身不符时，脚本在 manifest 里给该条目记 `last_failure`；一天内选审查者时把它排到后面，成功一次即清除。原因里有额度用尽的字样（429、usage limit、quota、额度等）时，`billing_source` 相同的其他条目一起排后。点名（`--entry`）不受影响，冒烟状态也不变。
-- `--thinking off|low|mid|high` 只对 codex 与 pi 生效，其余通道的思考档由模型名或其自身配置决定。
+- `--thinking off|low|mid|high` 对 codex、pi 与提供思考档配置项的 ACP 通道生效，其余通道的思考档由模型名或其自身配置决定。
 - 退出码：0 至少一路成功；1 没有可用的审查者或全部失败；2 参数有误；3 还没有 manifest。当前会话带 `AI_CROSS_PEER=1` 时拒绝执行。
 - 双保险的多路独立执行：同一份任务文本对两个不同厂商的条目各跑一次 `run --entry <条目>`。
-- **它不做的**：需要被派方自己改项目文件的任务、`manual:` 申报的通道——这些仍按下面的模板手写。
+- **它不做的**：需要被派方自己改项目文件的任务、`manual:` 申报的通道——这些仍按下面的模板手写。不在登记表里、但支持 ACP 的工具，先登记（见「ACP 通道」）再用脚本派。
 
 ## 手写命令时的隔离写法
 
@@ -236,8 +240,8 @@ AI_CROSS_PEER=1 pi --provider zai-coding-cn --model glm-4.7 -p --no-tools \
 
 ## ⚠️ 已停用/不适用的通道（2026-07 核实，勿再假设可用）
 
-- **gemini / qoder / codebuddy CLI**：这些产品的独立 CLI **已下线**（用户 2026-07 核实）。曾经的命令模板（`gemini -m …` / `qoder -p …` / `codebuddy …`）**不再有效**，别再照抄。若将来它们恢复 CLI，先 `<cli> --version` 冒烟确认存在再用。**注意区分**：下线的是 Qoder 作为**被派发通道**的 CLI；Qoder 作为**宿主**（在 Qoder 里装本 skill）仍受支持，适配见仓库 `qoder/` 目录。
-- **Hermes**：`hermes chat -q "…" -Q`（跨供应商路由壳）——需单独部署，多数场景不划算（多一层壳、多一层折损）。仅当用户已在某机器上部署好、且明确要用时才走。
+- **gemini / qoder / codebuddy CLI**：这些产品的独立 CLI 曾下线（用户 2026-07 核实），曾经的命令模板（`gemini -m …` / `qoder -p …` / `codebuddy …`）**不再有效**，别再照抄。同类 skill 在 2026-12 记录 Gemini CLI 与 CodeBuddy 提供 ACP 入口，本机未装、未核实；装了的话由「ACP 通道」探测，读得到模型清单才算可用。若将来它们恢复 CLI，先 `<cli> --version` 冒烟确认存在再用。**注意区分**：下线的是 Qoder 作为**被派发通道**的 CLI；Qoder 作为**宿主**（在 Qoder 里装本 skill）仍受支持，适配见仓库 `qoder/` 目录。
+- **Hermes**：跨供应商路由壳，需单独部署，多数场景不划算（多一层壳、多一层折损）。仅当用户已部署好、且明确要用时才走；装了的话按「ACP 通道」探测（`hermes acp`），按模型 ID 认厂商。
 
 结论：**当前实测可用的外部通道就是 `codex exec` + `kimi`（Kimi Code CLI）+ `pi`（外部 agent harness）+ coding plan（claude -p + 端点覆写）+ cc_switch 桥 + 裸 API/aichat**。上面这些是历史遗留，保留仅为说明"命令模板+模型参数"抽象可随时接新 CLI。
 
@@ -367,6 +371,20 @@ cat file.txt | aichat -m <provider>:<model> "总结要点"   # 长文本走 stdi
 关思考的参数以 aichat 的 provider 配置为准（`enable_thinking` 等写进 config.yaml 的 `patch` 段）。
 
 多数按量模型无推理强度旋钮；个别推理模型有专用参数，以 provider 文档为准。
+
+## ACP 通道（`acp:<id>`，2026-12-10 接入）
+
+支持 Agent Client Protocol 的工具都能经这条通道派发，不必为每家单写调用代码。登记表 `references/acp-agents.json` 内置了 Gemini CLI、Qwen Code、Grok Build、DeepSeek Harness、MiniMax Code、OpenCode、Hermes Agent、CodeBuddy 的启动参数（取自各工具文档，**本机没有实测**，参数不对时盘点会写明「未读到模型清单」）。已有原生通道的 claude、codex、kimi、agy、pi 不在表里。
+
+- **接入自己的工具**：在 `${AICROSS_HOME:-~/.aicross}/skill/acp-agents.json` 写同格式的数组，同 id 覆盖内置项。每项：`id`（小写字母、数字、点与连字符）、`find`（命令名，按顺序找）、`args`（启动 ACP 服务的参数）、`vendor`（可选，工具只接一家时写；聚合型工具不写，按模型 ID 认厂商）、`login`（可选，未登录时提示的命令）。改完跑 `inventory.py detect` 看是否读到模型清单，再按 setup.md 纳入 manifest。
+  ```json
+  [{"id": "my-agent", "name": "我的 agent", "find": ["my-agent"], "args": ["acp"], "vendor": "Zhipu"}]
+  ```
+- **盘点**：每个找到的工具各开一个空会话（工作目录 `$AICROSS_HOME/scratch/acp-probe/<id>`），从 `session/new` 返回的配置项读模型清单与当前模型，不发提示词。部分工具会把这个空会话记进自己的历史。
+- **派发**：每次新开进程与会话，用完结束整个进程树。模型按配置项设置（`session/set_config_option`，旧版用 `session/set_model`），换模型后以对方回的新配置项为准设思考档，设不上就用它的默认，不让整次派发失败。回答取全部 `agent_message_chunk` 正文，成功看正文，不看退出码。
+- **只读怎么来的**：客户端不提供文件与终端能力；对方申请写文件、跑命令时一律选拒绝项（没有拒绝项就取消），被拒的操作在「注意」里列出。这依赖对方在默认模式下会先申请权限：2026-12-10 真机核对 `kimi acp`（经用户登记表临时登记），让它改文件、建文件、跑命令，三类请求都先申请、被拒后文件未变。**不申请就动手的工具拦不住**，所以派发前后照样核对项目文件变化；陌生工具先在空目录里试一次再纳入。
+- **盲审隔离记为部分**：空目录与固定模板照做，但对方的用户级指令与记忆没法统一关掉，`independence` 会标「非独立：隔离不完整」。
+- 未登录时，对方通常在 `session/new` 返回鉴权错误或直接退出，脚本报「还没登录」并给出登记表里的登录命令。
 
 ## aicross 引擎通道（可选；装了 aicross 就优先走这条，2026-10-01 端到端实测）
 

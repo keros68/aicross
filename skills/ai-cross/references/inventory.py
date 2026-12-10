@@ -3,7 +3,8 @@
 ai-cross 的盘点脚本：探测本机模型入口，把用户确认过的清单存成 manifest，派发时按它选人。
 
   detect [--human]        只读探测：各 CLI 的版本与路径、各自的模型清单事实源、cc-switch 供应商。
-                          不登录、不发模型请求、不读密钥字段、不写任何文件。
+                          不登录、不发模型请求、不读密钥字段。ACP 工具（acp-agents.json 登记的）
+                          各开一个空会话读模型清单，不发提示词，工作目录是 $AICROSS_HOME/scratch 下的空目录。
   save --plan FILE        把用户确认过的方案写进 manifest（同名条目覆盖，其余保留）。
        [--replace]        模型 ID 逐个对照探测结果，不在清单里的拒收。--replace 先清空旧条目。
   show [--human]          输出 manifest，标出超过 30 天未冒烟的条目。
@@ -41,6 +42,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import cc_switch  # noqa: E402  同目录的只读桥，复用它的 provider 读取
+import acp_client  # noqa: E402
 
 HOME = Path.home()
 SCHEMA = "ai-cross-manifest/1"
@@ -77,6 +79,11 @@ HOST_VENDOR = {
     "kimi-code": "Moonshot",
     "antigravity": "Google",
     "agy": "Google",
+    "gemini-cli": "Google",
+    "gemini": "Google",
+    "qwen-code": "Alibaba",
+    "qwen": "Alibaba",
+    "grok": "xAI",
 }
 
 # 各通道做盲审时的隔离程度（依据见 channels.md 开头）：
@@ -85,7 +92,8 @@ ISOLATION = {"claude": "full", "pi": "full"}
 CODEX_BLIND_MIN = (0, 169)  # 这一版起 codex 刷新登录时顺着符号链接改写原文件（0.169.0 实测）
 
 # 只做存在检测的 CLI：独立 CLI 已下线或没有可读的模型清单
-EXTRA_CLIS = ("aichat", "qoder", "codebuddy", "hermes")
+EXTRA_CLIS = ("aichat", "qoder")
+ACP_REGISTRY = os.path.join(HERE, "acp-agents.json")
 
 
 # 厂商的常见别称 → 规范名。方案和 --author 里手写的厂商名先过这张表，同一家才比得出来。
@@ -161,6 +169,24 @@ def blind_isolation(name, path, version):
 
 def manifest_path():
     return data_root() / "skill" / "manifest.json"
+
+
+def acp_agents():
+    """ACP 工具登记表：内置的 acp-agents.json，再叠加用户的 $AICROSS_HOME/skill/acp-agents.json（同 id 覆盖）。
+
+    每项：id、name、find（命令名，按顺序找）、args（启动 ACP 服务的参数）、vendor（可选：工具只接一家时写；
+    聚合型工具不写，按模型 ID 认厂商）、login（可选：登录提示）。格式不对的项跳过。
+    """
+    merged = {}
+    for path in (Path(ACP_REGISTRY), data_root() / "skill" / "acp-agents.json"):
+        items = read_json(path) if path.is_file() else None
+        for item in items if isinstance(items, list) else []:
+            if not (isinstance(item, dict) and isinstance(item.get("id"), str) and slug(item["id"]) == item["id"]
+                    and isinstance(item.get("find"), list) and item["find"]
+                    and all(isinstance(x, str) for x in item["find"] + item.get("args", []))):
+                continue
+            merged[item["id"]] = item
+    return list(merged.values())
 
 
 def today():
@@ -357,17 +383,52 @@ def probe_cc_switch():
     return out
 
 
+def probe_acp(agent, path):
+    """开一个空会话读模型清单。读不到（未登录、参数不对）时通道照列，模型清单为空并写明原因。"""
+    ch = {"id": "acp:" + agent["id"], "kind": "acp", "installed": True, "path": path,
+          "args": list(agent.get("args", [])), "name": agent.get("name") or agent["id"], "isolation": "partial"}
+    work = data_root() / "scratch" / "acp-probe" / agent["id"]
+    try:
+        work.mkdir(parents=True, exist_ok=True)
+        ids, current = acp_client.list_models([path] + ch["args"], str(work),
+                                              env=dict(os.environ, AI_CROSS_PEER="1"))
+    except (OSError, acp_client.AcpError) as e:
+        login = f"；登录：{agent['login']}" if agent.get("login") and getattr(e, "kind", "") == "auth" else ""
+        ch.update(models=[], source=f"未读到模型清单（ACP：{str(e)[:160]}）{login}")
+        return ch
+    vendor = canon_vendor(agent.get("vendor"))
+    models = []
+    for mid in ids:
+        m = model(mid)
+        if vendor:
+            m["vendor"] = vendor
+        models.append(m)
+    ch.update(models=models, source="读:ACP session/new" if models else "ACP 会话没有列出模型（用它的默认模型）")
+    if current:
+        ch["preferred_model"] = current
+        if not models:  # 不列清单的工具：把当前模型当唯一可选项
+            m = model(current)
+            if vendor:
+                m["vendor"] = vendor
+            ch["models"] = [m]
+    return ch
+
+
 def detect():
     probes = {"claude": probe_claude, "codex": probe_codex, "kimi": probe_kimi, "agy": probe_agy}
     names = list(probes) + ["pi"] + list(EXTRA_CLIS)
     paths = {n: find_cli(n) for n in names}
+    agents = acp_agents()
+    acp_paths = {a["id"]: next((p for p in map(find_cli, a["find"]) if p), None) for a in agents}
     with ThreadPoolExecutor(max_workers=8) as pool:  # 各家互不依赖，并行跑省等待
         version_jobs = {n: pool.submit(cli_version, paths[n]) for n in names if paths[n]}
         probe_jobs = {n: pool.submit(probe, paths[n]) for n, probe in probes.items() if paths[n]}
         pi_job = pool.submit(probe_pi, paths["pi"]) if paths["pi"] else None
+        acp_jobs = {a["id"]: pool.submit(probe_acp, a, acp_paths[a["id"]]) for a in agents if acp_paths[a["id"]]}
         versions = {n: (version_jobs[n].result() if n in version_jobs else None) for n in names}
         probed = {n: job.result() for n, job in probe_jobs.items()}
         providers = pi_job.result() if pi_job else {}
+        acp_channels = [acp_jobs[a["id"]].result() for a in agents if a["id"] in acp_jobs]
 
     channels, not_found = [], []
     for name in probes:
@@ -399,6 +460,9 @@ def detect():
         if not paths["claude"]:
             ch["warning"] = "经 cc_switch.py 派发要用 claude CLI 作载体，本机没有找到 claude"
         channels.append(ch)
+
+    channels.extend(acp_channels)
+    not_found.extend("acp:" + a["id"] for a in agents if not acp_paths[a["id"]])
 
     other = []
     for name in EXTRA_CLIS:
@@ -559,7 +623,7 @@ def build_entry(item, channels):
             fail(f"{channel}：模型 {missing} 不在它的清单里（{ch['source']}）。"
                  f"清单：{'、'.join(known) or '（空）'}")
         entry.update(kind=ch["kind"], isolation=ch.get("isolation", "partial"), source=ch["source"])
-        for key in ("path", "version", "endpoint"):
+        for key in ("path", "version", "endpoint", "args"):
             if ch.get(key):
                 entry[key] = ch[key]
         vendors = {known[mid]["vendor"] for mid in tiers.values()} - {None}
@@ -811,7 +875,7 @@ def describe(entry, tier):
     used = next(t for t in order if t in entry["tiers"])
     out = {k: entry[k] for k in ("id", "channel", "kind", "vendor", "billing", "isolation") if k in entry}
     out.update(tier=used, model=entry["tiers"][used], smoke=smoke_text(entry))
-    for key in ("path", "endpoint", "billing_source", "version"):
+    for key in ("path", "endpoint", "billing_source", "version", "args"):
         if entry.get(key):
             out[key] = entry[key]
     return out
