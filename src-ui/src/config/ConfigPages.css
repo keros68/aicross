@@ -1296,11 +1296,13 @@ button.card-toggle-inner:hover {
 
 .start-status-link {
   border: none;
-  font: inherit;
+  background: var(--bg-control);
+  font-family: inherit;
   cursor: pointer;
 }
 
 .start-status-link:hover {
+  background: var(--bg-control-hover);
   color: var(--text-1);
 }
 
