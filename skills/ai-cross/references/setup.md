@@ -327,7 +327,6 @@ python <本skill目录>/references/inventory.py set --ack <条目或通道>     
 |---|---|---|---|
 | claude | `npm i -g @anthropic-ai/claude-code` | 同左 | 同左 |
 | codex | `npm i -g @openai/codex` | 同左 | 同左 |
-| gemini | ⚠️ 独立 CLI 已下线（2026-07 核实，见 `channels.md`），不建议安装；若未来恢复再执行 `npm i -g @google/gemini-cli` | — | — |
 | aichat | `winget install sigoden.aichat`（或 `scoop install aichat`） | `brew install aichat` | [releases](https://github.com/sigoden/aichat/releases) 下载二进制入 PATH |
 
 以上为通用形态，**以各家官方文档当前值为准**；安装前先跑 `<cli> --version` 确认是否已装。装完让用户自行完成 OAuth 登录（agent 代替不了）。
