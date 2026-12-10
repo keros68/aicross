@@ -203,6 +203,88 @@ def _registry_env(name):
     return None
 
 
+DISPATCH_PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+
+
+def dispatch_proxy_setting():
+    """aicross 派发设置里的 dispatchProxy：空串跟随环境变量，system 跟随系统代理，其余为代理地址。
+
+    与引擎 startup_env.rs 同一规则；文件不存在或值不认识时按跟随环境变量。
+    """
+    try:
+        with open(data_root() / "dispatch-settings.json", encoding="utf-8") as handle:
+            value = json.load(handle).get("dispatchProxy") or ""
+    except (OSError, ValueError, AttributeError):
+        return ""
+    value = str(value).strip()
+    if value.lower() in ("", "system"):
+        return value.lower()
+    if "://" not in value:
+        value = "http://" + value
+    m = re.match(r"^(https?|socks5h?)://([^\s:/]+):(\d{1,5})/?$", value, re.I)
+    return value.rstrip("/") if m and 0 < int(m.group(3)) < 65536 else ""
+
+
+def _system_proxy():
+    """Windows 系统代理：开着且读得出 http 代理时返回地址；其他系统返回 None。"""
+    if os.name != "nt":
+        return None
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings") as handle:
+            enabled = winreg.QueryValueEx(handle, "ProxyEnable")[0]
+            server = winreg.QueryValueEx(handle, "ProxyServer")[0]
+    except OSError:
+        return None
+    if not enabled or not isinstance(server, str) or not server.strip():
+        return None
+    if "=" in server:
+        parts = dict(p.split("=", 1) for p in server.split(";") if "=" in p)
+        parts = {k.strip().lower(): v.strip() for k, v in parts.items()}
+        server = parts.get("https") or parts.get("http")
+        if not server:
+            return None  # 只有 socks
+    server = server.strip()
+    return server if "://" in server else "http://" + server
+
+
+def apply_dispatch_proxy(env, setting=None, system=_system_proxy):
+    """按派发代理设置改子进程环境（原地修改 env）。返回是否跟随环境变量。"""
+    setting = dispatch_proxy_setting() if setting is None else setting
+    if setting == "":
+        return True
+    key = str.upper if os.name == "nt" else str
+    names = DISPATCH_PROXY_VARS[:3] if os.name == "nt" else DISPATCH_PROXY_VARS
+    address = system() if setting == "system" else setting
+    if setting == "system" and address is None and os.name != "nt":
+        return False  # 只有 Windows 读得到系统代理：其他系统保持环境变量不变
+    for name in names:
+        env.pop(key(name), None)
+        if address and name.upper() != "ALL_PROXY":
+            env[key(name)] = address
+    return False
+
+
+CLAUDE_NETWORK_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE")
+
+
+def claude_settings_network_env():
+    """claude 盲审带 --restricted 时不读用户设置文件：从 ~/.claude/settings.json 的 env 里只取网络相关的几项。
+
+    只在派发代理为「跟随环境变量」时取；其余内容不读、不传。
+    """
+    if dispatch_proxy_setting() != "":
+        return {}
+    data = read_json(HOME / ".claude" / "settings.json")
+    env = data.get("env") if isinstance(data, dict) else None
+    if not isinstance(env, dict):
+        return {}
+    wanted = {k.upper() for k in CLAUDE_NETWORK_KEYS}
+    return {k: v for k, v in env.items()
+            if k.upper() in wanted and isinstance(v, str) and v.strip() and not _temp_proxy_cert(v)}
+
+
 def child_env(extra=None, original=_registry_env):
     """派发子进程用的环境：去掉宿主注入的临时代理与证书，恢复用户原值，再叠加 extra。
 
@@ -222,6 +304,7 @@ def child_env(extra=None, original=_registry_env):
             env.pop(key(name), None)
             if value:
                 env[key(name)] = value
+    apply_dispatch_proxy(env)
     env.update(extra or {})
     return env
 

@@ -339,7 +339,9 @@ def call_claude(pick, prompt, cwd, timeout, thinking, blind=True, tools=False):
         + (["--restricted"] if blind else []) \
         + ["--output-format", "json", "--no-session-persistence",
            "--settings", '{"autoMemoryEnabled":false}']
-    out["exit_code"], out["raw"], out["stderr"], err = run_process(cmd, cwd, timeout, prompt)
+    # --restricted 不读用户设置文件：claude 设置里的代理与证书单独带过去
+    network = inventory.claude_settings_network_env() if blind else None
+    out["exit_code"], out["raw"], out["stderr"], err = run_process(cmd, cwd, timeout, prompt, env_extra=network)
     if err:
         out["error"] = err
         return out

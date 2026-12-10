@@ -220,5 +220,111 @@ class TestChildEnv(unittest.TestCase):
         self.assertEqual(self.get(env, "SSL_CERT_FILE"), "corp.pem")
 
 
+
+class TestDispatchProxy(unittest.TestCase):
+    """派发代理（与引擎 startup_env.rs 同一规则）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        p = mock.patch.dict(os.environ, {"AICROSS_HOME": str(root / "data")})
+        p.start()
+        self.addCleanup(p.stop)
+        h = mock.patch.object(inventory, "HOME", root)
+        h.start()
+        self.addCleanup(h.stop)
+
+    def set_setting(self, value):
+        path = inventory.data_root() / "dispatch-settings.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"dispatchProxy": value}), encoding="utf-8")
+
+    def key(self, name):
+        return name.upper() if os.name == "nt" else name
+
+    def test_setting_values(self):
+        self.assertEqual(inventory.dispatch_proxy_setting(), "")
+        for raw, want in (("System", "system"), ("127.0.0.1:7891", "http://127.0.0.1:7891"),
+                          ("socks5://h:1080/", "socks5://h:1080"), ("7891", ""), ("http://h", "")):
+            self.set_setting(raw)
+            self.assertEqual(inventory.dispatch_proxy_setting(), want, raw)
+
+    def test_fixed_and_system_modes(self):
+        env = {self.key("HTTPS_PROXY"): "http://127.0.0.1:7890", self.key("ALL_PROXY"): "x"}
+        self.assertFalse(inventory.apply_dispatch_proxy(env, "http://127.0.0.1:7891"))
+        self.assertEqual(env[self.key("HTTPS_PROXY")], "http://127.0.0.1:7891")
+        self.assertNotIn(self.key("ALL_PROXY"), env)
+        env = {self.key("HTTP_PROXY"): "http://127.0.0.1:7890"}
+        inventory.apply_dispatch_proxy(env, "system", system=lambda: "http://127.0.0.1:7892")
+        self.assertEqual(env[self.key("HTTP_PROXY")], "http://127.0.0.1:7892")
+        env = {self.key("HTTP_PROXY"): "http://127.0.0.1:7890"}
+        self.assertTrue(inventory.apply_dispatch_proxy(env, ""))
+        self.assertEqual(env[self.key("HTTP_PROXY")], "http://127.0.0.1:7890")
+
+    def test_claude_settings_network_keys_only_when_following_env(self):
+        claude = Path(self.tmp.name) / ".claude"
+        claude.mkdir()
+        (claude / "settings.json").write_text(json.dumps({"env": {
+            "HTTPS_PROXY": "http://127.0.0.1:7891", "ANTHROPIC_AUTH_TOKEN": "secret", "OTEL_LOGS_EXPORTER": "otlp"}}),
+            encoding="utf-8")
+        self.assertEqual(inventory.claude_settings_network_env(), {"HTTPS_PROXY": "http://127.0.0.1:7891"})
+        self.set_setting("system")
+        self.assertEqual(inventory.claude_settings_network_env(), {})
+
+
+
+class TestDispatchProxy(unittest.TestCase):
+    """派发代理（与引擎 startup_env.rs 同一规则）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        p = mock.patch.dict(os.environ, {"AICROSS_HOME": str(root / "data")})
+        p.start()
+        self.addCleanup(p.stop)
+        h = mock.patch.object(inventory, "HOME", root)
+        h.start()
+        self.addCleanup(h.stop)
+
+    def set_setting(self, value):
+        path = inventory.data_root() / "dispatch-settings.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"dispatchProxy": value}), encoding="utf-8")
+
+    def key(self, name):
+        return name.upper() if os.name == "nt" else name
+
+    def test_setting_values(self):
+        self.assertEqual(inventory.dispatch_proxy_setting(), "")
+        for raw, want in (("System", "system"), ("127.0.0.1:7891", "http://127.0.0.1:7891"),
+                          ("socks5://h:1080/", "socks5://h:1080"), ("7891", ""), ("http://h", "")):
+            self.set_setting(raw)
+            self.assertEqual(inventory.dispatch_proxy_setting(), want, raw)
+
+    def test_fixed_and_system_modes(self):
+        env = {self.key("HTTPS_PROXY"): "http://127.0.0.1:7890", self.key("ALL_PROXY"): "x"}
+        self.assertFalse(inventory.apply_dispatch_proxy(env, "http://127.0.0.1:7891"))
+        self.assertEqual(env[self.key("HTTPS_PROXY")], "http://127.0.0.1:7891")
+        self.assertNotIn(self.key("ALL_PROXY"), env)
+        env = {self.key("HTTP_PROXY"): "http://127.0.0.1:7890"}
+        inventory.apply_dispatch_proxy(env, "system", system=lambda: "http://127.0.0.1:7892")
+        self.assertEqual(env[self.key("HTTP_PROXY")], "http://127.0.0.1:7892")
+        env = {self.key("HTTP_PROXY"): "http://127.0.0.1:7890"}
+        self.assertTrue(inventory.apply_dispatch_proxy(env, ""))
+        self.assertEqual(env[self.key("HTTP_PROXY")], "http://127.0.0.1:7890")
+
+    def test_claude_settings_network_keys_only_when_following_env(self):
+        claude = Path(self.tmp.name) / ".claude"
+        claude.mkdir()
+        (claude / "settings.json").write_text(json.dumps({"env": {
+            "HTTPS_PROXY": "http://127.0.0.1:7891", "ANTHROPIC_AUTH_TOKEN": "secret", "OTEL_LOGS_EXPORTER": "otlp"}}),
+            encoding="utf-8")
+        self.assertEqual(inventory.claude_settings_network_env(), {"HTTPS_PROXY": "http://127.0.0.1:7891"})
+        self.set_setting("system")
+        self.assertEqual(inventory.claude_settings_network_env(), {})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -84,6 +84,10 @@ pub struct EngineSettings {
     pub validation_command: String,
     pub acp_enabled: bool,
     pub fix_round_limit: usize,
+    /// TASK-96 派发代理：空串跟随环境变量，`system` 跟随系统代理，其余为代理地址。
+    /// 生效在 startup_env（进程启动与保存设置时），这里只供读写与界面显示。
+    #[serde(default)]
+    pub dispatch_proxy: String,
     /// 主 agent 的厂商（派发开始时推定，不写盘）；独立性标注里没有上游
     /// 执行节点时，被审方就是主 agent。
     #[serde(skip)]
@@ -111,6 +115,7 @@ impl Default for EngineSettings {
             validation_command: String::new(),
             acp_enabled: false,
             fix_round_limit: 1,
+            dispatch_proxy: String::new(),
             host_vendor: String::new(),
             read_only_task: false,
         }
@@ -171,6 +176,7 @@ pub(crate) fn settings_from_value(map: &serde_json::Map<String, Value>) -> Engin
         fix_round_limit: finite_number(map.get("fixRoundLimit"), 1.0)
             .floor()
             .clamp(0.0, 3.0) as usize,
+        dispatch_proxy: crate::startup_env::normalize_dispatch_proxy(&string("dispatchProxy")).unwrap_or_default(),
         host_vendor: String::new(),
         read_only_task: false,
     }

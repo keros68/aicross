@@ -12,6 +12,9 @@ import {
   changedCount,
   initialDraft,
   numberInputError,
+  PROXY_MODE_KEY,
+  PROXY_MODES,
+  proxyInputError,
   settingsPatch,
   type SettingsDraft,
   type SettingsField,
@@ -230,6 +233,43 @@ function SettingsRow({
             </button>
           ))}
         </div>
+      </div>
+    );
+  }
+  if (field.kind === 'proxy') {
+    const mode = draft[PROXY_MODE_KEY];
+    const raw = typeof draft[field.key] === 'string' ? String(draft[field.key]) : '';
+    const error = mode === 'custom' ? proxyInputError(raw) : '';
+    return (
+      <div className="settings-row settings-row-text">
+        {label}
+        <div className="segmented" role="radiogroup" aria-label={field.label}>
+          {PROXY_MODES.map((choice) => (
+            <button
+              key={choice.mode}
+              type="button"
+              role="radio"
+              aria-checked={mode === choice.mode}
+              className={`segmented-item${mode === choice.mode ? ' selected' : ''}`}
+              disabled={disabled}
+              onClick={() => onChange(PROXY_MODE_KEY, choice.mode)}
+            >
+              {choice.label}
+            </button>
+          ))}
+        </div>
+        {mode === 'custom' && (
+          <input
+            className="path-input settings-text"
+            aria-label="代理地址"
+            aria-invalid={error !== ''}
+            placeholder="http://127.0.0.1:7891"
+            value={raw}
+            disabled={disabled}
+            onChange={(event) => onChange(field.key, event.target.value)}
+          />
+        )}
+        {error !== '' && <p className="cfg-error settings-field-error">{error}</p>}
       </div>
     );
   }

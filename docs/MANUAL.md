@@ -71,6 +71,8 @@ ln -s /Applications/aicross.app/Contents/MacOS/aicross /usr/local/bin/aicross
 `idleTimeoutSecs` 默认 300 秒，限制连续无输出时间，目前只用于 pi 的只读与盲位置。总时长超限提示「执行超过 N 秒」，
 连续无输出超限提示「连续 N 秒无输出」。
 
+派发代理：aicross 拉起的各家命令行（含探测与冒烟）联网用的代理，在设置对话框「派发代理」或 `aicross config set dispatchProxy <值>` 设置。「跟随环境变量」（默认，值为空）沿用用户自己的环境变量；「跟随系统代理」（`system`）每次启动时读 Windows 系统代理，开着就用它，关着就直连，其他系统不支持；「指定地址」填 `http://主机:端口`（只写 `主机:端口` 时补 `http://`，也认 https、socks5）。只改 aicross 进程自己的环境，不改系统设置，也不影响直接使用的各家工具；窗口里保存后当场生效。默认模式下，claude 盲审会把 `~/.claude/settings.json` 的 `env` 里的代理与证书变量（`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY`、`NODE_EXTRA_CA_CERTS`、`SSL_CERT_FILE`）带给这一个子进程，其余内容不读。skill 的 `dispatch.py` 读同一项设置。
+
 ACP 默认关闭，派发走各家 CLI 自带的续聊。要用 ACP 时执行
 `aicross config set acpEnabled true`，或在窗口设置对话框打开 ACP：kimi 与 Antigravity（`agy`）走各自原生内置的 ACP 接口，无需额外安装适配器；写入设置后当场
 安装 claude、codex 的 ACP 适配器并输出每家结果；对话框里可以看到各适配器状态。安装需要 npm 与
@@ -290,6 +292,7 @@ aicross 在项目里只建一个目录 `.aicross/`：
 | 引擎派发行为的设置 | 派发设置（顶栏「设置」） | 设置对话框、`aicross config` |
 | 内置 agent 显示名 | Claude Code / Codex / Kimi Code / pi agent | 资源输出、查看页副标题 |
 | agent 来源 | 内置 / ACP 登记 | 本机模型页、资源输出的 `kind` |
+| 子进程联网用的代理 | 派发代理（跟随环境变量 / 跟随系统代理 / 指定地址） | 设置对话框、`dispatchProxy` |
 | 用户对话、装 ai-cross skill 的软件 | 主 agent | 开始页、顶栏、`--host` |
 | 被派去干活、审查的 agent | 副 agent | 开始页 |
 | 可见性 | 共享 / 盲 | 图文件、查看页卡片 |

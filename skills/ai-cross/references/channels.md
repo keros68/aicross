@@ -445,6 +445,7 @@ aicross recover <run_id> [--rollback]   # 引擎中断后核对；--rollback 恢
 - **验收条件走 `--accept-file`**（可选，UTF-8，超过 64 KB 截断）：写本次的验收条件（验证命令、只许改哪些文件、契约约束）。只有盲验收、盲审节点在隔离目录里收到 `ACCEPT.md` 并逐条判断，执行者不收，执行要求照常写在任务文本里。盲验收的隔离目录同时有改后的项目只读副本 `project/`，`REQUEST.md` 头部记项目与 worktree 的提交号。
 - 预设别名：`shared` → `builtin-shared`、`economy` → `builtin-economy`、`blind` → `builtin-blind`。**共享模式那一路按设计是只读的**，要改文件的任务派 `economy`。
 - `dispatch` 做完派发前检查就起后台进程并立即返回 `{ run_id, accepted, graph_id, node_ids }`；检查不通过退出 1，原因在 `reason`。
+- **派发代理**：装了 aicross 时，`dispatch.py` 与引擎读同一项设置 `dispatchProxy`（在 aicross 窗口的设置对话框里改）：空串沿用环境变量，`system` 跟随 Windows 系统代理，其余为固定的代理地址。默认模式下，盲审的 claude 带 `--restricted` 不读用户设置文件，脚本把 `~/.claude/settings.json` 的 `env` 里的代理与证书变量单独带给它，其余内容不读。没装 aicross 时按沿用环境变量处理。
 - 在 Antigravity 里发起时（它的 run_command 会给命令注入临时代理与 `proxy_cert_*.pem` 证书，并在命令结束时结束期间出现的所有后代进程），引擎识别出这层注入后改经 WMI 创建后台进程，并去掉注入的代理与证书变量、从注册表恢复用户原值；派发与在其他宿主里一样在后台跑完（2026-12-10 Windows 实测）。macOS 上未验证。
 - **每次 `dispatch` 都是独立的一张图，派发之间不共享上下文**：对上一次结果的追问、返工，要把必要的前情（上一次的结论、要改的点、相关文件）写进这次的任务文本。
 - **派出去之后不要在宿主里长时间干等**：先把 run id 和各路派给了谁告诉用户、对话照常继续；要结果时再查。Codex 里前台等长命令会反复回发上下文，150 秒的等待实测耗约 18 万输入 token；Claude Code 单条命令上限 10 分钟，`--wait` 的 `--timeout` 取 540 以内。`--wait` 只决定宿主等多久，到点不终止任务：退出码 4 表示「仍在运行，不是失败」，再 `status` 一次即可；长思考模型（Gemini carbon、Kimi、GLM）按此循环查，不要当失败重派。

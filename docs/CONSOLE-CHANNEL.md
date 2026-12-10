@@ -338,6 +338,7 @@ aicross config set-role execution --agent pi --model glm-4.7 --provider zai-codi
 aicross config set timeoutSecs 900
 aicross config set execTimeoutSecs 1800
 aicross config set idleTimeoutSecs 300
+aicross config set dispatchProxy system        # 跟随系统代理；空串跟随环境变量，或填 http://127.0.0.1:7891
 aicross config set-default-mode blind --host claude
 aicross config set-count blind 3 --host claude
 aicross config set-focus --host claude --mode builtin-jury --index 2 --focus 规范

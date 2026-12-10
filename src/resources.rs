@@ -14,7 +14,7 @@
 use crate::agent_catalog::ModelSource;
 use crate::channels;
 use crate::paths::aicross_root;
-use crate::process::{run_process, run_process_registered, version_with_arg, ProcessResult};
+use crate::process::{run_process, version_with_arg, ProcessResult};
 use chrono::{DateTime, Local, SecondsFormat};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -2410,13 +2410,15 @@ fn run_smoke_registered(
     };
     let temp = std::env::temp_dir();
     let cwd = scratch.as_ref().map_or(temp.as_path(), SmokeScratch::path);
-    let result = run_process_registered(
+    let result = crate::process::run_process_registered_with_options(
         &invocation.program,
         &invocation.args,
         invocation.input.as_deref(),
         Duration::from_secs(SMOKE_TIMEOUT_SECS),
         Some(cwd),
         registry_key,
+        None,
+        crate::process::ProcessOptions { env: invocation.env.clone(), ..Default::default() },
     )?;
     drop(scratch);
     // 超时先于输出解析拦截（TASK-42）：进程已被终止，解析残余输出只会造出

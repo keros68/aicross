@@ -60,7 +60,42 @@ export interface TextField {
   hint: string;
 }
 
-export type SettingsField = SegmentedField | NumberField | BoolField | TextField;
+/** 派发代理（TASK-96）：三选一，选「指定地址」时出现输入框。 */
+export interface ProxyField {
+  kind: 'proxy';
+  key: 'dispatchProxy';
+  label: string;
+  hint: string;
+}
+
+export type SettingsField = SegmentedField | NumberField | BoolField | TextField | ProxyField;
+
+export type ProxyMode = 'env' | 'system' | 'custom';
+export const PROXY_MODES: ReadonlyArray<{ mode: ProxyMode; label: string }> = [
+  { mode: 'env', label: '跟随环境变量' },
+  { mode: 'system', label: '跟随系统代理' },
+  { mode: 'custom', label: '指定地址' },
+];
+/** 草稿里存派发代理模式的键（不是设置键，不进补丁）。 */
+export const PROXY_MODE_KEY = 'dispatchProxy:mode';
+
+/** 设置值 → 模式。 */
+export function proxyModeOf(value: string | undefined): ProxyMode {
+  const text = (value ?? '').trim();
+  if (text === '') return 'env';
+  if (text === 'system') return 'system';
+  return 'custom';
+}
+
+/** 指定地址的校验，与引擎一致：http、https、socks5 的「主机:端口」，可省略 http://。合法返回空串。 */
+export function proxyInputError(raw: string): string {
+  const text = raw.trim();
+  if (text === '') return '请填写代理地址';
+  const withScheme = text.includes('://') ? text : `http://${text}`;
+  const match = /^(https?|socks5h?):\/\/([^\s:/]+):(\d{1,5})\/?$/i.exec(withScheme);
+  if (!match || Number(match[3]) < 1 || Number(match[3]) > 65535) return '格式如 http://127.0.0.1:7891';
+  return '';
+}
 
 /** 常用一组默认展开；上限与超时（advanced）默认收起，在对话框里点「上限与超时」展开。 */
 export const SETTINGS_SECTIONS: ReadonlyArray<{ title: string; advanced?: boolean; fields: ReadonlyArray<SettingsField> }> = [
@@ -71,6 +106,7 @@ export const SETTINGS_SECTIONS: ReadonlyArray<{ title: string; advanced?: boolea
       { kind: 'bool', key: 'writeProjectDispatch', label: '协作记录写进项目目录', hint: '不勾时只写 aicross 的数据目录' },
       { kind: 'text', key: 'validationCommand', label: '验证命令', hint: '可写执行位置跑完后在项目里运行的命令；留空不验证' },
       { kind: 'bool', key: 'acpEnabled', label: 'ACP 续聊', hint: '开启后保存时联网安装适配器；装不上的派发回退一次性 CLI' },
+      { kind: 'proxy', key: 'dispatchProxy', label: '派发代理', hint: '各家命令行联网用的代理；只作用于派发，不改系统设置。跟随系统代理仅支持 Windows' },
     ],
   },
   {
@@ -107,6 +143,10 @@ export function initialDraft(settings: DispatchSettings): SettingsDraft {
     for (const field of fields) {
       if (field.kind === 'number') {
         draft[field.key] = scaleText(settings[field.key], field.scale);
+      } else if (field.kind === 'proxy') {
+        const value = settings.dispatchProxy ?? '';
+        draft[PROXY_MODE_KEY] = proxyModeOf(value);
+        draft[field.key] = proxyModeOf(value) === 'custom' ? value : '';
       } else {
         draft[field.key] = settings[field.key];
       }
@@ -151,6 +191,12 @@ export function settingsPatch(draft: SettingsDraft, settings: DispatchSettings):
         if (numberInputError(field, raw) !== '') return null;
         const value = draftNumber(field, raw);
         if (value !== settings[field.key]) patch[field.key] = value;
+      } else if (field.kind === 'proxy') {
+        const mode = draft[PROXY_MODE_KEY];
+        const text = (typeof current === 'string' ? current : '').trim();
+        if (mode === 'custom' && proxyInputError(text) !== '') return null;
+        const value = mode === 'system' ? 'system' : mode === 'custom' ? text : '';
+        if (value !== (settings.dispatchProxy ?? '')) patch[field.key] = value;
       } else if (field.kind === 'text') {
         const value = (typeof current === 'string' ? current : '').trim();
         if (value !== settings[field.key]) patch[field.key] = value;

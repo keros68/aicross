@@ -8,6 +8,9 @@ import {
   changedCount,
   initialDraft,
   numberInputError,
+  PROXY_MODE_KEY,
+  proxyInputError,
+  proxyModeOf,
   scaleText,
   settingsPatch,
   type NumberField,
@@ -185,5 +188,30 @@ describe('ACP 适配器状态行', () => {
       .toBe('适配器：claude 已就绪，codex 未安装');
     expect(acpStatusText([])).toBe('');
     expect(acpStatusText(null)).toBe('');
+  });
+});
+
+describe('派发代理（TASK-96）', () => {
+  it('三种模式映射到设置值，只带改动', () => {
+    const base = settings({ dispatchProxy: '' });
+    const draft = initialDraft(base);
+    expect(draft[PROXY_MODE_KEY]).toBe('env');
+    expect(settingsPatch(draft, base)).toEqual({});
+    expect(settingsPatch({ ...draft, [PROXY_MODE_KEY]: 'system' }, base)).toEqual({ dispatchProxy: 'system' });
+    expect(
+      settingsPatch({ ...draft, [PROXY_MODE_KEY]: 'custom', dispatchProxy: ' 127.0.0.1:7891 ' }, base),
+    ).toEqual({ dispatchProxy: '127.0.0.1:7891' });
+    const custom = settings({ dispatchProxy: 'http://127.0.0.1:7891' });
+    expect(initialDraft(custom)[PROXY_MODE_KEY]).toBe('custom');
+    expect(settingsPatch({ ...initialDraft(custom), [PROXY_MODE_KEY]: 'env' }, custom)).toEqual({ dispatchProxy: '' });
+  });
+
+  it('指定地址不合法时不能保存', () => {
+    const base = settings();
+    const draft = { ...initialDraft(base), [PROXY_MODE_KEY]: 'custom', dispatchProxy: '7891' };
+    expect(settingsPatch(draft, base)).toBeNull();
+    expect(proxyInputError('')).not.toBe('');
+    expect(proxyInputError('socks5://127.0.0.1:1080')).toBe('');
+    expect(proxyModeOf(undefined)).toBe('env');
   });
 });

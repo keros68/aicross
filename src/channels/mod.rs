@@ -544,12 +544,18 @@ pub(crate) fn build_invocation_full(
     if normalized == "kimi" && is_command_script(&program) {
         return Err("Kimi 需要原生 kimi.exe，不能通过 .cmd/.bat 启动".into());
     }
+    // `--restricted` 不读用户设置文件：claude 设置里的代理与证书单独带过去（TASK-96）
+    let env = if normalized == "claude" && spec.args.iter().any(|arg| arg == "--restricted") {
+        crate::startup_env::claude_settings_network_env()
+    } else {
+        Vec::new()
+    };
     Ok(Invocation {
         program,
         args: spec.args,
         input: spec.input,
         stdout_skip: (normalized == "pi").then_some(crate::process::pi_message_update_line),
-        env: Vec::new(),
+        env,
     })
 }
 

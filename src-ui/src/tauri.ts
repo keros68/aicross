@@ -443,6 +443,8 @@ export interface DispatchSettings {
   validationCommand: string;
   /** 续聊走 ACP。 */
   acpEnabled: boolean;
+  /** 派发代理（TASK-96）：空串跟随环境变量，`system` 跟随系统代理，其余为代理地址；旧引擎没有。 */
+  dispatchProxy?: string;
   classificationModel: string;
   classifyProposals: boolean;
 }

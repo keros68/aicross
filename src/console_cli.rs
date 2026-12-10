@@ -1218,7 +1218,7 @@ fn setting_kind(key: &str) -> Option<SettingKind> {
         "redact" | "writeProjectDispatch" | "acpEnabled" | "classifyProposals" => {
             SettingKind::Bool
         }
-        "validationCommand" | "ccSwitchPath" | "classificationModel" => SettingKind::Text,
+        "validationCommand" | "ccSwitchPath" | "classificationModel" | "dispatchProxy" => SettingKind::Text,
         _ => return None,
     })
 }
@@ -3281,6 +3281,12 @@ fn normalize_setting_value(key: &str, value: Value) -> Result<(Value, Option<Str
             Value::Bool(value) => Ok((Value::Bool(value), None)),
             _ => Err((2, format!("{key} 只认布尔值"))),
         },
+        SettingKind::Text if key == "dispatchProxy" => match value {
+            Value::String(value) => crate::startup_env::normalize_dispatch_proxy(&value)
+                .map(|value| (Value::String(value), None))
+                .map_err(|message| (2, message)),
+            _ => Err((2, format!("{key} 必须是文本"))),
+        },
         SettingKind::Text => match value {
             Value::String(value) => Ok((Value::String(value), None)),
             _ => Err((2, format!("{key} 必须是文本"))),
@@ -3298,6 +3304,7 @@ pub(crate) fn config_set_at(
     acp: &AcpOps,
 ) -> Result<ConfigSetOutcome, (i32, String)> {
     let installs_acp = patch.contains_key("acpEnabled");
+    let changes_proxy = patch.contains_key("dispatchProxy");
     let mut notes: Vec<String> = Vec::new();
     let mut normalized = Map::new();
     for (key, value) in patch {
@@ -3323,6 +3330,10 @@ pub(crate) fn config_set_at(
         return Err((1, message));
     }
     let dispatch = crate::engine::load_settings(root);
+    if changes_proxy {
+        // 窗口进程里保存后当场生效：之后的探测、冒烟拉起的子进程按新设置走
+        crate::startup_env::apply_dispatch_proxy(&dispatch.dispatch_proxy);
+    }
     if installs_acp && dispatch.acp_enabled {
         let reports = (acp.install)();
         let (note, exit) = acp_install_note(&reports);
