@@ -356,6 +356,8 @@ fn start_agent(
     blind: bool,
 ) -> Result<AcpClient, AcpError> {
     let normalized = super::normalize_agent(agent).to_string();
+    // 启动前定下：初始化期间刷新登记表也不改变这个会话的权限与真身核对
+    let registry = crate::agent_catalog::is_acp_registry(&normalized);
     #[cfg(test)]
     if let Some((script, _, args)) = super::test_provider_parts(_provider) {
         let python = super::resolve_binary("python", None)
@@ -363,7 +365,7 @@ fn start_agent(
         let mut command = vec![script];
         command.extend(args);
         let mut client = start_client(&python, &command, cwd, timeout)?;
-        client.registry = crate::agent_catalog::is_acp_registry(&normalized);
+        client.registry = registry;
         client.agent = normalized;
         return Ok(client);
     }
@@ -398,7 +400,7 @@ fn start_agent(
         ),
     };
     let mut client = start_client(&program, &args, cwd, timeout)?;
-    client.registry = crate::agent_catalog::is_acp_registry(&normalized);
+    client.registry = registry;
     client.agent = normalized;
     Ok(client)
 }

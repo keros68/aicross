@@ -245,8 +245,10 @@ def _system_proxy():
             enabled, server, pac = read(handle, "ProxyEnable"), read(handle, "ProxyServer"), read(handle, "AutoConfigURL")
     except OSError:
         return UNKNOWN
+    if isinstance(pac, str) and pac.strip():
+        return UNKNOWN  # 配了自动配置脚本时 Windows 先按脚本走，手动代理只是后备
     if not enabled:
-        return UNKNOWN if isinstance(pac, str) and pac.strip() else None
+        return None
     if not isinstance(server, str) or not server.strip():
         return UNKNOWN
     if "=" in server:

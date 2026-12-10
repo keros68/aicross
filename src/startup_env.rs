@@ -144,7 +144,10 @@ pub(crate) fn normalize_dispatch_proxy(value: &str) -> Result<String, String> {
     // 主机里有冒号的只认方括号写法的 IPv6（与面板、skill 的校验一致）
     let port_ok = rest.rsplit_once(':').is_some_and(|(host, port)| {
         let host_ok = if host.contains(':') {
-            host.starts_with('[') && host.ends_with(']') && host.len() > 2
+            // 方括号里只认 IPv6 字符，与面板、skill 的正则一致
+            host.strip_prefix('[').and_then(|inner| inner.strip_suffix(']')).is_some_and(|inner| {
+                !inner.is_empty() && inner.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+            })
         } else {
             !host.is_empty() && !host.contains(['[', ']'])
         };
@@ -244,12 +247,14 @@ fn system_proxy() -> SystemProxy {
     }
 }
 
+/// 配了自动配置脚本（PAC）时 Windows 先按脚本走，手动代理只是后备：一律判断不了。
+/// 两个值都读不到视为从没配过代理，按关着（直连）处理。
 fn system_proxy_state(enabled: bool, server: Option<&str>, auto_config: Option<&str>) -> SystemProxy {
-    if enabled {
-        return server.and_then(parse_proxy_server).map_or(SystemProxy::Unknown, SystemProxy::On);
-    }
     if auto_config.is_some_and(|url| !url.trim().is_empty()) {
         return SystemProxy::Unknown;
+    }
+    if enabled {
+        return server.and_then(parse_proxy_server).map_or(SystemProxy::Unknown, SystemProxy::On);
     }
     SystemProxy::Off
 }
@@ -474,7 +479,7 @@ mod tests {
         assert_eq!(normalize_dispatch_proxy("127.0.0.1:7891").unwrap(), "http://127.0.0.1:7891");
         assert_eq!(normalize_dispatch_proxy("socks5://localhost:1080/").unwrap(), "socks5://localhost:1080");
         assert_eq!(normalize_dispatch_proxy("http://[::1]:7891").unwrap(), "http://[::1]:7891");
-        for bad in ["7891", "ftp://h:1", "http://h", "http://h:99999", "http://h :1", "http://::1:7891"] {
+        for bad in ["7891", "ftp://h:1", "http://h", "http://h:99999", "http://h :1", "http://::1:7891", "http://[not:ipv6]:7891"] {
             assert!(normalize_dispatch_proxy(bad).is_err(), "{bad}");
         }
     }
@@ -501,6 +506,7 @@ mod tests {
         assert!(fixed.iter().any(|(name, _)| *name == "HTTPS_PROXY"));
         assert!(dispatch_proxy_plan(&DispatchProxy::System(SystemProxy::Unknown)).is_empty());
         assert_eq!(system_proxy_state(false, None, Some("http://pac/x.pac")), SystemProxy::Unknown);
+        assert_eq!(system_proxy_state(true, Some("h:1"), Some("http://pac/x.pac")), SystemProxy::Unknown);
         assert_eq!(system_proxy_state(true, Some("socks=h:1"), None), SystemProxy::Unknown);
         assert_eq!(system_proxy_state(false, Some("h:1"), None), SystemProxy::Off);
         assert_eq!(system_proxy_state(true, Some("h:1"), None), SystemProxy::On("http://h:1".into()));
