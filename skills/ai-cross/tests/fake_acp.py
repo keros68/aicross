@@ -46,8 +46,17 @@ for line in sys.stdin:
         if key == "thinking" and flag("--reject-thinking"):
             send({"id": rid, "error": {"code": -32602, "message": "Invalid params: Unknown thinking value"}})
             continue
+        before = current["model"]
         current[key] = req["params"]["value"]
-        send({"id": rid, "result": {}})
+        if flag("--bare-set"):
+            send({"id": rid, "result": {}})
+            continue
+        shown = before if flag("--stale-model") else current["model"]  # --stale-model：报告里还是旧模型
+        send({"id": rid, "result": {"configOptions": [
+            {"id": "model", "category": "model", "currentValue": shown,
+             "options": [{"value": "vendor/model-a"}, {"value": "vendor/model-b"}]},
+            {"id": "effort", "category": "thought_level", "currentValue": current["thinking"],
+             "options": [{"value": "low"}, {"value": "medium"}, {"value": "high"}, {"value": "max"}]}]}})
     elif method == "session/set_model":
         current["model"] = req["params"]["modelId"]
         send({"id": rid, "result": {}})

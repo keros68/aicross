@@ -1144,7 +1144,9 @@ def guess_project(files):
 
 def who(pick):
     """对话里怎么称呼一路：厂商、模型、经哪个程序。通道全名与档位在记录里。"""
-    return f"{pick['vendor']} {pick['model']}（经 {pick['channel'].split(':', 1)[0]}）"
+    base = pick["channel"].split(":", 1)[0]
+    via = pick["channel"] if base == "acp" else base  # ACP 下有多个程序，写全才看得出是哪个
+    return f"{pick['vendor']} {pick['model']}（经 {via}）"
 
 
 def knobs(picks, thinking):

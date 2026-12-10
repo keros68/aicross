@@ -267,6 +267,7 @@ def prompt_once(cmd, cwd, prompt, timeout, model=None, thinking=None, env=None):
     """开一个会话、设模型与思考档、发一次提示词。不抛异常：出错时 error 非空，error_kind 为 error / timeout / auth。
 
     返回 dict：answer、model、thinking、denied（被拒的权限请求）、tools、usage、log、stop、error、error_kind。
+    model 是对方会话报告的当前模型（session/new 或设模型后回的配置项），不是应答里的模型；对方不报告时为空。
     """
     log = []
     out = {"answer": "", "model": "", "thinking": None, "denied": [], "tools": 0, "usage": {}, "log": log,
@@ -289,13 +290,14 @@ def _prompt(cmd, cwd, prompt, deadline, model, thinking, env, out):
                 if not match:
                     raise AcpError(f"模型 {model} 不在它的清单里（{'、'.join(models[:12]) or '没有列出模型'}）")
                 model_opt = _option(options, "model")
+                current = ""  # 真身只取对方报告的值：对方设完不回配置项时留空，不拿我方发出的值充数
                 if model_opt:
-                    changed = s.set_option(model_opt, match, deadline)
+                    changed = _config_options(s.set_option(model_opt, match, deadline))
                     # 换模型后可选的思考档会变（如高速模型不支持思考）：对方回了新配置项就以它为准
-                    options = _config_options(changed) or options
+                    options = changed or options
+                    current = (_option(changed, "model") or {}).get("currentValue") or ""
                 else:
                     s.request("session/set_model", {"sessionId": s.session_id, "modelId": match}, deadline)
-                current = match
             out["model"] = current or ""
             think_opt = _option(options, "thought_level")
             if thinking and think_opt:

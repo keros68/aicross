@@ -46,7 +46,7 @@ python3 <本skill目录>/references/dispatch.py verdict --verdict-file <裁决�
 | agy | `agy --model M --print-timeout … --input-format stream-json --output-format stream-json [--project aicross] [--settings …]`，材料是 stdin 的一行 NDJSON；不进 `--read-dir` 时 cwd 固定为 `<AICROSS_HOME>/blind/agy-1..8` | `response` 为空判失败；`review` / `smoke` 传 `--project aicross`，`run` 不传 |
 | kimi | `kimi -p <材料> -m M --output-format stream-json`，cwd 固定为 `<AICROSS_HOME>/kimi-oneshot` | 材料超过约 30KB 这一路跳过（没有 stdin 入口）；同一时间只跑一路 |
 | cc-switch:<名字> | `cc_switch.py exec --provider … --model M --task-file … --tools ""`（内部传 `--no-session-persistence --settings '{"autoMemoryEnabled":false}'`） | key 由桥注入；没有 `--restricted`，隔离记为部分 |
-| acp:<id> | 登记表里的启动命令（如 `gemini --acp`），经 `acp_client.py` 走 ACP：`initialize` → `session/new` → 设模型与思考档 → `session/prompt` | 权限请求一律拒绝，`fs/*`、`terminal/*` 不提供；隔离记为部分；当前模型与请求不符判 `identity_mismatch` |
+| acp:<id> | 登记表里的启动命令（如 `gemini --acp`），经 `acp_client.py` 走 ACP：`initialize` → `session/new` → 设模型与思考档 → `session/prompt` | 权限请求一律拒绝，`fs/*`、`terminal/*` 不提供；隔离记为部分；对方会话报告的当前模型与请求不符判 `identity_mismatch`（核对的是会话报告，不是应答里的模型；对方设完模型不回配置项时不核对） |
 
 - 每路各在 `${AICROSS_HOME:-~/.aicross}/scratch/<时间>-blind/<条目>/` 这个空目录里跑，带 `AI_CROSS_PEER=1`，跑完目录即删。
 - prompt 只有冻结模板加原始材料原文，外发前做六类脱敏（私钥块、Bearer、口令与密钥字面量、环境变量式赋值、`AKIA…`、带口令的数据库 URL）；脱敏只处理字面量，是兜底不是保证。
@@ -383,7 +383,8 @@ cat file.txt | aichat -m <provider>:<model> "总结要点"   # 长文本走 stdi
 - **盘点**：每个找到的工具各开一个空会话（工作目录 `$AICROSS_HOME/scratch/acp-probe/<id>`），从 `session/new` 返回的配置项读模型清单与当前模型，不发提示词。部分工具会把这个空会话记进自己的历史。
 - **派发**：每次新开进程与会话，用完结束整个进程树。模型按配置项设置（`session/set_config_option`，旧版用 `session/set_model`），换模型后以对方回的新配置项为准设思考档，设不上就用它的默认，不让整次派发失败。回答取全部 `agent_message_chunk` 正文，成功看正文，不看退出码。
 - **只读怎么来的**：客户端不提供文件与终端能力；对方申请写文件、跑命令时一律选拒绝项（没有拒绝项就取消），被拒的操作在「注意」里列出。这依赖对方在默认模式下会先申请权限：2026-12-10 真机核对 `kimi acp`（经用户登记表临时登记），让它改文件、建文件、跑命令，三类请求都先申请、被拒后文件未变。**不申请就动手的工具拦不住**，所以派发前后照样核对项目文件变化；陌生工具先在空目录里试一次再纳入。
-- **盲审隔离记为部分**：空目录与固定模板照做，但对方的用户级指令与记忆没法统一关掉，`independence` 会标「非独立：隔离不完整」。
+- **盲审隔离记为部分**：空目录与固定模板照做，但对方的用户级指令与记忆没法统一关掉，所以 ACP 通道的审查一律标「非独立：隔离不完整」，开场行与小结照此说明。
+- **开场行写全通道名**：形如「经 acp:opencode」，用户能看出是哪个程序。
 - 未登录时，对方通常在 `session/new` 返回鉴权错误或直接退出，脚本报「还没登录」并给出登记表里的登录命令。
 
 ## aicross 引擎通道（可选；装了 aicross 就优先走这条，2026-10-01 端到端实测）

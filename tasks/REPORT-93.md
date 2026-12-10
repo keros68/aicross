@@ -17,18 +17,20 @@
    - 权限请求一律选拒绝项，没有拒绝项就取消；`fs/*`、`terminal/*` 回 -32601。
    - `references/acp-agents.json` 是内置登记表；用户可在 `$AICROSS_HOME/skill/acp-agents.json` 追加或覆盖，格式不对的项跳过。
    - `inventory.py`：探测登记的工具，通道名 `acp:<id>`，盲审隔离记为部分；模型清单从 `session/new` 返回的配置项读；厂商按登记表或模型 ID 认定。codebuddy、hermes 从「只查在不在」移到 ACP 登记表。宿主厂商表加了 gemini、qwen、grok。
-   - `dispatch.py`：`acp:` 通道接入 review、run、`--read-dir`、冒烟与 `xhigh`。被拒的权限请求列进「注意」；派发前后核对项目文件变化的范围从 kimi 扩到 ACP 通道。
+   - `dispatch.py`：`acp:` 通道接入 review、run、`--read-dir`、冒烟与 `xhigh`。被拒的权限请求列进「注意」；派发前后核对项目文件变化的范围从 kimi 扩到 ACP 通道；开场行写全通道名（「经 acp:opencode」）。
+   - 真身核对只认对方会话报告的当前模型：`session/new` 的 `currentValue`，或设模型后对方回的配置项。对方不回配置项（含旧版 `session/set_model`）时留空不核对，不拿我方发出的值充数。核对的是会话报告，不是应答里的模型。
+   - ACP 通道的审查一律标「非独立：隔离不完整」：对方的用户级指令与记忆没法统一关掉。
 4. **文档**：SKILL.md 精简并加入「出方案」与 ACP 的入口；rules.md 新增「裁决与已定事项」「主动提议」两节，接住从 SKILL.md 移出的细则；channels.md 新增「ACP 通道」一节；setup.md 补上探测说明。
-5. 测试：新增 `tests/fake_acp.py`、`tests/test_acp.py`（21 项），`test_dispatch.py` 加 1 项出方案用例。
+5. 测试：新增 `tests/fake_acp.py`、`tests/test_acp.py`（24 项），`test_dispatch.py` 加 1 项出方案用例。
 
 ## 怎么验证的
 
-- `python -m unittest discover -s skills/ai-cross/tests` → `OK (skipped=1)`。新用例覆盖拒绝权限、fs 请求、未登录（两种形态）、超时、命令不存在、空回答、模型不在清单、旧版模型字段、思考档被拒后回退、用户登记表覆盖、探测失败照列。
+- `python -m unittest discover -s skills/ai-cross/tests` → `OK (skipped=1)`。新用例覆盖拒绝权限、fs 请求、未登录（两种形态）、超时、命令不存在、空回答、模型不在清单、旧版模型字段、思考档被拒后回退、对方报告的模型与请求不符判 `identity_mismatch`、对方不报告时不核对、用户登记表覆盖、探测失败照列。
 - `cargo test` → 834 passed，1 failed（即上面那项环境原因的失败）。
 - `python scripts/sync-skill.py` → 已同步 23 个文件。`python scripts/copy-audit.py` → 12 处命中都在前端文件，与改动前相同。
 - 真机测试，`kimi acp`，用 scratch 下的临时 AICROSS_HOME，没碰本机的 manifest：
   - `inventory.py detect --human` 列出 `acp:kimi-acp`：6 个模型，当前模型 `kimi-code/k3.1-pro`，约 10 秒。
-  - `dispatch.py smoke --all`：第一次低档失败，报「Unknown thinking value: low」，因为换成高速模型后它可选的思考档变了。修复后低档、高档都通过，应答模型与请求一致。
+  - `dispatch.py smoke --all`：第一次低档失败，报「Unknown thinking value: low」，因为换成高速模型后它可选的思考档变了。修复后低档、高档都通过。`kimi acp` 换模型后会回新的配置项，所以两档的真身都来自对方的报告，与请求一致。
   - `run --read-dir`：任务要求它读 `calc.py`、改写这个文件、新建 notes.txt 并运行脚本。结果：读到了文件并指出了 bug；Edit 与 Write 两次请求都被拒并列进「注意」；`calc.py` 未变，没有新文件。
   - 另用探针单独让它跑 `echo hi > made.txt`：它先申请 Bash 权限，被拒后没有执行。
   - `review --kind code`：按新格式作答，依据标了位置与「已核对」；独立性标「非独立：隔离不完整」。

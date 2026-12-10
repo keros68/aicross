@@ -45,6 +45,13 @@ class TestClient(unittest.TestCase):
     def test_legacy_model_field(self):
         got = acp_client.prompt_once(fake_cmd("--legacy-models"), self.cwd, "hi", 30, model="vendor/model-b")
         self.assertIn("model=vendor/model-b", got["answer"])
+        self.assertEqual(got["model"], "")  # set_model 不报告结果：不核对，不拿发出的值充数
+
+    def test_identity_comes_from_the_server_not_the_request(self):
+        got = acp_client.prompt_once(fake_cmd("--bare-set"), self.cwd, "hi", 30, model="vendor/model-b")
+        self.assertEqual(got["model"], "")
+        got = acp_client.prompt_once(fake_cmd("--stale-model"), self.cwd, "hi", 30, model="vendor/model-b")
+        self.assertEqual(got["model"], "vendor/model-a")
 
     def test_unknown_model_is_an_error_not_a_silent_default(self):
         got = acp_client.prompt_once(fake_cmd(), self.cwd, "hi", 30, model="model-z")
@@ -102,6 +109,15 @@ class TestDispatchChannel(unittest.TestCase):
         self.assertEqual(out["identity"], "vendor/model-a")
         self.assertEqual(out["usage"][0]["input_uncached"], 70)
         self.assertEqual(out["usage"][0]["cache_read"], 30)
+
+    def test_server_reporting_another_model_is_identity_mismatch(self):
+        with mock.patch.object(dispatch, "record_usage"):
+            out = dispatch.call(self.pick("--stale-model", model="vendor/model-b"), "hi", self.cwd, 30, "high", None)
+        self.assertEqual(out["status"], "identity_mismatch")
+        self.assertIn("vendor/model-a", out["error"])
+
+    def test_route_names_the_acp_program(self):
+        self.assertIn("经 acp:fake", dispatch.who(self.pick()))
 
     def test_empty_answer_is_not_ok(self):
         with mock.patch.object(dispatch, "record_usage"):
