@@ -857,6 +857,34 @@
   align-items: flex-start;
 }
 
+/* 派发代理：说明占一行，三选一与地址输入框在下一行 */
+.settings-row-proxy {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.settings-proxy-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.settings-row-proxy .segmented {
+  margin-left: 0;
+}
+
+.settings-row-proxy .path-input {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.settings-proxy-error {
+  margin: 0;
+  font-size: 12px;
+}
+
 .settings-row-text .path-input {
   margin-left: auto;
   width: 220px;

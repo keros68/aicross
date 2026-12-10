@@ -209,6 +209,25 @@ fn read_paths(host: &str, home: &Path, project: Option<&Path>) -> Vec<(String, P
                 push(&mut paths, "project", dir.join(".kimi-code").join("skills").join("ai-cross"));
                 push(&mut paths, "project", dir.join(".agents").join("skills").join("ai-cross"));
             }
+            // 用户在 config.toml 的 extra_skill_dirs 里加的目录 Kimi 也会读（如 Skills Manager 装到的
+            // ~/.config/agents/skills）；解析规则同 Kimi Code 2.9.0：`~/` 开头按家目录、绝对路径原样、
+            // 相对路径按项目目录。只扫描识别，不写入。
+            // 逐段 join，Windows 上输出不混用正反斜杠。
+            let join = |base: PathBuf, rest: &str| {
+                rest.split('/').filter(|part| !part.is_empty() && *part != ".").fold(base, |path, part| path.join(part))
+            };
+            for dir in kimi_extra_skill_dirs(home) {
+                let dir = dir.replace('\\', "/");
+                if dir == "~" || dir.starts_with("~/") {
+                    push(&mut paths, "global", join(home.to_path_buf(), &dir[1..]).join("ai-cross"));
+                } else if Path::new(&dir).is_absolute() {
+                    let (root, rest) = dir.split_once('/').unwrap_or((dir.as_str(), ""));
+                    let root = if root.is_empty() { PathBuf::from("/") } else { PathBuf::from(format!("{root}{}", std::path::MAIN_SEPARATOR)) };
+                    push(&mut paths, "global", join(root, rest).join("ai-cross"));
+                } else if let Some(project) = project {
+                    push(&mut paths, "project", join(project.to_path_buf(), &dir).join("ai-cross"));
+                }
+            }
         }
         other if crate::hosts::extra_host(other).is_some() => {
             push(&mut paths, "global", extra_skill_path(other, home));
@@ -227,6 +246,17 @@ fn read_paths(host: &str, home: &Path, project: Option<&Path>) -> Vec<(String, P
         }
     }
     paths
+}
+
+/// `~/.kimi-code/config.toml` 顶层的 `extra_skill_dirs`；读不到或不是字符串数组时为空。
+fn kimi_extra_skill_dirs(home: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(home.join(".kimi-code").join("config.toml")) else { return Vec::new() };
+    let Ok(value) = toml::from_str::<toml::Value>(&text) else { return Vec::new() };
+    value
+        .get("extra_skill_dirs")
+        .and_then(toml::Value::as_array)
+        .map(|dirs| dirs.iter().filter_map(toml::Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default()
 }
 
 /// 我们安装时写入的位置：claude 写 `.claude/skills/ai-cross`；codex、
@@ -1531,6 +1561,30 @@ mod tests {
         assert!(error.1.contains("由其他软件管理"), "{:?} ", error.1);
         assert_eq!(std::fs::read(target.join("SKILL.md")).unwrap(), before);
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn kimi_extra_skill_dirs_from_config_are_scanned() {
+        let home = std::env::temp_dir().join(format!("aicross-kimi-extra-{}", std::process::id()));
+        let project = home.join("proj");
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".kimi-code")).unwrap();
+        std::fs::write(
+            home.join(".kimi-code").join("config.toml"),
+            "extra_skill_dirs = [ \"~/.config/agents/skills\", \".claude/skills\" ]\n",
+        )
+        .unwrap();
+        let installed = home.join(".config").join("agents").join("skills").join("ai-cross");
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(installed.join("SKILL.md"), "---\nname: ai-cross\n---\n").unwrap();
+        let paths = read_paths("kimi", &home, Some(&project));
+        assert!(paths.contains(&("global".to_string(), installed.clone())), "{paths:?}");
+        let project_dir = project.join(".claude").join("skills").join("ai-cross");
+        assert!(paths.contains(&("project".to_string(), project_dir)), "{paths:?}");
+        let status = host_status("kimi", &home, None);
+        assert!(status.locations.iter().any(|location| location.path == installed.display().to_string()
+            && location.kind != KIND_NONE), "{:?}", status.locations.iter().map(|l| (&l.path, &l.kind)).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

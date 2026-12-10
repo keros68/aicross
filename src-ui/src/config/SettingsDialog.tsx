@@ -98,6 +98,10 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
   const invalid = patch === null;
   const advancedKeys = new Set(SETTINGS_SECTIONS.filter((section) => section.advanced).flatMap((section) => section.fields.map((field) => field.key as string)));
   const advancedChanges = patch === null ? 0 : Object.keys(patch).filter((key) => advancedKeys.has(key)).length;
+  // 只有收起的「上限与超时」里有不合法输入时才在按钮旁提示；常用组的错误就在字段下方
+  const advancedInvalid = load.state === 'ready' && SETTINGS_SECTIONS.some((section) => section.advanced
+    && section.fields.some((field) => field.kind === 'number'
+      && numberInputError(field, String(load.draft[field.key] ?? '')) !== ''));
 
   const save = async () => {
     if (patch === null || changes === 0 || settings === null) return;
@@ -157,7 +161,7 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
                 <Icon name={showAdvanced ? 'chevron-up' : 'chevron-down'} size={14} />
                 上限与超时
                 {advancedChanges > 0 && <span className="pill warn">已改 {advancedChanges} 项</span>}
-                {invalid && !showAdvanced && <span className="pill alert">有输入不合法</span>}
+                {advancedInvalid && !showAdvanced && <span className="pill alert">有输入不合法</span>}
               </button>
               {showAdvanced && SETTINGS_SECTIONS.filter((section) => section.advanced).map((section) => renderSection(section))}
               <p className="cfg-dim settings-path" title={load.view.path}>设置文件 {load.view.path}</p>
@@ -241,35 +245,37 @@ function SettingsRow({
     const raw = typeof draft[field.key] === 'string' ? String(draft[field.key]) : '';
     const error = mode === 'custom' ? proxyInputError(raw) : '';
     return (
-      <div className="settings-row settings-row-text">
+      <div className="settings-row settings-row-proxy">
         {label}
-        <div className="segmented" role="radiogroup" aria-label={field.label}>
-          {PROXY_MODES.map((choice) => (
-            <button
-              key={choice.mode}
-              type="button"
-              role="radio"
-              aria-checked={mode === choice.mode}
-              className={`segmented-item${mode === choice.mode ? ' selected' : ''}`}
+        <div className="settings-proxy-controls">
+          <div className="segmented" role="radiogroup" aria-label={field.label}>
+            {PROXY_MODES.map((choice) => (
+              <button
+                key={choice.mode}
+                type="button"
+                role="radio"
+                aria-checked={mode === choice.mode}
+                className={`segmented-item${mode === choice.mode ? ' selected' : ''}`}
+                disabled={disabled}
+                onClick={() => onChange(PROXY_MODE_KEY, choice.mode)}
+              >
+                {choice.label}
+              </button>
+            ))}
+          </div>
+          {mode === 'custom' && (
+            <input
+              className="path-input settings-text"
+              aria-label="代理地址"
+              aria-invalid={error !== ''}
+              placeholder="http://127.0.0.1:7891"
+              value={raw}
               disabled={disabled}
-              onClick={() => onChange(PROXY_MODE_KEY, choice.mode)}
-            >
-              {choice.label}
-            </button>
-          ))}
+              onChange={(event) => onChange(field.key, event.target.value)}
+            />
+          )}
         </div>
-        {mode === 'custom' && (
-          <input
-            className="path-input settings-text"
-            aria-label="代理地址"
-            aria-invalid={error !== ''}
-            placeholder="http://127.0.0.1:7891"
-            value={raw}
-            disabled={disabled}
-            onChange={(event) => onChange(field.key, event.target.value)}
-          />
-        )}
-        {error !== '' && <p className="cfg-error settings-field-error">{error}</p>}
+        {error !== '' && <p className="cfg-error settings-proxy-error">{error}</p>}
       </div>
     );
   }

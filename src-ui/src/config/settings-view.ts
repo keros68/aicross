@@ -105,8 +105,8 @@ export const SETTINGS_SECTIONS: ReadonlyArray<{ title: string; advanced?: boolea
       { kind: 'bool', key: 'redact', label: '派发内容脱敏', hint: '发送前把密钥、令牌等常见形态替换为占位符' },
       { kind: 'bool', key: 'writeProjectDispatch', label: '协作记录写进项目目录', hint: '不勾时只写 aicross 的数据目录' },
       { kind: 'text', key: 'validationCommand', label: '验证命令', hint: '可写执行位置跑完后在项目里运行的命令；留空不验证' },
-      { kind: 'bool', key: 'acpEnabled', label: 'ACP 续聊', hint: '开启后保存时联网安装适配器；装不上的派发回退一次性 CLI' },
       { kind: 'proxy', key: 'dispatchProxy', label: '派发代理', hint: '各家命令行联网用的代理；只作用于派发，不改系统设置。跟随系统代理仅支持 Windows' },
+      { kind: 'bool', key: 'acpEnabled', label: 'ACP 续聊', hint: '开启后保存时联网安装适配器；装不上的派发回退一次性 CLI' },
     ],
   },
   {
