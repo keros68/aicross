@@ -74,7 +74,7 @@
   font-size: 14px;
 }
 
-.cfg-banner .icon {
+.cfg-banner > .icon {
   color: var(--text-3);
 }
 
@@ -87,7 +87,7 @@
   border-color: var(--red);
 }
 
-.cfg-banner.alert .icon {
+.cfg-banner.alert > .icon {
   color: var(--red);
 }
 

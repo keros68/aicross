@@ -1,10 +1,10 @@
+import './styles/global.css';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { invoke } from './tauri';
 import { IS_MACOS } from './lib/os';
 import { followSystemTheme } from './lib/theme';
-import './styles/global.css';
 
 // macOS 由系统画窗口按钮与圆角，样式里按这个类名让位。
 if (IS_MACOS) document.documentElement.classList.add('is-macos');
