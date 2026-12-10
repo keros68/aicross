@@ -362,7 +362,7 @@ export function ModesPage({
           </div>
         )}
         {(notes.length > 0 || unverified.length > 0) && (
-          <div className="cfg-banner">
+          <div className="cfg-banner info">
             <Icon name="sparkles" />
             <div className="cfg-banner-text">
               {notes.map((note, index) => <div key={index}>{note}</div>)}

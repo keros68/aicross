@@ -7,7 +7,7 @@
 .cfg-empty {
   padding: 24px;
   border: 1px solid var(--border);
-  border-radius: 16px;
+  border-radius: var(--radius-lg);
   background: var(--bg-panel);
   font-size: 15px;
   color: var(--text-2);
@@ -66,16 +66,16 @@
   align-items: center;
   gap: 10px;
   margin-bottom: 12px;
-  padding: 10px 16px;
-  border: 1px solid var(--border);
-  border-radius: 16px;
-  background: var(--bg-panel);
-  color: var(--text-2);
+  padding: 8px 8px 8px 14px;
+  border: 1px solid color-mix(in srgb, var(--warn) 28%, transparent);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--warn) 8%, var(--bg-panel));
+  color: var(--text-1);
   font-size: 14px;
 }
 
 .cfg-banner > .icon {
-  color: var(--text-3);
+  color: var(--warn);
 }
 
 .cfg-banner-text {
@@ -83,8 +83,20 @@
   min-width: 0;
 }
 
+/* 说明类（推荐结果、空态）用中性底，与提醒区分。 */
+.cfg-banner.info,
+.cfg-banner.empty-banner {
+  border-color: var(--border);
+  background: var(--bg-panel);
+}
+
+.cfg-banner.info > .icon {
+  color: var(--text-3);
+}
+
 .cfg-banner.alert {
-  border-color: var(--red);
+  border-color: color-mix(in srgb, var(--red) 30%, transparent);
+  background: color-mix(in srgb, var(--red) 7%, var(--bg-panel));
 }
 
 .cfg-banner.alert > .icon {
@@ -290,7 +302,7 @@
   width: 360px;
   max-width: calc(100vw - 48px);
   border: 1px solid var(--border);
-  border-radius: 16px;
+  border-radius: var(--radius-lg);
   background: var(--bg-panel);
   box-shadow: 0 16px 40px var(--shadow);
   overflow: hidden;
@@ -495,7 +507,7 @@
   border-left: none;
   border-right: none;
   border-bottom: none;
-  border-radius: 16px;
+  border-radius: var(--radius-lg);
   background: transparent;
   color: inherit;
   font: inherit;
@@ -503,7 +515,7 @@
 }
 
 .card-row.card-toggle[aria-expanded="true"] {
-  border-radius: 16px 16px 0 0;
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
 }
 
 .card-row.card-toggle:hover {
@@ -1058,7 +1070,7 @@
   min-height: 60px;
   padding: 10px 8px 10px 20px;
   border: none;
-  border-radius: 16px 0 0 16px;
+  border-radius: var(--radius-lg) 0 0 var(--radius-lg);
   background: transparent;
   color: inherit;
   font: inherit;
@@ -1192,7 +1204,7 @@ button.card-toggle-inner:hover {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  max-width: 1080px;
+  max-width: calc(var(--page-max) + 48px);
   width: 100%;
   margin: 0 auto;
 }
