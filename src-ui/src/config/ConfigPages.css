@@ -1254,7 +1254,7 @@ button.card-toggle-inner:hover {
 }
 
 /* 纵向 flex 里左右 auto 外边距会让子项按内容收窄，这里铺满。 */
-.start-body > * {
+.start-body > :not(.dialog-backdrop) {
   width: 100%;
 }
 

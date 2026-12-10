@@ -569,7 +569,7 @@ html.is-macos .topbar {
 }
 
 /* 常规页正文的各块限宽居中。 */
-.page-body > * {
+.page-body > :not(.dialog-backdrop) {
     max-width: var(--page-max);
     margin-left: auto;
     margin-right: auto;

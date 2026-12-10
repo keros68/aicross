@@ -41,7 +41,10 @@ export function Home({ active, list, refreshKey, onRefreshDone, onOpenRun }: Pro
   }, [active, refreshKey, onRefreshDone, reload]);
 
   const items = runs ?? [];
-  const shown = filterRuns(items, filter);
+  // 所选那一类条数降到 0 时数字条那格不再可点，这里退回全部，免得列表空着取消不了。
+  const overview = runsOverview(items);
+  const shownFilter = overview.some((cell) => cell.filter === filter) ? filter : 'all';
+  const shown = filterRuns(items, shownFilter);
 
   return (
     <div className="page">
@@ -56,8 +59,8 @@ export function Home({ active, list, refreshKey, onRefreshDone, onOpenRun }: Pro
         ) : (
           <>
             <StatCards
-              items={runsOverview(items)}
-              activeFilter={filter === 'all' ? null : filter}
+              items={overview}
+              activeFilter={shownFilter === 'all' ? null : shownFilter}
               onFilter={(next) => setFilter(next === 'done' || next === 'failed' ? next : 'all')}
             />
             <section className="card home-card">
