@@ -48,8 +48,8 @@ input:is([type='text'], [type='search'], [type='number'], [type='email'], [type=
 }
 
 /* ─── 配色：跟随系统（src/lib/theme.ts 设 data-theme）。所有页面只从这里取色。
-   fix-51-r1 改为 magpie 观感：浅灰底、白色大圆角卡片、灰色圆角控件；语义色两个：
-   --accent 绿色只给主按钮；--active-* 蓝色只给当前生效的一项（默认模式）。 ─── */
+   浅灰底、白色圆角卡片、灰色圆角控件；主色只有蓝色一种：--accent 给主按钮与开关，
+   --active-* 给当前生效的一项（默认模式、选中的筛选）。 ─── */
 [data-theme="dark"] {
     color-scheme: dark;
     --bg-app: #161618;
@@ -67,8 +67,8 @@ input:is([type='text'], [type='search'], [type='number'], [type='email'], [type=
     --text-2: #b4b4ba;
     --text-3: #8e8e96;
 
-    --accent: #2fbf74;
-    --accent-hover: #3ccd81;
+    --accent: #3574d6;
+    --accent-hover: #3f7fe0;
     --on-accent: #ffffff;
     --red: #f07a7a;
     /* 提醒色（TASK-58）：旧于内置等，非错误。 */
@@ -113,8 +113,8 @@ input:is([type='text'], [type='search'], [type='number'], [type='email'], [type=
     --text-2: #55555c;
     --text-3: #6e6e76;
 
-    --accent: #22a565;
-    --accent-hover: #1d9258;
+    --accent: #2f6fdb;
+    --accent-hover: #285fc0;
     --on-accent: #ffffff;
     --red: #c42b1c;
     --warn: #9a6a00;
