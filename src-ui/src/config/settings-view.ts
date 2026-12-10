@@ -92,7 +92,7 @@ export function proxyInputError(raw: string): string {
   const text = raw.trim();
   if (text === '') return '请填写代理地址';
   const withScheme = text.includes('://') ? text : `http://${text}`;
-  const match = /^(https?|socks5h?):\/\/([^\s:/]+):(\d{1,5})\/?$/i.exec(withScheme);
+  const match = /^(https?|socks5h?):\/\/(\[[0-9a-f:.]+\]|[^\s:/[\]]+):(\d{1,5})\/?$/i.exec(withScheme);
   if (!match || Number(match[3]) < 1 || Number(match[3]) > 65535) return '格式如 http://127.0.0.1:7891';
   return '';
 }

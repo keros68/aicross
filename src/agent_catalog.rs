@@ -115,7 +115,8 @@ fn parse_registry(texts: &[&str]) -> Vec<SupportedAgent> {
         let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(text) else { continue };
         for item in items {
             let Ok(item) = serde_json::from_value::<RegistryItem>(item) else { continue };
-            let valid_id = !item.id.is_empty()
+            // 首字符必须是字母或数字：`.`、`..` 会让探测目录跑出 acp-probe/
+            let valid_id = item.id.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
                 && item.id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-');
             if !valid_id || item.find.is_empty() || item.find.iter().any(|name| name.trim().is_empty()) {
                 continue;
@@ -639,7 +640,7 @@ mod tests {
     fn task95_registry_merges_user_over_builtin_and_skips_builtin_ids() {
         let builtin = r#"[{"id":"qwen","name":"Qwen Code","find":["qwen"],"args":["--acp"],"vendor":"Alibaba"},
                           {"id":"codebuddy","find":["codebuddy"],"args":["--acp"]}]"#;
-        let user = r#"[{"id":"qwen","find":["my-qwen"],"args":["acp"]},{"id":"Bad Id","find":["x"]},
+        let user = r#"[{"id":"qwen","find":["my-qwen"],"args":["acp"]},{"id":"Bad Id","find":["x"]},{"id":"..","find":["x"]},
                        {"id":"mine","find":["mine"]}, {"id":"empty","find":[]}]"#;
         let agents = parse_registry(&[builtin, user]);
         let ids: Vec<&str> = agents.iter().map(|agent| agent.id).collect();

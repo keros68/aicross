@@ -221,30 +221,40 @@ def dispatch_proxy_setting():
         return value.lower()
     if "://" not in value:
         value = "http://" + value
-    m = re.match(r"^(https?|socks5h?)://([^\s:/]+):(\d{1,5})/?$", value, re.I)
+    m = re.match(r"^(https?|socks5h?)://(\[[0-9a-f:.]+\]|[^\s:/\[\]]+):(\d{1,5})/?$", value, re.I)
     return value.rstrip("/") if m and 0 < int(m.group(3)) < 65536 else ""
 
 
+UNKNOWN = object()  # 系统代理判断不了（PAC、只有 socks、读不了）：环境变量不动
+
+
 def _system_proxy():
-    """Windows 系统代理：开着且读得出 http 代理时返回地址；其他系统返回 None。"""
+    """Windows 系统代理：开着时返回地址，关着且没有自动配置脚本时返回 None，其余返回 UNKNOWN。"""
     if os.name != "nt":
-        return None
+        return UNKNOWN
     import winreg
+
+    def read(handle, name):
+        try:
+            return winreg.QueryValueEx(handle, name)[0]
+        except OSError:
+            return None
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
                             r"Software\Microsoft\Windows\CurrentVersion\Internet Settings") as handle:
-            enabled = winreg.QueryValueEx(handle, "ProxyEnable")[0]
-            server = winreg.QueryValueEx(handle, "ProxyServer")[0]
+            enabled, server, pac = read(handle, "ProxyEnable"), read(handle, "ProxyServer"), read(handle, "AutoConfigURL")
     except OSError:
-        return None
-    if not enabled or not isinstance(server, str) or not server.strip():
-        return None
+        return UNKNOWN
+    if not enabled:
+        return UNKNOWN if isinstance(pac, str) and pac.strip() else None
+    if not isinstance(server, str) or not server.strip():
+        return UNKNOWN
     if "=" in server:
         parts = dict(p.split("=", 1) for p in server.split(";") if "=" in p)
         parts = {k.strip().lower(): v.strip() for k, v in parts.items()}
         server = parts.get("https") or parts.get("http")
         if not server:
-            return None  # 只有 socks
+            return UNKNOWN  # 只有 socks
     server = server.strip()
     return server if "://" in server else "http://" + server
 
@@ -257,8 +267,8 @@ def apply_dispatch_proxy(env, setting=None, system=_system_proxy):
     key = str.upper if os.name == "nt" else str
     names = DISPATCH_PROXY_VARS[:3] if os.name == "nt" else DISPATCH_PROXY_VARS
     address = system() if setting == "system" else setting
-    if setting == "system" and address is None and os.name != "nt":
-        return False  # 只有 Windows 读得到系统代理：其他系统保持环境变量不变
+    if address is UNKNOWN:
+        return False
     for name in names:
         env.pop(key(name), None)
         if address and name.upper() != "ALL_PROXY":

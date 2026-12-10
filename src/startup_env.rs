@@ -109,13 +109,23 @@ fn undo_sandbox_proxy() {
 /// 派发代理会改动的变量（Windows 不分大小写，大小写两套在 Windows 上是同一个变量）。
 const DISPATCH_PROXY_VARS: [&str; 6] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"];
 
-/// 「跟随系统代理」时系统代理的状态：开着时是代理地址，关着或读不出 http 代理时为 None。
+/// Windows 系统代理的状态。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SystemProxy {
+    /// 手动代理开着，读得出 http 代理。
+    On(String),
+    /// 手动代理关着，也没有自动配置脚本：直连。
+    Off,
+    /// 用了自动配置脚本（PAC），或手动代理只配了 socks、或读不了：判断不了，环境变量不动。
+    Unknown,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum DispatchProxy {
     /// 跟随环境变量（默认）：不改。
     Env,
-    /// 跟随系统代理；参数是读到的代理地址，None 表示没开或读不出。
-    System(Option<String>),
+    /// 跟随系统代理。
+    System(SystemProxy),
     /// 指定地址。
     Fixed(String),
 }
@@ -131,9 +141,15 @@ pub(crate) fn normalize_dispatch_proxy(value: &str) -> Result<String, String> {
         .iter()
         .any(|scheme| with_scheme.to_ascii_lowercase().starts_with(scheme));
     let rest = with_scheme.split_once("://").map(|(_, rest)| rest.trim_end_matches('/')).unwrap_or("");
-    let port_ok = rest
-        .rsplit_once(':')
-        .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port > 0));
+    // 主机里有冒号的只认方括号写法的 IPv6（与面板、skill 的校验一致）
+    let port_ok = rest.rsplit_once(':').is_some_and(|(host, port)| {
+        let host_ok = if host.contains(':') {
+            host.starts_with('[') && host.ends_with(']') && host.len() > 2
+        } else {
+            !host.is_empty() && !host.contains(['[', ']'])
+        };
+        host_ok && port.parse::<u16>().is_ok_and(|port| port > 0)
+    });
     if !scheme_ok || !port_ok || rest.contains(char::is_whitespace) {
         return Err("dispatchProxy 只认空串、system，或「主机:端口」形式的代理地址（如 http://127.0.0.1:7891）".into());
     }
@@ -166,12 +182,12 @@ fn parse_proxy_server(value: &str) -> Option<String> {
 fn dispatch_proxy_plan(mode: &DispatchProxy) -> Vec<(&'static str, Option<String>)> {
     let names: &[&'static str] = if cfg!(windows) { &DISPATCH_PROXY_VARS[..3] } else { &DISPATCH_PROXY_VARS };
     match mode {
-        DispatchProxy::Env => Vec::new(),
-        DispatchProxy::System(None) => names.iter().map(|name| (*name, None)).collect(),
-        DispatchProxy::System(Some(address)) | DispatchProxy::Fixed(address) => names
+        DispatchProxy::Env | DispatchProxy::System(SystemProxy::Unknown) => Vec::new(),
+        DispatchProxy::System(SystemProxy::Off) => names.iter().map(|name| (*name, None)).collect(),
+        // ALL_PROXY 去掉：留着的话，部分工具会改走旧代理
+        DispatchProxy::System(SystemProxy::On(address)) | DispatchProxy::Fixed(address) => names
             .iter()
-            .filter(|name| !name.eq_ignore_ascii_case("ALL_PROXY"))
-            .map(|name| (*name, Some(address.clone())))
+            .map(|name| (*name, (!name.eq_ignore_ascii_case("ALL_PROXY")).then(|| address.clone())))
             .collect(),
     }
 }
@@ -190,8 +206,8 @@ pub(crate) fn follows_env() -> bool {
 }
 
 /// 按派发代理设置改本进程的代理变量；它拉起的子进程都继承。设置无效时按「跟随环境变量」。
-/// 窗口进程保存设置时会在多线程下调用：只改代理这几个变量，各家子进程在拉起时才读环境，
-/// Windows 上 set_var 是进程级原子操作；类 Unix 上设置在窗口重启或下次派发时生效更稳妥。
+/// 上限：窗口进程保存设置时在多线程下逐个改变量，恰在这几微秒里拉起的子进程可能拿到新旧
+/// 混合的代理（只影响那一次，下一次拉起即一致）；要彻底消除需给所有子进程启动加同一把锁。
 pub(crate) fn apply_dispatch_proxy(setting: &str) {
     let mode = match normalize_dispatch_proxy(setting).unwrap_or_default().as_str() {
         "" => DispatchProxy::Env,
@@ -207,9 +223,6 @@ pub(crate) fn apply_dispatch_proxy(setting: &str) {
             }
         }
     }
-    if mode == DispatchProxy::System(None) && !cfg!(windows) {
-        return; // 只有 Windows 读得到系统代理；其他系统保持环境变量不变
-    }
     for (name, value) in dispatch_proxy_plan(&mode) {
         match value {
             Some(value) => std::env::set_var(name, value),
@@ -218,17 +231,27 @@ pub(crate) fn apply_dispatch_proxy(setting: &str) {
     }
 }
 
-/// Windows 系统代理：开着且读得出 http 代理时返回地址。
-fn system_proxy() -> Option<String> {
+/// Windows 系统代理的状态；其他系统读不了，按 Unknown（环境变量不动）。
+fn system_proxy() -> SystemProxy {
     #[cfg(target_os = "windows")]
     {
-        let (enabled, server) = win::system_proxy();
-        enabled.then(|| server.as_deref().and_then(parse_proxy_server)).flatten()
+        let (enabled, server, auto_config) = win::system_proxy();
+        system_proxy_state(enabled, server.as_deref(), auto_config.as_deref())
     }
     #[cfg(not(target_os = "windows"))]
     {
-        None
+        SystemProxy::Unknown
     }
+}
+
+fn system_proxy_state(enabled: bool, server: Option<&str>, auto_config: Option<&str>) -> SystemProxy {
+    if enabled {
+        return server.and_then(parse_proxy_server).map_or(SystemProxy::Unknown, SystemProxy::On);
+    }
+    if auto_config.is_some_and(|url| !url.trim().is_empty()) {
+        return SystemProxy::Unknown;
+    }
+    SystemProxy::Off
 }
 
 /// claude 盲审带 `--restricted` 时不读用户设置文件：从 `~/.claude/settings.json` 的 `env`
@@ -314,8 +337,8 @@ mod win {
 
     const INTERNET_SETTINGS: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
 
-    /// 当前用户的系统代理：是否开启、ProxyServer 原值。
-    pub(super) fn system_proxy() -> (bool, Option<String>) {
+    /// 当前用户的系统代理：是否开启、ProxyServer 原值、自动配置脚本地址。
+    pub(super) fn system_proxy() -> (bool, Option<String>, Option<String>) {
         let mut enabled: u32 = 0;
         let mut bytes = std::mem::size_of::<u32>() as u32;
         let status = unsafe {
@@ -330,7 +353,11 @@ mod win {
             )
         };
         let enabled = status.is_ok() && enabled != 0;
-        (enabled, read_value(HKEY_CURRENT_USER, INTERNET_SETTINGS, w!("ProxyServer")))
+        (
+            enabled,
+            read_value(HKEY_CURRENT_USER, INTERNET_SETTINGS, w!("ProxyServer")),
+            read_value(HKEY_CURRENT_USER, INTERNET_SETTINGS, w!("AutoConfigURL")),
+        )
     }
 
     /// 注册表里系统与用户两级 Path 是新开命令行看到的 PATH。把其中存在、
@@ -437,7 +464,7 @@ mod unix {
 mod tests {
     use super::{
         append_missing, dispatch_proxy_plan, network_env_from_claude_settings, normalize_dispatch_proxy,
-        parse_proxy_server, sandbox_proxy_fixes, DispatchProxy,
+        parse_proxy_server, sandbox_proxy_fixes, system_proxy_state, DispatchProxy, SystemProxy,
     };
 
     #[test]
@@ -446,7 +473,8 @@ mod tests {
         assert_eq!(normalize_dispatch_proxy("System").unwrap(), "system");
         assert_eq!(normalize_dispatch_proxy("127.0.0.1:7891").unwrap(), "http://127.0.0.1:7891");
         assert_eq!(normalize_dispatch_proxy("socks5://localhost:1080/").unwrap(), "socks5://localhost:1080");
-        for bad in ["7891", "ftp://h:1", "http://h", "http://h:99999", "http://h :1"] {
+        assert_eq!(normalize_dispatch_proxy("http://[::1]:7891").unwrap(), "http://[::1]:7891");
+        for bad in ["7891", "ftp://h:1", "http://h", "http://h:99999", "http://h :1", "http://::1:7891"] {
             assert!(normalize_dispatch_proxy(bad).is_err(), "{bad}");
         }
     }
@@ -466,10 +494,17 @@ mod tests {
     fn task96_plans_for_each_mode() {
         assert!(dispatch_proxy_plan(&DispatchProxy::Env).is_empty());
         let fixed = dispatch_proxy_plan(&DispatchProxy::Fixed("http://127.0.0.1:7891".into()));
-        assert!(fixed.iter().all(|(name, value)| !name.eq_ignore_ascii_case("ALL_PROXY")
-            && value.as_deref() == Some("http://127.0.0.1:7891")));
+        for (name, value) in &fixed {
+            let want = (!name.eq_ignore_ascii_case("ALL_PROXY")).then_some("http://127.0.0.1:7891");
+            assert_eq!(value.as_deref(), want, "{name}");
+        }
         assert!(fixed.iter().any(|(name, _)| *name == "HTTPS_PROXY"));
-        let off = dispatch_proxy_plan(&DispatchProxy::System(None));
+        assert!(dispatch_proxy_plan(&DispatchProxy::System(SystemProxy::Unknown)).is_empty());
+        assert_eq!(system_proxy_state(false, None, Some("http://pac/x.pac")), SystemProxy::Unknown);
+        assert_eq!(system_proxy_state(true, Some("socks=h:1"), None), SystemProxy::Unknown);
+        assert_eq!(system_proxy_state(false, Some("h:1"), None), SystemProxy::Off);
+        assert_eq!(system_proxy_state(true, Some("h:1"), None), SystemProxy::On("http://h:1".into()));
+        let off = dispatch_proxy_plan(&DispatchProxy::System(SystemProxy::Off));
         assert!(off.iter().all(|(_, value)| value.is_none()));
         assert!(off.iter().any(|(name, _)| *name == "ALL_PROXY"));
     }

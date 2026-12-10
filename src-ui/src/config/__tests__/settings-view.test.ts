@@ -212,6 +212,8 @@ describe('派发代理（TASK-96）', () => {
     expect(settingsPatch(draft, base)).toBeNull();
     expect(proxyInputError('')).not.toBe('');
     expect(proxyInputError('socks5://127.0.0.1:1080')).toBe('');
+    expect(proxyInputError('http://[::1]:7891')).toBe('');
+    expect(proxyInputError('http://::1:7891')).not.toBe('');
     expect(proxyModeOf(undefined)).toBe('env');
   });
 });

@@ -5,14 +5,14 @@
 - 「跟随系统代理」只在 Windows 上做了；macOS、Linux 上选它不改环境变量。
 - 真机测试中，「跟随系统代理」只测了开着的情况（本机系统代理就是 7890）。系统代理关着时，子进程会去掉代理变量走直连；这一条只有单元测试，没有改本机系统设置去实测。
 - 「claude 盲审带上 settings.json 里的代理」只有单元测试。本机 `~/.claude/settings.json` 里没有代理项，真机上没有可带的东西。
-- `cargo test`：850 项通过，1 项失败（`reset_acp_fallback_builds_full_context_invocation_without_resume_flags`）。失败原因是本机 kimi 由 `.cmd` 启动，改动前就存在。
+- `cargo test`：846 项通过，1 项失败（`reset_acp_fallback_builds_full_context_invocation_without_resume_flags`）。失败原因是本机 kimi 由 `.cmd` 启动，改动前就存在。
 - 只在 Windows 上编译和测试。
 
 ## 改了什么
 
 1. `src/startup_env.rs`
    - 新增 `dispatchProxy` 的规范化与校验：空串、`system`，或代理地址；只写「主机:端口」时补 `http://`，认 http、https、socks5。
-   - 读取 Windows 系统代理（`ProxyEnable`、`ProxyServer`；`ProxyServer` 有分协议写法时，优先 https、其次 http，只有 socks 时按没开处理）。
+   - 读取 Windows 系统代理（`ProxyEnable`、`ProxyServer`；`ProxyServer` 有分协议写法时，优先 https、其次 http；只有 socks 或用了自动配置脚本时判断不了，环境变量不动）。
    - 按三种取值改本进程的代理变量。启动时在 TASK-94 的注入清理之后先记下原值；以后每次切换都先还原原值再改。
    - `claude_settings_network_env` 只从 claude 设置里取 6 个网络变量（大小写都认），跳过 agy 生成的临时证书，并且只在「跟随环境变量」时取。
 2. `src/engine/mod.rs`：`EngineSettings` 加 `dispatch_proxy`，供界面读写。
@@ -37,3 +37,21 @@
 
 - 不改系统代理，也不改用户的环境变量。
 - macOS 的系统代理读取。
+
+## 交叉审查后的修正
+
+codex（gpt-6.2-sol）静态审查 `b85152d`、`7b46630` 两个提交，报了 8 条「会出错」。逐条对照代码核实后，修了 7 条：
+
+1. **ACP 登记 agent 的权限与真身核对改为启动时定下**（`AcpClient.registry`），会话进行中刷新登记表不再放宽权限。
+2. **真身核对**：两边都带 provider 前缀时比较完整 ID。
+3. **分组的模型选项**：展开到组内，探测与设模型都改用 `option_entries`。
+4. **登记 id**：首字符必须是字母或数字，`.`、`..` 不再能让探测目录跑出 `acp-probe/`。
+5. **代理地址校验**：引擎、面板、skill 三处一致；主机带冒号时只认方括号写法的 IPv6。
+6. **`ALL_PROXY` 处理统一**：「指定地址」与系统代理开着时，两边都去掉 `ALL_PROXY`。
+7. **「跟随系统代理」识别自动配置脚本（PAC）**：手动代理关着但有 PAC，或者手动代理只配了 socks 时，判断不了，环境变量不动，不再清掉代理走直连。
+
+未改的 1 条：窗口里保存设置的同时恰好有子进程启动，可能拿到新旧混合的代理。窗口只有几微秒，只影响那一次，已在 `apply_dispatch_proxy` 旁注明上限与升级条件。
+
+另外删掉了 `tests/test_acp.py` 里重复的一份 `TestDispatchProxy`。
+
+修正后：`cargo test` 846 项通过，仍是那 1 项 kimi 环境失败；Python `OK (skipped=1)`；前端 285 项通过，构建成功。

@@ -153,6 +153,8 @@ struct AcpClient {
     /// 本轮是 interactive 会话（宿主对话里派发的单线会话）时为
     /// `Some(dispatch_key)`：非读非写的权限请求走授权询问路径。
     interactive: Option<String>,
+    /// 启动时是否来自 ACP 登记表。在启动时定下：运行中刷新登记表不改变已起会话的权限与真身核对。
+    registry: bool,
 }
 
 #[derive(Default)]
@@ -361,6 +363,7 @@ fn start_agent(
         let mut command = vec![script];
         command.extend(args);
         let mut client = start_client(&python, &command, cwd, timeout)?;
+        client.registry = crate::agent_catalog::is_acp_registry(&normalized);
         client.agent = normalized;
         return Ok(client);
     }
@@ -395,6 +398,7 @@ fn start_agent(
         ),
     };
     let mut client = start_client(&program, &args, cwd, timeout)?;
+    client.registry = crate::agent_catalog::is_acp_registry(&normalized);
     client.agent = normalized;
     Ok(client)
 }
@@ -421,6 +425,7 @@ fn start_client(
         cwd: normalize_cwd(&cwd.to_string_lossy()),
         agent: String::new(),
         interactive: None,
+        registry: false,
     };
     let mut initialize_text = String::new();
     let mut initialize_raw = String::new();
@@ -566,7 +571,7 @@ impl AcpClient {
         let usage_node = response.pointer("/result/usage");
         let usage = parse_usage(usage_node);
         // ACP 登记的 agent：真身只认对方会话报告的当前模型，与请求不符判真身不符
-        let identity = if crate::agent_catalog::is_acp_registry(&self.agent) {
+        let identity = if self.registry {
             let reported = self.sessions.get(&session_id).map(|state| state.reported_model.clone()).unwrap_or_default();
             if !reported.is_empty() && !model.is_empty() && !same_model_id(&reported, model) {
                 return Err(AcpError::new(
@@ -986,7 +991,7 @@ impl AcpClient {
         let allow = if is_read_request(message) {
             true
         } else if writable && !blind {
-            if self.agent == "agy" || crate::agent_catalog::is_acp_registry(&self.agent) {
+            if self.agent == "agy" || self.registry {
                 is_edit_request(message)
             } else {
                 true
@@ -1138,10 +1143,33 @@ fn current_model_of(options: &[Value]) -> String {
         .to_string()
 }
 
-/// `kimi-code/k3.1-pro` 与 `k3.1-pro` 视为同一个：去掉 provider 前缀、不分大小写。
+/// `kimi-code/k3.1-pro` 与 `k3.1-pro` 视为同一个（只有一边带 provider 前缀时比较末段）；
+/// 两边都带前缀时比较完整 ID，`a/x` 与 `b/x` 不算同一个。不分大小写。
 fn same_model_id(left: &str, right: &str) -> bool {
-    let tail = |value: &str| value.trim().rsplit('/').next().unwrap_or("").to_ascii_lowercase();
-    tail(left) == tail(right)
+    let (left, right) = (left.trim().to_ascii_lowercase(), right.trim().to_ascii_lowercase());
+    if left.contains('/') && right.contains('/') {
+        return left == right;
+    }
+    let tail = |value: &str| value.rsplit('/').next().unwrap_or("").to_string();
+    tail(&left) == tail(&right)
+}
+
+/// 选项列表里的（取值，显示名）；分组写法（组内再有 `options`）展开到组内。
+fn option_entries(option: &Value) -> Vec<(String, String)> {
+    fn walk(values: &[Value], out: &mut Vec<(String, String)>) {
+        for value in values {
+            if let Some(id) = value.get("value").and_then(Value::as_str) {
+                out.push((id.to_string(), value.get("name").and_then(Value::as_str).unwrap_or("").to_string()));
+            } else if let Some(group) = value.get("options").and_then(Value::as_array) {
+                walk(group, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(values) = option.get("options").and_then(Value::as_array) {
+        walk(values, &mut out);
+    }
+    out
 }
 
 /// 探测 ACP 登记的 agent：开一个空会话读模型清单（值与显示名）和当前模型，不发提示词。
@@ -1166,17 +1194,7 @@ pub(crate) fn probe_models(agent: &str) -> Result<(Vec<(String, String)>, Option
             option.get("category").and_then(Value::as_str) == Some("model")
                 || option.get("id").and_then(Value::as_str) == Some("model")
         })
-        .and_then(|option| option.get("options").and_then(Value::as_array))
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(|value| {
-                    let id = value.get("value").and_then(Value::as_str)?;
-                    let name = value.get("name").and_then(Value::as_str).unwrap_or("");
-                    Some((id.to_string(), name.to_string()))
-                })
-                .collect()
-        })
+        .map(option_entries)
         .unwrap_or_default();
     let mut current = Some(current_model_of(&options)).filter(|value| !value.is_empty());
     if models.is_empty() {
@@ -1219,16 +1237,7 @@ fn auth_or(error: AcpError) -> AcpError {
 }
 
 fn option_values(option: &Value) -> Vec<String> {
-    option
-        .get("options")
-        .and_then(Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(|value| value.get("value").and_then(Value::as_str).map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+    option_entries(option).into_iter().map(|(id, _)| id).collect()
 }
 
 /// 写文件类请求：interactive 会话按只读对待，这类请求直接拒。kind 缺失（kimi）时按 title 认。
@@ -2028,6 +2037,7 @@ mod tests {
         let Some(mut client) = fake_client() else { return };
         let registered = crate::agent_catalog::reload_registry().first().expect("内置登记表非空").id;
         client.agent = registered.to_string();
+        client.registry = true;
         assert!(supports(registered, false));
         assert!(!supports("no-such-agent", false));
         let deadline = || Instant::now() + Duration::from_secs(5);
@@ -2052,14 +2062,19 @@ mod tests {
         let deadline = || Instant::now() + Duration::from_secs(5);
         let Some(mut client) = fake_client_with(&["--report-model=fake-model"]) else { return };
         client.agent = registered.to_string();
+        client.registry = true;
         let ok = client.prompt("fake-model", None, "read", &cwd, deadline(), "高", false, true, "").unwrap();
         assert_eq!(ok.channel.identity, "fake-model");
         let Some(mut client) = fake_client_with(&["--report-model=other-model"]) else { return };
         client.agent = registered.to_string();
+        client.registry = true;
         let error = client.prompt("fake-model", None, "read", &cwd, deadline(), "高", false, true, "").unwrap_err();
         assert_eq!(error.kind, AcpErrorKind::IdentityMismatch);
         assert!(same_model_id("kimi-code/k3.1-pro", "K3.1-PRO"));
         assert!(!same_model_id("kimi-code/k3.1-pro", "k3"));
+        assert!(!same_model_id("provider-a/model-x", "provider-b/model-x"));
+        let grouped = json!({"options":[{"group":"a","name":"A","options":[{"value":"a/x","name":"X"}]},{"value":"y"}]});
+        assert_eq!(option_values(&grouped), vec!["a/x".to_string(), "y".to_string()]);
     }
     #[test]
     fn edit_requests_are_recognised_by_kind_or_by_kimi_title() {
