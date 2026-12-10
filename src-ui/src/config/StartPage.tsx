@@ -46,8 +46,6 @@ type Busy = 'detect' | 'setup' | 'upgrade' | 'cli' | 'mode' | null;
 export function StartPage({
   active,
   host,
-  hosts,
-  onSelectHost,
   refreshKey,
   onRefreshDone,
   onDetected,
@@ -59,8 +57,6 @@ export function StartPage({
 }: {
   active: boolean;
   host: HostEntry | null;
-  hosts: HostEntry[] | null;
-  onSelectHost: (id: string) => void;
   refreshKey: number;
   onRefreshDone: (key: number, ok: boolean) => void;
   /** 探测完成后通知外壳重读主 agent 列表。 */
@@ -388,25 +384,6 @@ export function StartPage({
               </button>
             )}
           </div>
-          {detected && hosts !== null && hosts.length > 1 && (
-            <div className="card-row start-host-row">
-              <span className="start-label">主 agent</span>
-              <div className="segmented start-hosts">
-                {hosts.map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className={`segmented-item${item.id === hostId ? ' selected' : ''}`}
-                    aria-pressed={item.id === hostId}
-                    disabled={busy !== null}
-                    onClick={() => onSelectHost(item.id)}
-                  >
-                    {item.name}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
           {detected && hostId !== '' && (
             <div className="card-row start-status-row">
               {skill !== null && (

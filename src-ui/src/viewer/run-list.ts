@@ -44,8 +44,8 @@ export function runsOverview(runs: Pick<RunListItem, 'status'>[]): StatItem[] {
   const running = runs.filter((run) => run.status === 'running').length;
   return [
     { label: '最近记录', value: String(runs.length), alert: false },
-    { label: '已完成', value: String(done), alert: false },
-    { label: '失败', value: String(failed), alert: failed > 0 },
+    { label: '已完成', value: String(done), alert: false, ...(done > 0 ? { filter: 'done' as const } : {}) },
+    { label: '失败', value: String(failed), alert: failed > 0, ...(failed > 0 ? { filter: 'failed' as const } : {}) },
     { label: '进行中', value: String(running), alert: false },
   ];
 }
@@ -53,13 +53,7 @@ export function runsOverview(runs: Pick<RunListItem, 'status'>[]): StatItem[] {
 
 export type RunFilter = 'all' | 'done' | 'failed';
 
-export const RUN_FILTERS: ReadonlyArray<{ id: RunFilter; label: string }> = [
-  { id: 'all', label: '全部' },
-  { id: 'done', label: '已完成' },
-  { id: 'failed', label: '失败' },
-];
-
-/** 表格上方分段切换的前端筛选；「失败」含已拒绝。 */
+/** 数字条「已完成」「失败」两格点选的前端筛选；「失败」含已拒绝。 */
 export function filterRuns<T extends Pick<RunListItem, 'status'>>(runs: T[], filter: RunFilter): T[] {
   if (filter === 'done') return runs.filter((run) => run.status === 'done');
   if (filter === 'failed') return runs.filter((run) => RUN_FAILED.has(run.status));

@@ -283,8 +283,6 @@ export function App() {
                 <StartPage
                   active={visible}
                   host={currentHost}
-                  hosts={hosts}
-                  onSelectHost={selectHost}
                   refreshKey={refreshKey}
                   onRefreshDone={onRefreshDone}
                   onDetected={loadHosts}

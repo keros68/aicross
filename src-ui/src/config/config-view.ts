@@ -151,7 +151,7 @@ export interface StatItem {
   /** 数字用异常色（不可用、失败等非 0 时）。 */
   alert: boolean;
   /** 这一格可点作筛选时的筛选名（fix-51-r2）；数字为 0 时不给。 */
-  filter?: 'unavailable';
+  filter?: 'unavailable' | 'done' | 'failed';
 }
 
 /** 不可用的模型状态（fix-51-r2）：最近一次探测没发现、冒烟没通过、没登录、额度用尽。 */

@@ -6,7 +6,6 @@ import { useEffect, useState } from 'react';
 import type { RunList } from './use-run-list';
 import { runStatusLabel, runStatusTone } from './run-view';
 import {
-  RUN_FILTERS,
   filterRuns,
   formatStartedAt,
   homeEmptyText,
@@ -16,7 +15,6 @@ import {
 } from './run-list';
 import { MODE_ICONS, modeKind } from '../config/mode-kind';
 import { Icon } from '../components/common/Icon';
-import { PageHeader } from '../components/common/PageHeader';
 import { StatCards } from '../components/common/StatCards';
 import './Home.css';
 
@@ -47,25 +45,7 @@ export function Home({ active, list, refreshKey, onRefreshDone, onOpenRun }: Pro
 
   return (
     <div className="page">
-      <PageHeader
-        left={items.length > 0 && (
-          <div className="segmented" role="tablist" aria-label="按状态筛选">
-            {RUN_FILTERS.map((option) => (
-              <button
-                key={option.id}
-                type="button"
-                role="tab"
-                aria-selected={filter === option.id}
-                className={`segmented-item${filter === option.id ? ' selected' : ''}`}
-                onClick={() => setFilter(option.id)}
-              >
-                {option.label}
-              </button>
-            ))}
-          </div>
-        )}
-      />
-      <div className="page-body">
+      <div className="page-body home-body">
         {runs === null ? (
           <div className="home-empty">读取中…</div>
         ) : items.length === 0 ? (
@@ -75,7 +55,11 @@ export function Home({ active, list, refreshKey, onRefreshDone, onOpenRun }: Pro
           </div>
         ) : (
           <>
-            <StatCards items={runsOverview(items)} />
+            <StatCards
+              items={runsOverview(items)}
+              activeFilter={filter === 'all' ? null : filter}
+              onFilter={(next) => setFilter(next === 'done' || next === 'failed' ? next : 'all')}
+            />
             <section className="card home-card">
               <table className="home-table">
                 <thead>

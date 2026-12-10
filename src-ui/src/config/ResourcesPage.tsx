@@ -557,28 +557,7 @@ export function ResourcesPage({ active, host, refreshKey, onRefreshDone, onDetec
         left={resources !== null && (
           <>
             <span className="cfg-detected">{detected.label}</span>
-            {unavailableCount > 0 && (
-              <div className="segmented" role="tablist" aria-label="按状态筛选">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={!filtering}
-                  className={`segmented-item${!filtering ? ' selected' : ''}`}
-                  onClick={() => setFilter(null)}
-                >
-                  全部
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={filtering}
-                  className={`segmented-item${filtering ? ' selected' : ''}`}
-                  onClick={() => setFilter('unavailable')}
-                >
-                  不可用
-                </button>
-              </div>
-            )}
+            {everDetected && detected.stale && <span className="pill warn" title={DETECT_STALE_HINT}>超过 7 天未探测</span>}
           </>
         )}
         actions={(
@@ -609,13 +588,6 @@ export function ResourcesPage({ active, host, refreshKey, onRefreshDone, onDetec
             <button type="button" className="btn primary" disabled={busy !== null} onClick={() => void detect()}>
               探测
             </button>
-          </div>
-        )}
-        {resources !== null && everDetected && detected.stale && (
-          <div className="cfg-banner">
-            <Icon name="alert" />
-            <span className="cfg-banner-text">{DETECT_STALE_HINT}</span>
-            <button type="button" className="btn" disabled={busy !== null} onClick={() => void detect()}>重新探测</button>
           </div>
         )}
         {referenced > 0 && (

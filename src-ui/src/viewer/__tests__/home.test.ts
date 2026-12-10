@@ -73,11 +73,11 @@ describe('派发记录概览与筛选（fix-49-r2）', () => {
     item({ runId: 'e', status: 'done' }),
   ];
 
-  it('最近记录、已完成、失败（含已拒绝）、进行中；失败非 0 标异常', () => {
+  it('最近记录、已完成、失败（含已拒绝）、进行中；失败非 0 标异常；非 0 的已完成与失败可点筛选', () => {
     expect(runsOverview(runs)).toEqual([
       { label: '最近记录', value: '5', alert: false },
-      { label: '已完成', value: '2', alert: false },
-      { label: '失败', value: '2', alert: true },
+      { label: '已完成', value: '2', alert: false, filter: 'done' },
+      { label: '失败', value: '2', alert: true, filter: 'failed' },
       { label: '进行中', value: '1', alert: false },
     ]);
     expect(runsOverview([item()])[2]).toEqual({ label: '失败', value: '0', alert: false });

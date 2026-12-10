@@ -112,3 +112,8 @@ th.home-col-time {
   text-overflow: ellipsis;
   color: var(--text-1);
 }
+
+/* 协作记录没有工具行，正文自己留出顶部间距。 */
+.page-body.home-body {
+  padding-top: 16px;
+}
