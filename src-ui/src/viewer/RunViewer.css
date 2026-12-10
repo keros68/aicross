@@ -36,11 +36,23 @@
   color: var(--text-2);
 }
 
+.run-viewer-task {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  margin-bottom: 6px;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 .run-viewer-meta {
   display: flex;
   flex-wrap: wrap;
   gap: 16px;
-  margin-bottom: 12px;
+  margin-bottom: 16px;
   color: var(--text-3);
   font-size: 12px;
 }
@@ -50,31 +62,26 @@
   font-variant-numeric: tabular-nums;
 }
 
-.run-viewer-card-actions button {
-  display: inline-flex;
-  align-items: center;
-  min-height: 28px;
-  padding: 0 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg-panel);
-  color: var(--text-1);
-  font-size: 13px;
-}
-
-.run-viewer-card-actions button:hover:not(:disabled) {
-  background: var(--bg-hover);
-}
-
-.run-viewer-card-actions button:disabled {
-  opacity: 0.45;
-}
-
 .run-viewer-body {
   flex: 1;
   min-height: 0;
   overflow: auto;
   padding: 4px 24px 32px;
+}
+
+/* 各路并排需要更宽，查看页正文限宽放宽到 1440。 */
+.run-viewer .page-toolbar,
+.run-viewer-body > * {
+  max-width: 1440px;
+}
+
+.run-viewer-body > * {
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.run-viewer-runid {
+  opacity: 0.75;
 }
 
 .run-viewer-section-title {
@@ -136,14 +143,15 @@
 
 .run-viewer-card-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 8px;
 }
 
 .run-viewer-agent-icon {
   flex: 0 0 auto;
   display: inline-flex;
-  margin-top: 2px;
+  align-self: flex-start;
+  margin-top: 3px;
 }
 
 .run-viewer-card-titles {
@@ -159,9 +167,11 @@
 
 .run-viewer-card-subtitle {
   margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--text-3);
   font: 12px var(--font-mono, monospace);
-  overflow-wrap: anywhere;
 }
 
 .run-viewer-pill {
@@ -173,14 +183,82 @@
 }
 
 .run-viewer-pill.alert {
-  border: 1px solid var(--red);
+  background: color-mix(in srgb, var(--red) 12%, transparent);
   color: var(--red);
+}
+
+/* 正文 Markdown：段落、列表、行内代码、代码块与表格。 */
+.console-markdown > * + * {
+  margin-top: 6px;
+}
+
+.console-markdown h1,
+.console-markdown h2,
+.console-markdown h3,
+.console-markdown h4 {
+  margin-top: 12px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.console-markdown ul,
+.console-markdown ol {
+  padding-left: 20px;
+}
+
+.console-markdown code {
+  padding: 0 4px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-subtle);
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+}
+
+.console-markdown pre {
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-app);
+  font: 12px/1.5 var(--font-mono);
+}
+
+.console-markdown pre code {
+  padding: 0;
+  background: none;
+}
+
+.console-md-table {
+  overflow-x: auto;
+}
+
+.console-md-table table {
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.console-md-table th,
+.console-md-table td {
+  padding: 4px 8px;
+  border: 1px solid var(--divider);
+  text-align: left;
+}
+
+.console-md-link {
+  color: var(--active-fg);
+}
+
+.run-viewer-card-verdicts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 12px;
 }
 
 .run-viewer-card-facts {
   display: grid;
   gap: 4px;
-  margin: 12px 0 0;
+  margin: 10px 0 0;
   color: var(--text-2);
   font-size: 12px;
 }
@@ -265,15 +343,9 @@
   overflow-wrap: anywhere;
 }
 
-.run-viewer-card-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 12px;
-}
-
 /* R1-2：已采纳的卡没有可点动作，只显示状态词。 */
 .run-viewer-adopted {
+  flex: 0 0 auto;
   color: var(--text-3);
   font-size: 12px;
 }

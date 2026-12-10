@@ -58,13 +58,26 @@ export function stageColumnCount(count: number): number {
 /** 卡片主标题「角色 · 任务」：任务名依次取蜂群条目标题、本次派发的原始需求、
  * 图标题，都没有才退回 agent/model。同项目的派发共用一张图，图标题只是该项目
  * 第一次派发的任务，所以排在原始需求之后。 */
-export function cardTitle(node: RunViewNode, view: Pick<RunView, 'graphTitle' | 'taskTitle'>): string {
+export function cardTitle(node: RunViewNode): string {
   const role = node.role.trim() || '未命名角色';
-  const task = node.swarmTitle.trim()
-    || view.taskTitle.trim()
-    || view.graphTitle.trim()
-    || (node.agent.trim() && node.model.trim() ? `${node.agent}/${node.model}` : '未指定模型');
-  return `${role} · ${task}`;
+  const part = node.swarmTitle.trim();
+  return part === '' ? role : `${role} · ${part}`;
+}
+
+/** 页头的任务原文：本次派发的原始需求优先于图标题；都没有时为空串，页头不显示。 */
+export function runTaskTitle(view: Pick<RunView, 'graphTitle' | 'taskTitle'>): string {
+  return view.taskTitle.trim() || view.graphTitle.trim();
+}
+
+/** 结论与独立性徽标的语气：通过、独立为 ok，需修正为 alert，其余为 warn。 */
+export function verdictTone(verdict: AcceptanceVerdict): 'ok' | 'alert' | 'warn' {
+  if (verdict === 'PASS') return 'ok';
+  if (verdict === 'NEEDS_FIX') return 'alert';
+  return 'warn';
+}
+
+export function independenceTone(independence: string): 'ok' | 'warn' {
+  return independence.trim() === '独立' ? 'ok' : 'warn';
 }
 
 /** 卡片次标题：用户可见的 agent/model 坐标。 */

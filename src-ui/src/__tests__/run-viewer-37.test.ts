@@ -18,7 +18,10 @@ import {
   reportedModelLabel,
   runElapsedMs,
   runStatusTone,
+  runTaskTitle,
   stageColumnCount,
+  verdictTone,
+  independenceTone,
 } from '../viewer/run-view';
 import type { RunView, RunViewNode } from '../tauri';
 
@@ -99,18 +102,19 @@ describe('run viewer data assembly (TASK-37)', () => {
     expect(stageColumnCount(0)).toBe(1);
   });
 
-  it('titles take swarm item title, then graph title, then agent/model', () => {
-    const swarm = node({ role: '执行', swarmTitle: '改解析器' });
-    expect(cardTitle(swarm, view())).toBe('执行 · 改解析器');
-    const plain = node({ role: '执行', swarmTitle: '' });
-    expect(cardTitle(plain, view())).toBe('执行 · 给解析器加测试');
+  it('card titles show the role and swarm item; the task shows once in the page header', () => {
+    expect(cardTitle(node({ role: '执行', swarmTitle: '改解析器' }))).toBe('执行 · 改解析器');
+    expect(cardTitle(node({ role: '验收', swarmTitle: '' }))).toBe('验收');
+    expect(cardTitle(node({ role: ' ', swarmTitle: '' }))).toBe('未命名角色');
+    expect(runTaskTitle(view())).toBe('给解析器加测试');
     // 同项目的派发共用一张图：本次派发的原始需求优先于图标题。
-    expect(cardTitle(plain, view({ taskTitle: '阅读 calc.py' }))).toBe('执行 · 阅读 calc.py');
-    const bare = node({ role: '执行', swarmTitle: '' });
-    expect(cardTitle(bare, view({ graphTitle: '' }))).toBe('执行 · claude/sonnet');
-    // 图标题与 agent/model 都没有时用占位，不落成「角色 · /」。
-    expect(cardTitle(node({ role: '执行', swarmTitle: '', agent: '', model: '' }), view({ graphTitle: '' })))
-      .toBe('执行 · 未指定模型');
+    expect(runTaskTitle(view({ taskTitle: '阅读 calc.py' }))).toBe('阅读 calc.py');
+    expect(runTaskTitle(view({ graphTitle: '' }))).toBe('');
+    expect(verdictTone('PASS')).toBe('ok');
+    expect(verdictTone('NEEDS_FIX')).toBe('alert');
+    expect(verdictTone('UNKNOWN')).toBe('warn');
+    expect(independenceTone('独立')).toBe('ok');
+    expect(independenceTone('非独立：隔离不完整')).toBe('warn');
     expect(cardSubtitle(node({ agent: 'kimi', provider: 'kimi', model: 'k3' }))).toBe('Kimi Code/kimi/k3');
     expect(cardSubtitle(node({ agent: '', model: '' }))).toBe('未指定模型');
   });

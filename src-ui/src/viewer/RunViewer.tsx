@@ -33,7 +33,10 @@ import {
   runElapsedMs,
   runStatusLabel,
   runStatusTone,
+  runTaskTitle,
   stageColumnCount,
+  verdictTone,
+  independenceTone,
 } from './run-view';
 import './RunViewer.css';
 
@@ -218,6 +221,7 @@ export function RunViewer({ runId, refreshSeq, refreshKey, onRefreshDone, onClos
 
   const groups = groupNodesByStage(view);
   const tone = runStatusTone(view.status);
+  const task = runTaskTitle(view);
   return (
     <div className="run-viewer" role="dialog" aria-label="查看派发" ref={rootRef}>
       <PageHeader
@@ -232,10 +236,11 @@ export function RunViewer({ runId, refreshSeq, refreshKey, onRefreshDone, onClos
         )}
       />
       <div className="run-viewer-body">
+        {task !== '' && <div className="run-viewer-task" title={task}>{task}</div>}
         <div className="run-viewer-meta">
           <span>开始时间 <span className="run-viewer-mono">{formatStartedAt(view.startedAt)}</span></span>
           <span>总耗时 <span className="run-viewer-mono">{formatDuration(runElapsedMs(view, now))}</span></span>
-          <span className="run-viewer-mono">run {view.runId}</span>
+          <span className="run-viewer-mono run-viewer-runid">run {view.runId}</span>
         </div>
         {view.reason !== '' && <div className="run-viewer-reason">{runStatusLabel(view.status)}原因：{view.reason}</div>}
         {view.leftover.length > 0 && (
@@ -255,7 +260,6 @@ export function RunViewer({ runId, refreshSeq, refreshKey, onRefreshDone, onClos
                 <RunCard
                   key={node.nodeId}
                   node={node}
-                  view={view}
                   busy={adoptBusyNodeId === node.nodeId}
                   onAdopt={() => void adopt(node.nodeId)}
                 />
@@ -269,9 +273,8 @@ export function RunViewer({ runId, refreshSeq, refreshKey, onRefreshDone, onClos
   );
 }
 
-function RunCard({ node, view, busy, onAdopt }: {
+function RunCard({ node, busy, onAdopt }: {
   node: RunViewNode;
-  view: RunView;
   busy: boolean;
   onAdopt: () => void;
 }) {
@@ -283,13 +286,23 @@ function RunCard({ node, view, busy, onAdopt }: {
       <div className="run-viewer-card-head">
         <span className="run-viewer-agent-icon"><AgentIcon agent={node.agent} size={16} /></span>
         <div className="run-viewer-card-titles">
-          <div className="run-viewer-card-title">{cardTitle(node, view)}</div>
-          <div className="run-viewer-card-subtitle">{cardSubtitle(node)}</div>
+          <div className="run-viewer-card-title">{cardTitle(node)}</div>
+          <div className="run-viewer-card-subtitle" title={cardSubtitle(node)}>{cardSubtitle(node)}</div>
         </div>
         <span className={`run-viewer-pill ${nodeStatusTone(node) === 'alert' ? 'alert' : ''}`}>{nodeStatusLabel(node)}</span>
+        {action !== null && (
+          action.clickable
+            ? <button type="button" className="btn small" disabled={busy} onClick={onAdopt}>{action.label}</button>
+            : <span className="run-viewer-adopted">{action.label}</span>
+        )}
       </div>
+      {(verdict !== null || node.independence !== '') && (
+        <div className="run-viewer-card-verdicts">
+          {verdict !== null && <span className={`pill ${verdictTone(verdict)}`}>结论 · {acceptanceVerdictLabel(verdict)}</span>}
+          {node.independence !== '' && <span className={`pill ${independenceTone(node.independence)}`}>{node.independence}</span>}
+        </div>
+      )}
       <dl className="run-viewer-card-facts">
-        <div><dt>请求模型</dt><dd className="run-viewer-mono">{node.model || '—'}</dd></div>
         <div>
           <dt>实际模型</dt>
           <dd className="run-viewer-mono">
@@ -306,8 +319,6 @@ function RunCard({ node, view, busy, onAdopt }: {
           </dd>
         </div>
         <div><dt>耗时</dt><dd className="run-viewer-mono">{formatDuration(node.ms)}</dd></div>
-        {verdict !== null && <div><dt>结论</dt><dd>{acceptanceVerdictLabel(verdict)}</dd></div>}
-        {node.independence !== '' && <div><dt>独立性</dt><dd>{node.independence}</dd></div>}
       </dl>
       {fallbackText(node) !== '' && <div className="run-viewer-card-note">{fallbackText(node)}</div>}
       {quotaResetText(node) !== '' && <div className="run-viewer-card-note">{quotaResetText(node)}</div>}
@@ -338,13 +349,6 @@ function RunCard({ node, view, busy, onAdopt }: {
           {worktree !== '' && <div className="run-viewer-worktree">待手动合并：{worktree}</div>}
           <pre>{node.artifacts.diff || '无文件改动'}</pre>
         </details>
-      )}
-      {action !== null && (
-        <div className="run-viewer-card-actions">
-          {action.clickable
-            ? <button type="button" disabled={busy} onClick={onAdopt}>{action.label}</button>
-            : <span className="run-viewer-adopted">{action.label}</span>}
-        </div>
       )}
     </section>
   );
