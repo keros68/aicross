@@ -279,26 +279,32 @@ describe('派发流程图（TASK-98）', () => {
     expect(flowTone(node({ status: 'done', skippedReason: '上游失败' }))).toBe('idle');
   });
 
-  it('角色在更早阶段出现过即开启新一轮；同一轮内的后续阶段不重复计轮', () => {
+  it('按引擎给的轮次分行：验证重试与原执行同层级也分到下一轮，同角色连续阶段不算新一轮', () => {
     const stages = flowStages({
       nodes: [
-        node({ nodeId: 'p', stage: 1, role: '出方案' }),
-        node({ nodeId: 'e1', stage: 2, role: '执行' }),
-        node({ nodeId: 'a1', stage: 3, role: '验收' }),
-        node({ nodeId: 'v1', stage: 3, role: '验证' }),
-        node({ nodeId: 'e2', stage: 4, role: '执行' }),
-        node({ nodeId: 'a2', stage: 5, role: '验收' }),
-        node({ nodeId: 'e3', stage: 6, role: '执行' }),
+        node({ nodeId: 'p', stage: 1, round: 1, role: '出方案' }),
+        node({ nodeId: 'e1', stage: 2, round: 1, role: '执行' }),
+        node({ nodeId: 'a1', stage: 3, round: 1, role: '验收' }),
+        // 验证命令失败后的重试：与 e1 同层级，引擎算作第 2 轮。
+        node({ nodeId: 'e2', stage: 2, round: 2, role: '执行' }),
+        node({ nodeId: 'a2', stage: 3, round: 2, role: '验收' }),
+        // 自定义模式里先后两个验证阶段：同一轮。
+        node({ nodeId: 'v1', stage: 4, round: 2, role: '验证' }),
+        node({ nodeId: 'v2', stage: 5, round: 2, role: '验证' }),
       ],
     });
-    expect(stages.map((s) => [s.title, s.round, s.startsRound])).toEqual([
-      ['出方案', 1, false],
-      ['执行', 1, false],
-      ['验收', 1, false],
-      ['执行', 2, true],
-      ['验收', 2, false],
-      ['执行', 3, true],
+    expect(stages.map((s) => [s.title, s.round, s.startsRound, s.nodes.map((n) => n.nodeId)])).toEqual([
+      ['出方案', 1, false, ['p']],
+      ['执行', 1, false, ['e1']],
+      ['验收', 1, false, ['a1']],
+      ['执行', 2, true, ['e2']],
+      ['验收', 2, false, ['a2']],
+      ['验证', 2, false, ['v1']],
+      ['验证', 2, false, ['v2']],
     ]);
+    // 旧版引擎没有 round：全部按第 1 轮。
+    expect(flowStages({ nodes: [node({ nodeId: 'x', stage: 1 }), node({ nodeId: 'y', stage: 2 })] })
+      .map((s) => s.round)).toEqual([1, 1]);
     expect(flowStages({ nodes: [] })).toEqual([]);
     expect(nodeAnchorId('abc')).toBe('run-node-abc');
   });

@@ -545,6 +545,8 @@ export interface RunViewArtifacts {
 export interface RunViewNode {
   nodeId: string;
   stage: number;
+  /** 第几轮：修正轮执行及其下游从 2 起；旧版引擎没有这一项，按 1 处理。 */
+  round?: number;
   role: string;
   agent: string;
   provider: string;

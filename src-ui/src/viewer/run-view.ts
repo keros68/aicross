@@ -247,24 +247,25 @@ export interface FlowStage {
   startsRound: boolean;
 }
 
-/** 按阶段排好并标出修正轮：某一阶段的角色在更早的阶段出现过，就是新一轮的开始
- * （修正轮由引擎在图上追加执行、验收、验证节点，层级接着往后排）。 */
+/** 按轮次、再按阶段排好。轮次由引擎按图算出（修正轮执行及其下游加 1，见
+ * `engine::round_map`）：验证命令失败后的重试与原执行同一层级，也能分到下一轮；
+ * 自定义模式里先后两个同角色阶段仍在同一轮。 */
 export function flowStages(view: Pick<RunView, 'nodes'>): FlowStage[] {
-  const seen = new Set<string>();
-  let round = 1;
-  let roundRoles = new Set<string>();
-  return groupNodesByStage(view).map((group) => {
-    const roles = [...new Set(group.nodes.map((node) => node.role.trim()))];
-    const startsRound = roles.some((role) => role !== '' && roundRoles.has(role) && seen.has(role));
-    if (startsRound) {
-      round += 1;
-      roundRoles = new Set<string>();
-    }
-    roles.forEach((role) => {
-      seen.add(role);
-      roundRoles.add(role);
+  const keyOf = (node: RunViewNode) => [node.round ?? 1, node.stage] as const;
+  const keys = [...new Map(view.nodes.map((node) => {
+    const [round, stage] = keyOf(node);
+    return [`${round}:${stage}`, { round, stage }];
+  })).values()].sort((a, b) => a.round - b.round || a.stage - b.stage);
+  let previousRound = keys[0]?.round ?? 1;
+  return keys.map(({ round, stage }) => {
+    const nodes = view.nodes.filter((node) => {
+      const [r, s] = keyOf(node);
+      return r === round && s === stage;
     });
-    return { ...group, round, startsRound };
+    const title = nodes.map((node) => node.role.trim()).find(Boolean) || `第 ${stage} 阶段`;
+    const startsRound = round !== previousRound;
+    previousRound = round;
+    return { stage, title, nodes, round, startsRound };
   });
 }
 

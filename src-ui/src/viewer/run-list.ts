@@ -78,6 +78,8 @@ export function listNodeTone(status: string, runStatus = 'running'): 'idle' | 'r
 
 export function listNodeLabel(status: string, runStatus = 'running'): string {
   if (status === 'pending' && runStatus !== 'running') return '已中断';
+  // 整次派发已结束、这一路没跑过：被跳过或没轮到，列表里不区分。
+  if ((status === 'draft' || status === '') && runStatus !== 'running') return '未运行';
   const labels: Record<string, string> = {
     draft: '未开始',
     pending: '运行中',

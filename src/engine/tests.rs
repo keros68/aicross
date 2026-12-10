@@ -4025,3 +4025,37 @@ fn task83_adopt_verdict_writes_to_project_exact_suffix_dir() {
     let _ = fs::remove_dir_all(root);
     let _ = fs::remove_dir_all(project);
 }
+
+// ── TASK-98：流程图轮次（round_map）──────────────────────────────────────
+
+#[test]
+fn round_map_counts_fix_executions_from_review_and_validation_retries() {
+    let mut graph = new_graph("D:/p", "g".into(), "root".into(), "2026-01-01T00:00:00.000Z".into());
+    let fix = |id: &str, parents: &[&str], text: &str| {
+        let mut n = turn(id, parents, "执行", "2026-01-01T00:00:05.000Z");
+        n.user.text = text.into();
+        n
+    };
+    for n in [
+        turn("plan", &["root"], "出方案", "2026-01-01T00:00:01.000Z"),
+        turn("e1", &["plan"], "执行", "2026-01-01T00:00:02.000Z"),
+        turn("a1", &["e1"], "验收", "2026-01-01T00:00:03.000Z"),
+        // 验证命令失败后的重试：父节点沿用 e1 的父节点，层级与 e1 相同。
+        fix("e2", &["plan"], "[修正 1/3] 验证命令未通过，请修正后重新运行。"),
+        turn("a2", &["e2"], "验收", "2026-01-01T00:00:06.000Z"),
+        // 审查返修：接在上一轮验收后面。
+        fix("e3", &["a2"], "根据上一轮验收意见修正实现。\n\n…"),
+        turn("a3", &["e3"], "验收", "2026-01-01T00:00:08.000Z"),
+        // 自定义模式里先后两个验证阶段，不是修正轮。
+        turn("v1", &["a3"], "验证", "2026-01-01T00:00:09.000Z"),
+        turn("v2", &["v1"], "验证", "2026-01-01T00:00:10.000Z"),
+    ] {
+        graph.nodes.insert(n.id.clone(), n);
+    }
+    let rounds = round_map(&graph);
+    let got: Vec<u32> = ["plan", "e1", "a1", "e2", "a2", "e3", "a3", "v1", "v2"]
+        .iter()
+        .map(|id| rounds[*id])
+        .collect();
+    assert_eq!(got, vec![1, 1, 1, 2, 2, 3, 3, 3, 3]);
+}

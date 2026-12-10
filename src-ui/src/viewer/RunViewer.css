@@ -524,3 +524,22 @@
 .run-flow-node.flow-idle .run-flow-state {
   color: var(--text-3);
 }
+
+/* 流程图跳转过来的结果卡接收焦点：鼠标点击不画框，键盘操作画焦点框。 */
+.run-viewer-card:focus {
+  outline: none;
+}
+
+.run-viewer-card:focus-visible {
+  outline: 2px solid var(--active-border);
+  outline-offset: 2px;
+}
+
+/* 独立性说明可能很长（多条非独立原因），窄卡里允许换行。 */
+.run-viewer-card-verdicts .pill {
+  max-width: 100%;
+  padding: 3px 8px;
+  white-space: normal;
+  line-height: 1.4;
+  flex-shrink: 1;
+}

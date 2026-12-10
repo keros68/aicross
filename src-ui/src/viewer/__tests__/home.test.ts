@@ -114,5 +114,7 @@ describe('记录行小圆点（TASK-98）', () => {
     expect(listNodeLabel('failed')).toBe('失败');
     expect(listNodeTone('pending', 'failed')).toBe('fail');
     expect(listNodeLabel('pending', 'failed')).toBe('已中断');
+    expect(listNodeLabel('draft', 'done')).toBe('未运行');
+    expect(listNodeLabel('draft')).toBe('未开始');
   });
 });

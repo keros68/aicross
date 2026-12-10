@@ -607,6 +607,47 @@ pub(crate) fn depth_map(graph: &Graph) -> HashMap<String, u32> {
     memo
 }
 
+/// 每个节点属于第几轮（TASK-98 查看页流程图）：根为 1，取各父节点轮次的最大值，
+/// 节点本身是修正轮执行（`is_fix_round_execution`）时加 1。审查返修与验证命令
+/// 失败后的重试都从修正执行节点起算，自定义模式里先后两个同角色阶段不算新一轮。
+pub(crate) fn round_map(graph: &Graph) -> HashMap<String, u32> {
+    fn round(
+        graph: &Graph,
+        id: &str,
+        memo: &mut HashMap<String, u32>,
+        visiting: &mut HashSet<String>,
+    ) -> u32 {
+        if let Some(r) = memo.get(id) {
+            return *r;
+        }
+        if !visiting.insert(id.to_string()) {
+            return 1;
+        }
+        let Some(node) = graph.nodes.get(id) else {
+            visiting.remove(id);
+            return 1;
+        };
+        let mut r = 1;
+        for parent in &node.parents {
+            if graph.nodes.contains_key(parent) {
+                r = r.max(round(graph, parent, memo, visiting));
+            }
+        }
+        if is_fix_round_execution(graph, id) {
+            r += 1;
+        }
+        visiting.remove(id);
+        memo.insert(id.to_string(), r);
+        r
+    }
+    let mut memo = HashMap::new();
+    let mut visiting = HashSet::new();
+    for id in graph.nodes.keys() {
+        round(graph, id, &mut memo, &mut visiting);
+    }
+    memo
+}
+
 /// 默认列末端（TS `latestLeaf`）：深度最大，同深取 created_at 严格较新者，
 /// 跳过遗留节点；按插入序迭代（同深同创建时间时先到的留下）。
 fn latest_leaf(graph: &Graph) -> String {

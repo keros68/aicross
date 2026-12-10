@@ -152,6 +152,8 @@ pub struct RunViewNode {
     pub node_id: String,
     /// 图深度（根材料为 0），页面上按它分阶段；图读不到时按 1 兜底。
     pub stage: u32,
+    /// 第几轮：修正轮执行及其下游从 2 起（`engine::round_map`）；图读不出时为 1。
+    pub round: u32,
     pub role: String,
     pub agent: String,
     pub provider: String,
@@ -261,6 +263,7 @@ pub fn build_run_view(root: &Path, run_id: &str) -> Result<RunView, String> {
             .flatten()
     };
     let depths = graph.as_ref().map(crate::engine::depth_map);
+    let rounds = graph.as_ref().map(crate::engine::round_map);
     let nodes = run
         .nodes
         .iter()
@@ -277,6 +280,11 @@ pub fn build_run_view(root: &Path, run_id: &str) -> Result<RunView, String> {
                 stage: depths
                     .as_ref()
                     .and_then(|d| d.get(&summary.node_id))
+                    .copied()
+                    .unwrap_or(1),
+                round: rounds
+                    .as_ref()
+                    .and_then(|r| r.get(&summary.node_id))
                     .copied()
                     .unwrap_or(1),
                 role: target

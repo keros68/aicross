@@ -13,13 +13,16 @@ export function RunFlow({ view }: { view: Pick<RunView, 'nodes' | 'status'> }) {
   if (stages.length === 0) return null;
   // 有修正轮时第一行也标「第 1 轮」，各行对齐。
   const rounds = stages.some((stage) => stage.startsRound);
+  // 滚到结果卡并把焦点移过去，键盘用户接着按 Tab 从卡片往下走。
   const jump = (nodeId: string) => {
-    document.getElementById(nodeAnchorId(nodeId))?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const card = document.getElementById(nodeAnchorId(nodeId));
+    card?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    card?.focus({ preventScroll: true });
   };
   return (
     <div className="run-flow" aria-label="派发流程">
       {stages.map((stage, index) => (
-        <Fragment key={stage.stage}>
+        <Fragment key={`${stage.round}:${stage.stage}`}>
           {stage.startsRound && <span className="run-flow-break" aria-hidden="true" />}
           {stage.startsRound || (index === 0 && rounds) ? (
             <span className="run-flow-round">

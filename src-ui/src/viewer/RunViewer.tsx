@@ -25,6 +25,7 @@ import {
   formatStartedAt,
   formatTokens,
   groupNodesByStage,
+  flowInterrupted,
   identityMismatch,
   nodeAnchorId,
   nodeStatusLabel,
@@ -263,6 +264,7 @@ export function RunViewer({ runId, refreshSeq, refreshKey, onRefreshDone, onClos
                 <RunCard
                   key={node.nodeId}
                   node={node}
+                  runStatus={view.status}
                   busy={adoptBusyNodeId === node.nodeId}
                   onAdopt={() => void adopt(node.nodeId)}
                 />
@@ -276,23 +278,26 @@ export function RunViewer({ runId, refreshSeq, refreshKey, onRefreshDone, onClos
   );
 }
 
-function RunCard({ node, busy, onAdopt }: {
+function RunCard({ node, runStatus, busy, onAdopt }: {
   node: RunViewNode;
+  runStatus: string;
   busy: boolean;
   onAdopt: () => void;
 }) {
   const verdict = acceptanceVerdict(node);
   const action = adoptAction(node);
   const worktree = node.artifacts?.worktree ?? '';
+  // 引擎退出后整次派发已结束、这一路还停在运行中：与流程图一致标「已中断」。
+  const interrupted = flowInterrupted(node, runStatus);
   return (
-    <section id={nodeAnchorId(node.nodeId)} className={`run-viewer-card${node.adopted ? ' adopted' : ''}`}>
+    <section id={nodeAnchorId(node.nodeId)} tabIndex={-1} className={`run-viewer-card${node.adopted ? ' adopted' : ''}`}>
       <div className="run-viewer-card-head">
         <span className="run-viewer-agent-icon"><AgentIcon agent={node.agent} size={16} /></span>
         <div className="run-viewer-card-titles">
           <div className="run-viewer-card-title">{cardTitle(node)}</div>
           <div className="run-viewer-card-subtitle" title={cardSubtitle(node)}>{cardSubtitle(node)}</div>
         </div>
-        <span className={`run-viewer-pill ${nodeStatusTone(node) === 'alert' ? 'alert' : ''}`}>{nodeStatusLabel(node)}</span>
+        <span className={`run-viewer-pill ${interrupted || nodeStatusTone(node) === 'alert' ? 'alert' : ''}`}>{interrupted ? '已中断' : nodeStatusLabel(node)}</span>
         {action !== null && (
           action.clickable
             ? <button type="button" className="btn small" disabled={busy} onClick={onAdopt}>{action.label}</button>

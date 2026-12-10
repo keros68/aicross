@@ -46,6 +46,10 @@ export function Home({ active, list, refreshKey, onRefreshDone, onOpenRun }: Pro
   // 所选那一类条数降到 0 时数字条那格不再可点，这里退回全部，免得列表空着取消不了。
   const overview = runsOverview(items);
   const shownFilter = overview.some((cell) => cell.filter === filter) ? filter : 'all';
+  // 所选那一类清空后把筛选真正复位，之后再出现同类记录时不会自己筛回去。
+  useEffect(() => {
+    if (shownFilter !== filter) setFilter('all');
+  }, [shownFilter, filter]);
   const shown = filterRuns(items, shownFilter);
 
   return (
