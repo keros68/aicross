@@ -300,7 +300,7 @@ def _run_pi_process(cmd, cwd, timeout, stdin_text, env):
 
 
 def run_process(cmd, cwd, timeout, stdin_text=None, *, pi_json=False, env_extra=None):
-    env = dict(os.environ, AI_CROSS_PEER="1", **(env_extra or {}))  # 防套娃：被派方据此不再外派
+    env = inventory.child_env({"AI_CROSS_PEER": "1", **(env_extra or {})})  # 防套娃：被派方据此不再外派
     if pi_json:
         return _run_pi_process(cmd, cwd, timeout, stdin_text, env)
     try:
@@ -819,7 +819,7 @@ def call_acp(pick, prompt, cwd, timeout, thinking, blind=True, tools=False):
     out = base_result()
     cmd = [exe(pick)] + list(pick.get("args") or [])
     got = acp_client.prompt_once(cmd, cwd, prompt, timeout, model=pick.get("model"), thinking=thinking,
-                                 env=dict(os.environ, AI_CROSS_PEER="1"))
+                                 env=inventory.child_env({"AI_CROSS_PEER": "1"}))
     out["stderr"] = got["stderr"]
     out["raw"] = "\n".join(got["log"])
     out["thinking"] = got["thinking"]

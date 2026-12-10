@@ -190,5 +190,35 @@ class TestRegistryAndProbe(unittest.TestCase):
         self.assertIn("登录：fake login", ch["source"])
 
 
+class TestChildEnv(unittest.TestCase):
+    """宿主（Antigravity run_command）注入的临时代理与证书不传给被派方。"""
+
+    def env_with(self, values, original=None):
+        orig = {k.upper(): v for k, v in (original or {}).items()}
+        clean = {k: v for k, v in os.environ.items()
+                 if k.upper() not in {n.upper() for n in inventory.SANDBOX_PROXY_VARS + inventory.SANDBOX_CA_VARS}}
+        with mock.patch.dict(os.environ, {**clean, **values}, clear=True):
+            return inventory.child_env({"AI_CROSS_PEER": "1"}, original=lambda name: orig.get(name.upper()))
+
+    def get(self, env, name):
+        return env.get(name.upper() if os.name == "nt" else name)
+
+    def test_injection_is_undone_and_user_proxy_restored(self):
+        cert = os.path.join(tempfile.gettempdir(), "proxy_cert_42.pem")
+        env = self.env_with({"HTTPS_PROXY": "http://127.0.0.1:53111", "npm_config_cafile": cert,
+                             "PIP_CERT": cert, "ALL_PROXY": "http://127.0.0.1:7890"},
+                            original={"HTTPS_PROXY": "http://127.0.0.1:7890"})
+        self.assertEqual(self.get(env, "HTTPS_PROXY"), "http://127.0.0.1:7890")
+        self.assertIsNone(self.get(env, "npm_config_cafile"))
+        self.assertIsNone(self.get(env, "PIP_CERT"))
+        self.assertEqual(self.get(env, "ALL_PROXY"), "http://127.0.0.1:7890")
+        self.assertEqual(env["AI_CROSS_PEER"], "1")
+
+    def test_without_temp_cert_nothing_changes(self):
+        env = self.env_with({"HTTPS_PROXY": "http://127.0.0.1:53111", "SSL_CERT_FILE": "corp.pem"})
+        self.assertEqual(self.get(env, "HTTPS_PROXY"), "http://127.0.0.1:53111")
+        self.assertEqual(self.get(env, "SSL_CERT_FILE"), "corp.pem")
+
+
 if __name__ == "__main__":
     unittest.main()

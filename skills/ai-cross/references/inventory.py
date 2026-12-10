@@ -171,6 +171,63 @@ def manifest_path():
     return data_root() / "skill" / "manifest.json"
 
 
+# 宿主为命令注入的临时代理与证书（Antigravity 1.5.25–1.5.27 的 run_command，2026-12-10 实测清单）。
+# 与 aicross 引擎 startup_env.rs 同一判据：至少一个证书变量指向 proxy_cert_*.pem 才算注入。
+SANDBOX_PROXY_VARS = ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")
+SANDBOX_CA_VARS = ("AWS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+                   "NODE_EXTRA_CA_CERTS", "npm_config_cafile", "PIP_CERT", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE")
+
+
+def _temp_proxy_cert(value):
+    name = re.split(r"[\\/]", value or "")[-1].lower()
+    return name.startswith("proxy_cert_") and name.endswith(".pem")
+
+
+def _loopback_proxy(value):
+    rest = re.sub(r"^https?://", "", (value or "").strip().lower())
+    return rest.startswith(("127.0.0.1:", "localhost:", "[::1]:"))
+
+
+def _registry_env(name):
+    """Windows 注册表里用户级、再系统级的环境变量值；其他系统拿不到原值。"""
+    if os.name != "nt":
+        return None
+    import winreg
+    for root, key in ((winreg.HKEY_CURRENT_USER, "Environment"),
+                      (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")):
+        try:
+            with winreg.OpenKey(root, key) as handle:
+                value, _ = winreg.QueryValueEx(handle, name)
+            if isinstance(value, str) and value:
+                return os.path.expandvars(value)
+        except OSError:
+            continue
+    return None
+
+
+def child_env(extra=None, original=_registry_env):
+    """派发子进程用的环境：去掉宿主注入的临时代理与证书，恢复用户原值，再叠加 extra。
+
+    那个代理随宿主的命令存亡，还会打断 wss 与部分 HTTPS 连接。只动回环地址上、与用户原值不同的代理；
+    没识别出注入时原样返回。上限：宿主换了证书文件名就认不出来。
+    """
+    env = dict(os.environ)
+    key = str.upper if os.name == "nt" else str  # Windows 的 os.environ 复制出来键全是大写
+    if any(_temp_proxy_cert(env.get(key(name))) for name in SANDBOX_CA_VARS):
+        fixes = {name: original(name) for name in SANDBOX_CA_VARS if _temp_proxy_cert(env.get(key(name)))}
+        fixes = {k: (None if _temp_proxy_cert(v) else v) for k, v in fixes.items()}
+        for name in SANDBOX_PROXY_VARS:
+            value, before = env.get(key(name)), original(name)
+            if value and _loopback_proxy(value) and before != value:
+                fixes[name] = before
+        for name, value in fixes.items():
+            env.pop(key(name), None)
+            if value:
+                env[key(name)] = value
+    env.update(extra or {})
+    return env
+
+
 def acp_agents():
     """ACP 工具登记表：内置的 acp-agents.json，再叠加用户的 $AICROSS_HOME/skill/acp-agents.json（同 id 覆盖）。
 
@@ -391,7 +448,7 @@ def probe_acp(agent, path):
     try:
         work.mkdir(parents=True, exist_ok=True)
         ids, current = acp_client.list_models([path] + ch["args"], str(work),
-                                              env=dict(os.environ, AI_CROSS_PEER="1"))
+                                              env=child_env({"AI_CROSS_PEER": "1"}))
     except (OSError, acp_client.AcpError) as e:
         login = f"；登录：{agent['login']}" if agent.get("login") and getattr(e, "kind", "") == "auth" else ""
         ch.update(models=[], source=f"未读到模型清单（ACP：{str(e)[:160]}）{login}")
