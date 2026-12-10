@@ -73,6 +73,8 @@ input:is([type='text'], [type='search'], [type='number'], [type='email'], [type=
     --red: #f07a7a;
     /* 提醒色（TASK-58）：旧于内置等，非错误。 */
     --warn: #e3b649;
+    /* 完成色（TASK-98）：只给流程图与记录小圆点的「完成」。 */
+    --ok: #4cc27f;
 
     --active-bg: rgba(64, 150, 255, 0.12);
     --active-border: #3b82f6;
@@ -118,6 +120,7 @@ input:is([type='text'], [type='search'], [type='number'], [type='email'], [type=
     --on-accent: #ffffff;
     --red: #c42b1c;
     --warn: #9a6a00;
+    --ok: #1f8f4e;
 
     --active-bg: #eef5ff;
     --active-border: #4096ff;

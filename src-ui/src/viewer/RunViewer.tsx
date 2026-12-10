@@ -8,6 +8,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { commands, type RunView, type RunViewNode } from '../tauri';
 import { ConsoleMarkdown } from './ConsoleMarkdown';
+import { RunFlow } from './RunFlow';
 import { stageGridColumns } from './run-list';
 import { AgentIcon } from '../components/common/AgentIcon';
 import { Icon } from '../components/common/Icon';
@@ -25,6 +26,7 @@ import {
   formatTokens,
   groupNodesByStage,
   identityMismatch,
+  nodeAnchorId,
   nodeStatusLabel,
   nodeStatusTone,
   pollIntervalMs,
@@ -242,11 +244,12 @@ export function RunViewer({ runId, refreshSeq, refreshKey, onRefreshDone, onClos
           <span>总耗时 <span className="run-viewer-mono">{formatDuration(runElapsedMs(view, now))}</span></span>
           <span className="run-viewer-mono run-viewer-runid">run {view.runId}</span>
         </div>
+        <RunFlow view={view} />
         {view.reason !== '' && <div className="run-viewer-reason">{runStatusLabel(view.status)}原因：{view.reason}</div>}
         {view.leftover.length > 0 && (
           <section className="run-viewer-leftover">
             <div className="run-viewer-section-title">遗留问题</div>
-            <ol>{view.leftover.map((item, index) => <li key={index}>{item}</li>)}</ol>
+            <ol>{view.leftover.map((item, index) => <li key={index}><ConsoleMarkdown text={item} /></li>)}</ol>
           </section>
         )}
         {groups.map((group) => (
@@ -282,7 +285,7 @@ function RunCard({ node, busy, onAdopt }: {
   const action = adoptAction(node);
   const worktree = node.artifacts?.worktree ?? '';
   return (
-    <section className={`run-viewer-card${node.adopted ? ' adopted' : ''}`}>
+    <section id={nodeAnchorId(node.nodeId)} className={`run-viewer-card${node.adopted ? ' adopted' : ''}`}>
       <div className="run-viewer-card-head">
         <span className="run-viewer-agent-icon"><AgentIcon agent={node.agent} size={16} /></span>
         <div className="run-viewer-card-titles">

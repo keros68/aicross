@@ -219,3 +219,56 @@ export function formatStartedAt(iso: string): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} `
     + `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
+
+// ── 派发流程图（TASK-98）──────────────────────────────────────────────
+
+/** 流程图节点的状态色：未开始、运行中、完成、需修正、失败。 */
+export type FlowTone = 'idle' | 'running' | 'done' | 'fix' | 'fail';
+
+/** 整次派发已结束、这一路还停在运行中（引擎中途退出）：按已中断处理。 */
+export function flowInterrupted(node: RunViewNode, runStatus: string): boolean {
+  return node.status === 'pending' && runStatus !== 'running';
+}
+
+export function flowTone(node: RunViewNode, runStatus = 'running'): FlowTone {
+  if (node.skippedReason !== '' || node.status === 'draft') return 'idle';
+  if (node.status === 'pending') return flowInterrupted(node, runStatus) ? 'fail' : 'running';
+  if (node.status === 'done') return acceptanceVerdict(node) === 'NEEDS_FIX' ? 'fix' : 'done';
+  return 'fail';
+}
+
+export interface FlowStage {
+  stage: number;
+  title: string;
+  nodes: RunViewNode[];
+  /** 第几轮；修正轮生成的阶段从 2 起。 */
+  round: number;
+  /** 这一阶段开启了新的一轮（前面画回环标记）。 */
+  startsRound: boolean;
+}
+
+/** 按阶段排好并标出修正轮：某一阶段的角色在更早的阶段出现过，就是新一轮的开始
+ * （修正轮由引擎在图上追加执行、验收、验证节点，层级接着往后排）。 */
+export function flowStages(view: Pick<RunView, 'nodes'>): FlowStage[] {
+  const seen = new Set<string>();
+  let round = 1;
+  let roundRoles = new Set<string>();
+  return groupNodesByStage(view).map((group) => {
+    const roles = [...new Set(group.nodes.map((node) => node.role.trim()))];
+    const startsRound = roles.some((role) => role !== '' && roundRoles.has(role) && seen.has(role));
+    if (startsRound) {
+      round += 1;
+      roundRoles = new Set<string>();
+    }
+    roles.forEach((role) => {
+      seen.add(role);
+      roundRoles.add(role);
+    });
+    return { ...group, round, startsRound };
+  });
+}
+
+/** 节点在页面上的锚点 id，流程图点击后滚到对应卡片。 */
+export function nodeAnchorId(nodeId: string): string {
+  return `run-node-${nodeId}`;
+}

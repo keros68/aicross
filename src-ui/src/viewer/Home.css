@@ -89,6 +89,40 @@ th.home-col-time {
 
 .home-col-status {
   width: 1%;
+  text-align: right;
+}
+
+/* 进度列：每一路一个小圆点，颜色同查看页流程图。 */
+.home-col-flow {
+  width: 1%;
+  white-space: nowrap;
+}
+
+.home-flow {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.home-flow-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-3);
+  opacity: 0.45;
+}
+
+.home-flow-dot.flow-running { background: var(--accent); opacity: 1; animation: home-flow-pulse 1.8s ease-in-out infinite; }
+.home-flow-dot.flow-done    { background: var(--ok); opacity: 1; }
+.home-flow-dot.flow-fail    { background: var(--red); opacity: 1; }
+
+@keyframes home-flow-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .home-flow-dot.flow-running { animation: none; }
 }
 
 .home-filter-empty {

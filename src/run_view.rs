@@ -403,6 +403,16 @@ pub struct RunListItem {
     pub status: String,
     pub started_at: String,
     pub task_title: String,
+    /// 各路的角色、agent 与状态，按 run 摘要里的节点顺序；列表行画成一串小圆点。
+    pub nodes: Vec<RunListNode>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunListNode {
+    pub role: String,
+    pub agent: String,
+    pub status: String,
 }
 
 /// 首页列表条数上限：只展示最近 50 条，更早的仍在磁盘上，`aicross open <run_id>`
@@ -475,6 +485,15 @@ pub fn list_runs_at(root: &Path) -> Vec<RunListItem> {
         .map(|(run_id, run)| RunListItem {
             preset_name: preset_display_name(&presets, &run.preset_id),
             task_title: task_title(&run.original_request),
+            nodes: run
+                .nodes
+                .iter()
+                .map(|node| RunListNode {
+                    role: node.role.clone(),
+                    agent: node.agent.clone(),
+                    status: node.status.clone(),
+                })
+                .collect(),
             run_id,
             status: crate::engine::display_status(&run).to_string(),
             started_at: run.started_at,
@@ -1056,6 +1075,34 @@ mod tests {
         let items = list_runs_at(&root);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].run_id, "run-a");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn list_runs_carries_node_role_agent_and_status_in_order() {
+        let root = temp("list-runs-nodes");
+        let mut run = run_summary("run-n", "2026-10-01T08:00:00Z");
+        for (id, role, agent, status) in [("a", "执行", "codex", "done"), ("b", "验收", "kimi", "pending")] {
+            run.nodes.push(crate::engine::RunNode {
+                node_id: id.into(),
+                role: role.into(),
+                agent: agent.into(),
+                model: "m".into(),
+                status: status.into(),
+                ..Default::default()
+            });
+        }
+        let runs = root.join("runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        std::fs::write(runs.join("run-n.json"), serde_json::to_string(&run).unwrap()).unwrap();
+        let items = list_runs_at(&root);
+        assert_eq!(
+            items[0].nodes,
+            vec![
+                RunListNode { role: "执行".into(), agent: "codex".into(), status: "done".into() },
+                RunListNode { role: "验收".into(), agent: "kimi".into(), status: "pending".into() },
+            ]
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

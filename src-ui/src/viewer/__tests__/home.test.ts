@@ -6,6 +6,8 @@ import {
   filterRuns,
   runRowCells,
   runsOverview,
+  listNodeLabel,
+  listNodeTone,
   stageGridColumns,
 } from '../run-list';
 import type { RunListItem } from '../../tauri';
@@ -100,5 +102,17 @@ describe('查看页同阶段卡片栅格（fix-49-r4）', () => {
   it('0 或非整数按至少 1 列、向下取整', () => {
     expect(stageGridColumns(0)).toBe(stageGridColumns(1));
     expect(stageGridColumns(2.7)).toBe(stageGridColumns(2));
+  });
+});
+
+describe('记录行小圆点（TASK-98）', () => {
+  it('状态映射到颜色与说明', () => {
+    expect(['draft', 'pending', 'done', 'failed', 'no_changes', ''].map((status) => listNodeTone(status)))
+      .toEqual(['idle', 'running', 'done', 'fail', 'fail', 'idle']);
+    expect(listNodeLabel('pending')).toBe('运行中');
+    expect(listNodeLabel('no_changes')).toBe('执行没有产物');
+    expect(listNodeLabel('failed')).toBe('失败');
+    expect(listNodeTone('pending', 'failed')).toBe('fail');
+    expect(listNodeLabel('pending', 'failed')).toBe('已中断');
   });
 });

@@ -9,6 +9,8 @@ import {
   filterRuns,
   formatStartedAt,
   homeEmptyText,
+  listNodeLabel,
+  listNodeTone,
   runRowCells,
   runsOverview,
   type RunFilter,
@@ -70,6 +72,7 @@ export function Home({ active, list, refreshKey, onRefreshDone, onOpenRun }: Pro
                     <th className="home-col-time">时间</th>
                     <th className="home-col-mode">模式</th>
                     <th>任务</th>
+                    <th className="home-col-flow">进度</th>
                     <th className="home-col-status">状态</th>
                   </tr>
                 </thead>
@@ -98,6 +101,17 @@ export function Home({ active, list, refreshKey, onRefreshDone, onOpenRun }: Pro
                           </span>
                         </td>
                         <td className="home-col-task" title={cells.task}>{cells.task || '—'}</td>
+                        <td className="home-col-flow">
+                          <span className="home-flow">
+                            {(item.nodes ?? []).map((node, index) => (
+                              <span
+                                key={index}
+                                className={`home-flow-dot flow-${listNodeTone(node.status, item.status)}`}
+                                title={`${node.role} · ${node.agent} · ${listNodeLabel(node.status, item.status)}`}
+                              />
+                            ))}
+                          </span>
+                        </td>
                         <td className="home-col-status">
                           <span className={`pill${tone === 'pill-alert' ? ' alert' : ''}`}>{runStatusLabel(item.status)}</span>
                         </td>

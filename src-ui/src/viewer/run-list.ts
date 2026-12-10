@@ -67,3 +67,24 @@ export function stageGridColumns(columns: number): string {
   const gaps = (count - 1) * 12;
   return `repeat(auto-fill, minmax(max(240px, calc((100% - ${gaps}px) / ${count})), 1fr))`;
 }
+
+/** 列表行小圆点：与查看页流程图同一套状态色（列表没有审查结论，不区分需修正）。 */
+export function listNodeTone(status: string, runStatus = 'running'): 'idle' | 'running' | 'done' | 'fail' {
+  if (status === 'draft' || status === '') return 'idle';
+  if (status === 'pending') return runStatus === 'running' ? 'running' : 'fail';
+  if (status === 'done') return 'done';
+  return 'fail';
+}
+
+export function listNodeLabel(status: string, runStatus = 'running'): string {
+  if (status === 'pending' && runStatus !== 'running') return '已中断';
+  const labels: Record<string, string> = {
+    draft: '未开始',
+    pending: '运行中',
+    done: '完成',
+    no_changes: '执行没有产物',
+    unclear: '结论不明',
+    quota_exhausted: '额度用尽',
+  };
+  return labels[status] ?? (status === '' ? '未开始' : '失败');
+}

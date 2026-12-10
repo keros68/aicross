@@ -380,3 +380,147 @@
   color: var(--text-3);
   font: 12px var(--font-mono, monospace);
 }
+
+/* ── 派发流程图（TASK-98）：阶段从左到右，节点颜色表示状态，每个修正轮另起一行、行首标轮次。 ── */
+.run-flow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  row-gap: 10px;
+  margin-bottom: 16px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-panel);
+}
+
+.run-flow-stage {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.run-flow-link {
+  position: relative;
+  flex: 0 0 28px;
+  align-self: center;
+  height: 1px;
+  background: var(--border);
+}
+
+/* 箭头尖 */
+.run-flow-link::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  top: -3px;
+  border-left: 5px solid var(--border);
+  border-top: 3.5px solid transparent;
+  border-bottom: 3.5px solid transparent;
+}
+
+.run-flow-break {
+  flex-basis: 100%;
+  height: 0;
+}
+
+.run-flow-round {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-right: 10px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--warn) 14%, var(--bg-panel));
+  color: var(--warn);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.run-flow-node {
+  --flow: var(--text-3);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 240px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+  color: var(--text-1);
+  font: inherit;
+  text-align: left;
+}
+
+.run-flow-node:hover {
+  background: var(--bg-hover);
+}
+
+.run-flow-node:focus-visible {
+  outline: 2px solid var(--active-border);
+  outline-offset: 1px;
+}
+
+.run-flow-node.flow-running { --flow: var(--accent); border-color: var(--accent); }
+.run-flow-node.flow-done    { --flow: var(--ok); }
+.run-flow-node.flow-fix     { --flow: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); }
+.run-flow-node.flow-fail    { --flow: var(--red); border-color: color-mix(in srgb, var(--red) 45%, var(--border)); }
+.run-flow-node.flow-idle    { color: var(--text-3); border-style: dashed; }
+
+/* 运行中的节点只做边框外圈的轻微明暗，不做连线流动。 */
+.run-flow-node.flow-running {
+  animation: run-flow-pulse 1.8s ease-in-out infinite;
+}
+
+@keyframes run-flow-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 0%, transparent); }
+  50% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .run-flow-node.flow-running { animation: none; }
+}
+
+.run-flow-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--flow);
+}
+
+.run-flow-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.3;
+}
+
+.run-flow-role {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.run-flow-model {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-3);
+  font: 11px var(--font-mono);
+}
+
+.run-flow-state {
+  flex: 0 0 auto;
+  margin-left: 4px;
+  color: var(--flow);
+  font-size: 12px;
+}
+
+.run-flow-node.flow-idle .run-flow-state {
+  color: var(--text-3);
+}

@@ -524,6 +524,14 @@ export interface RunListItem {
   startedAt: string;
   /** 本次派发的任务名（原始需求第一行）。 */
   taskTitle: string;
+  /** 各路的角色、agent 与状态，按节点顺序；旧版引擎没有这一项。 */
+  nodes?: RunListNode[];
+}
+
+export interface RunListNode {
+  role: string;
+  agent: string;
+  status: string;
 }
 
 // ── TASK-37 查看器（镜像 src/run_view.rs 的 RunView / RunViewNode，

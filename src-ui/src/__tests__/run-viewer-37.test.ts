@@ -19,6 +19,9 @@ import {
   runElapsedMs,
   runStatusTone,
   runTaskTitle,
+  flowStages,
+  flowTone,
+  nodeAnchorId,
   stageColumnCount,
   verdictTone,
   independenceTone,
@@ -259,5 +262,44 @@ describe('run viewer data assembly (TASK-37)', () => {
     expect(formatTokens(9500)).toBe('9500');
     expect(formatTokens(95000)).toBe('95k');
     expect(formatTokens(1_234_567)).toBe('1.2m');
+  });
+});
+
+describe('派发流程图（TASK-98）', () => {
+  it('状态色：未开始、运行中、完成、需修正、失败；跳过的算未开始', () => {
+    expect(flowTone(node({ status: 'draft' }))).toBe('idle');
+    expect(flowTone(node({ status: 'pending' }))).toBe('running');
+    // 整次派发已结束、这一路还停在运行中：已中断。
+    expect(flowTone(node({ status: 'pending' }), 'failed')).toBe('fail');
+    expect(flowTone(node({ status: 'done' }))).toBe('done');
+    expect(flowTone(node({ status: 'done', role: '验收', reviewStructured: true, reviewErrors: ['x'] }))).toBe('fix');
+    expect(flowTone(node({ status: 'done', role: '验证', reviewStructured: true, reviewErrors: [] }))).toBe('done');
+    expect(flowTone(node({ status: 'failed', errorKind: 'timeout' }))).toBe('fail');
+    expect(flowTone(node({ status: 'quota_exhausted' }))).toBe('fail');
+    expect(flowTone(node({ status: 'done', skippedReason: '上游失败' }))).toBe('idle');
+  });
+
+  it('角色在更早阶段出现过即开启新一轮；同一轮内的后续阶段不重复计轮', () => {
+    const stages = flowStages({
+      nodes: [
+        node({ nodeId: 'p', stage: 1, role: '出方案' }),
+        node({ nodeId: 'e1', stage: 2, role: '执行' }),
+        node({ nodeId: 'a1', stage: 3, role: '验收' }),
+        node({ nodeId: 'v1', stage: 3, role: '验证' }),
+        node({ nodeId: 'e2', stage: 4, role: '执行' }),
+        node({ nodeId: 'a2', stage: 5, role: '验收' }),
+        node({ nodeId: 'e3', stage: 6, role: '执行' }),
+      ],
+    });
+    expect(stages.map((s) => [s.title, s.round, s.startsRound])).toEqual([
+      ['出方案', 1, false],
+      ['执行', 1, false],
+      ['验收', 1, false],
+      ['执行', 2, true],
+      ['验收', 2, false],
+      ['执行', 3, true],
+    ]);
+    expect(flowStages({ nodes: [] })).toEqual([]);
+    expect(nodeAnchorId('abc')).toBe('run-node-abc');
   });
 });
