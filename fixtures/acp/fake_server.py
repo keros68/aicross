@@ -23,6 +23,7 @@ agy_config = "--agy-config" in sys.argv
 other_session_permission = "--other-session-permission" in sys.argv
 start_file = next((arg.split("=", 1)[1] for arg in sys.argv if arg.startswith("--start-file=")), None)
 close_file = next((arg.split("=", 1)[1] for arg in sys.argv if arg.startswith("--close-file=")), None)
+report_model = next((arg.split("=", 1)[1] for arg in sys.argv if arg.startswith("--report-model=")), None)
 if start_file:
     with open(start_file, "a", encoding="utf-8") as target:
         target.write("start\n")
@@ -75,7 +76,12 @@ for line in sys.stdin:
             print(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "legacy server"}}), flush=True)
         else:
             config[request["params"]["configId"]] = request["params"]["value"]
-            print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}), flush=True)
+            result = {}
+            if report_model is not None and request["params"]["configId"] == "model":
+                # --report-model=<值>：设完模型后在配置项里报告这个当前模型（核对真身用）
+                result["configOptions"] = [{"id": "model", "category": "model", "currentValue": report_model,
+                                            "options": [{"value": "fake-model"}, {"value": "other-model"}]}]
+            print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}), flush=True)
     elif method == "session/set_model":
         model = request["params"]["modelId"]
         print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"models": {"availableModels": [{"modelId": model}]}}}), flush=True)

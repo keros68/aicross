@@ -37,6 +37,8 @@ pub(crate) enum ModelSource {
     StaticTable,
     /// Qoder 只能选档位：固定五档。
     QoderTiers,
+    /// ACP 登记表里的 agent：开一个空会话，从 `session/new` 的配置项读模型清单。
+    AcpSession,
 }
 
 /// 绝对路径兜底的基准目录（Windows 上 PATH 里常常没有）。
@@ -67,6 +69,126 @@ pub(crate) struct SupportedAgent {
     /// 固定四家：没装时探测报一条错误。清单里其余的 agent 没装是常态，
     /// 只记 `detected: false`，界面折叠，不报错。
     pub core: bool,
+    /// ACP 登记表里来的 agent：启动参数、厂商与登录提示。内置的为 None。
+    pub acp: Option<AcpLaunch>,
+}
+
+/// ACP 登记表里一项的启动方式（与 skill 的 `references/acp-agents.json` 同格式）。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AcpLaunch {
+    /// 按顺序找的命令名；`SupportedAgent::command` 是第一个。
+    pub find: &'static [&'static str],
+    /// 启动 ACP 服务的参数。
+    pub args: &'static [&'static str],
+    /// 工具只接一家时写的厂商；聚合型工具为 None，按模型 ID 认。
+    pub vendor: Option<&'static str>,
+    /// 未登录时提示的登录命令。
+    pub login: Option<&'static str>,
+}
+
+pub(crate) const ACP_NO_WORKTREE_REASON: &str = "ACP 登记的 agent 未实测命令执行，不支持 worktree 位置";
+/// 内置登记表：与 skill 同一份文件，随版本编入。
+const BUILTIN_ACP_REGISTRY: &str = include_str!("../skill-bundle/ai-cross/references/acp-agents.json");
+
+#[derive(serde::Deserialize)]
+struct RegistryItem {
+    id: String,
+    #[serde(default)]
+    name: String,
+    find: Vec<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    vendor: Option<String>,
+    #[serde(default)]
+    login: Option<String>,
+}
+
+fn leak(text: String) -> &'static str {
+    Box::leak(text.into_boxed_str())
+}
+
+/// 合并内置与用户的登记表（同 id 时用户覆盖内置），跳过与内置 agent 重名和格式不对的项。
+fn parse_registry(texts: &[&str]) -> Vec<SupportedAgent> {
+    let mut merged: Vec<RegistryItem> = Vec::new();
+    for text in texts {
+        let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(text) else { continue };
+        for item in items {
+            let Ok(item) = serde_json::from_value::<RegistryItem>(item) else { continue };
+            let valid_id = !item.id.is_empty()
+                && item.id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-');
+            if !valid_id || item.find.is_empty() || item.find.iter().any(|name| name.trim().is_empty()) {
+                continue;
+            }
+            if SUPPORTED_AGENTS.iter().any(|agent| agent.id.eq_ignore_ascii_case(&item.id)) {
+                continue;
+            }
+            merged.retain(|old| old.id != item.id);
+            merged.push(item);
+        }
+    }
+    merged
+        .into_iter()
+        .map(|item| {
+            let find: &'static [&'static str] =
+                Box::leak(item.find.into_iter().map(leak).collect::<Vec<_>>().into_boxed_slice());
+            let args: &'static [&'static str] =
+                Box::leak(item.args.into_iter().map(leak).collect::<Vec<_>>().into_boxed_slice());
+            SupportedAgent {
+                id: leak(item.id.clone()),
+                name: leak(if item.name.trim().is_empty() { item.id } else { item.name }),
+                command: find[0],
+                fallback: None,
+                version_arg: "--version",
+                models: ModelSource::AcpSession,
+                homepage: "",
+                untested: true,
+                native: false,
+                blind_only: None,
+                core: false,
+                acp: Some(AcpLaunch {
+                    find,
+                    args,
+                    vendor: item.vendor.filter(|v| !v.trim().is_empty()).map(leak),
+                    login: item.login.filter(|v| !v.trim().is_empty()).map(leak),
+                }),
+            }
+        })
+        .collect()
+}
+
+static REGISTRY: std::sync::RwLock<Option<&'static [SupportedAgent]>> = std::sync::RwLock::new(None);
+
+/// 重读登记表（资源探测开始时调用，用户改了 JSON 后点「刷新」即生效）。
+/// 上限：旧表不回收，每次重读泄漏几 KB；只在用户手动刷新时发生，不会累积成问题。
+pub(crate) fn reload_registry() -> &'static [SupportedAgent] {
+    let user = crate::paths::aicross_root()
+        .ok()
+        .and_then(|root| std::fs::read_to_string(root.join("skill").join("acp-agents.json")).ok())
+        .unwrap_or_default();
+    let agents: &'static [SupportedAgent] =
+        Box::leak(parse_registry(&[BUILTIN_ACP_REGISTRY, &user]).into_boxed_slice());
+    if let Ok(mut slot) = REGISTRY.write() {
+        *slot = Some(agents);
+    }
+    agents
+}
+
+fn registry() -> &'static [SupportedAgent] {
+    if let Some(agents) = REGISTRY.read().ok().and_then(|slot| *slot) {
+        return agents;
+    }
+    reload_registry()
+}
+
+/// 内置 agent 加 ACP 登记表里的 agent。
+pub(crate) fn all_agents() -> impl Iterator<Item = &'static SupportedAgent> {
+    SUPPORTED_AGENTS.iter().chain(registry().iter())
+}
+
+/// 是否是 ACP 登记表里来的 agent。
+pub(crate) fn is_acp_registry(id: &str) -> bool {
+    find(id).is_some_and(|agent| agent.acp.is_some())
 }
 
 pub(crate) const UNTESTED_BLIND_ONLY: &str = "未实测通道只接盲（只读、看不到项目）位置";
@@ -86,6 +208,7 @@ pub(crate) const SUPPORTED_AGENTS: &[SupportedAgent] = &[
         native: true,
         blind_only: None,
         core: true,
+        acp: None,
     },
     SupportedAgent {
         id: "codex",
@@ -99,6 +222,7 @@ pub(crate) const SUPPORTED_AGENTS: &[SupportedAgent] = &[
         native: true,
         blind_only: None,
         core: true,
+        acp: None,
     },
     SupportedAgent {
         id: "kimi",
@@ -116,6 +240,7 @@ pub(crate) const SUPPORTED_AGENTS: &[SupportedAgent] = &[
         native: true,
         blind_only: None,
         core: true,
+        acp: None,
     },
     SupportedAgent {
         id: "pi",
@@ -129,6 +254,7 @@ pub(crate) const SUPPORTED_AGENTS: &[SupportedAgent] = &[
         native: false,
         blind_only: None,
         core: true,
+        acp: None,
     },
     SupportedAgent {
         id: "agy",
@@ -147,6 +273,7 @@ pub(crate) const SUPPORTED_AGENTS: &[SupportedAgent] = &[
         // < 1.5.0 兜底说明；>= 1.5.0 按版本号在 seat_violation_for 中放开盲 / 只读 / 单写者。
         blind_only: Some(AGY_BLIND_ONLY_REASON),
         core: false,
+        acp: None,
     },
     SupportedAgent {
         id: "cursor",
@@ -160,6 +287,7 @@ pub(crate) const SUPPORTED_AGENTS: &[SupportedAgent] = &[
         native: false,
         blind_only: Some(UNTESTED_BLIND_ONLY),
         core: false,
+        acp: None,
     },
     SupportedAgent {
         id: "codebuddy",
@@ -173,6 +301,7 @@ pub(crate) const SUPPORTED_AGENTS: &[SupportedAgent] = &[
         native: false,
         blind_only: Some(UNTESTED_BLIND_ONLY),
         core: false,
+        acp: None,
     },
     SupportedAgent {
         id: "copilot",
@@ -186,6 +315,7 @@ pub(crate) const SUPPORTED_AGENTS: &[SupportedAgent] = &[
         native: false,
         blind_only: Some(UNTESTED_BLIND_ONLY),
         core: false,
+        acp: None,
     },
     SupportedAgent {
         id: "qoder",
@@ -199,15 +329,14 @@ pub(crate) const SUPPORTED_AGENTS: &[SupportedAgent] = &[
         native: false,
         blind_only: Some(UNTESTED_BLIND_ONLY),
         core: false,
+        acp: None,
     },
 ];
 
 /// 按 id 查表，大小写不敏感（手写的 `Codex` 与 `codex` 判成同一家）。
 pub(crate) fn find(id: &str) -> Option<&'static SupportedAgent> {
     let id = id.trim();
-    SUPPORTED_AGENTS
-        .iter()
-        .find(|agent| agent.id.eq_ignore_ascii_case(id))
+    all_agents().find(|agent| agent.id.eq_ignore_ascii_case(id))
 }
 
 /// 该 agent 只接盲位置时的原因。
@@ -277,6 +406,9 @@ pub(crate) fn seat_violation_for(
     let Some(entry) = find(agent) else {
         return None;
     };
+    if entry.acp.is_some() {
+        return (visibility != "盲" && !matches!(write, "" | "只读" | "单写者")).then_some(ACP_NO_WORKTREE_REASON);
+    }
     if entry.id == "agy" {
         if !agy_at_least_1_5(agy_version) {
             return (visibility != "盲").then_some(AGY_BLIND_ONLY_REASON);
@@ -323,6 +455,9 @@ pub(crate) fn resolve_program(id: &str) -> Option<PathBuf> {
     }
     if let Some(fallback) = fallback_path(entry.id).filter(|path| path.is_file()) {
         return Some(fallback);
+    }
+    if let Some(launch) = entry.acp {
+        return launch.find.iter().find_map(|name| crate::channels::resolve_binary(name, None).ok());
     }
     crate::channels::resolve_binary(entry.command, desktop_bundled(entry.id)).ok()
 }
@@ -499,6 +634,39 @@ pub(crate) fn fallback_path(id: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task95_registry_merges_user_over_builtin_and_skips_builtin_ids() {
+        let builtin = r#"[{"id":"qwen","name":"Qwen Code","find":["qwen"],"args":["--acp"],"vendor":"Alibaba"},
+                          {"id":"codebuddy","find":["codebuddy"],"args":["--acp"]}]"#;
+        let user = r#"[{"id":"qwen","find":["my-qwen"],"args":["acp"]},{"id":"Bad Id","find":["x"]},
+                       {"id":"mine","find":["mine"]}, {"id":"empty","find":[]}]"#;
+        let agents = parse_registry(&[builtin, user]);
+        let ids: Vec<&str> = agents.iter().map(|agent| agent.id).collect();
+        assert_eq!(ids, vec!["qwen", "mine"]);
+        let qwen = &agents[0];
+        assert_eq!(qwen.command, "my-qwen");
+        assert_eq!(qwen.acp.unwrap().args, &["acp"]);
+        assert_eq!(qwen.acp.unwrap().vendor, None);
+        assert_eq!(qwen.name, "qwen");
+        assert!(qwen.untested && qwen.models == ModelSource::AcpSession);
+    }
+
+    #[test]
+    fn task95_builtin_registry_parses_and_has_no_builtin_ids() {
+        let agents = parse_registry(&[BUILTIN_ACP_REGISTRY]);
+        assert!(!agents.is_empty());
+        assert!(agents.iter().all(|agent| SUPPORTED_AGENTS.iter().all(|builtin| builtin.id != agent.id)));
+    }
+
+    #[test]
+    fn task95_registry_agents_take_blind_read_and_single_writer_but_not_worktree() {
+        let registered = reload_registry().first().expect("内置登记表非空").id;
+        assert_eq!(seat_violation_for(registered, "盲", "", None), None);
+        assert_eq!(seat_violation_for(registered, "共享", "只读", None), None);
+        assert_eq!(seat_violation_for(registered, "共享", "单写者", None), None);
+        assert_eq!(seat_violation_for(registered, "共享", "worktree", None), Some(ACP_NO_WORKTREE_REASON));
+    }
 
     #[test]
     fn desktop_bundled_prefers_newest_version_dir() {

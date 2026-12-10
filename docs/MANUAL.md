@@ -110,6 +110,8 @@ claude 的 `fable` / `opus` / `sonnet` / `haiku` 是别名，真身记在
 
 按名字找模型：`aicross resources find claude 5.5` 在所有 agent 下找，不只看名字相同的 agent；同一个模型可能经 pi、Antigravity 等几个 agent 都能用。结果列出每个模型经哪个 agent 用、当前状态，以及可直接交给 `aicross dispatch --seat` 的目标；对上多个时由用户挑。skill 在用户点名模型时先跑它，再说有没有。
 
+支持 ACP 的工具也能接入：skill 的 `references/acp-agents.json` 登记了 Qwen Code、Grok Build、DeepSeek Harness、MiniMax Code、OpenCode、Hermes Agent，用户可以在 `~/.aicross/skill/acp-agents.json` 里按同样格式追加或覆盖（每项写 `id`、`find`、`args`，可选 `vendor`、`login`）。改完在本机模型页点「刷新」即生效。这些工具在本机模型页标「ACP 登记」与「未实测」；探测时各开一个空会话读模型清单，不发提示词，部分工具会把这个空会话记进自己的历史。派发一律走 ACP：读文件放行，单写者位置放行改文件，跑命令与其余请求一律拒绝；可以放进盲、只读、单写者位置，不能放进 worktree 位置。真身只认对方会话报告的当前模型，对方不报告时不核对。
+
 agent 装在 PATH 以外的目录时探测不到，本机模型页写明「没找到 <命令>」。在该 agent 的卡片或「未安装」行点「指定路径」，填可执行文件的完整路径，保存后重新探测；探测、测试、派发都先用这个路径。命令行：`aicross resources set-path <agent> [<路径>]`，不给路径即清除。以前探测到过、这次没找到的 agent 不折叠进「未安装」，留在主列表里显示原因。
 
 ## 使用记录与用途标注
@@ -287,6 +289,7 @@ aicross 在项目里只建一个目录 `.aicross/`：
 | 角色 | 出方案 / 执行 / 验收 / 验证 / 拆分 / 顾问 / 仲裁 | 角色配置、`src/orchestration.rs` |
 | 引擎派发行为的设置 | 派发设置（顶栏「设置」） | 设置对话框、`aicross config` |
 | 内置 agent 显示名 | Claude Code / Codex / Kimi Code / pi agent | 资源输出、查看页副标题 |
+| agent 来源 | 内置 / ACP 登记 | 本机模型页、资源输出的 `kind` |
 | 用户对话、装 ai-cross skill 的软件 | 主 agent | 开始页、顶栏、`--host` |
 | 被派去干活、审查的 agent | 副 agent | 开始页 |
 | 可见性 | 共享 / 盲 | 图文件、查看页卡片 |

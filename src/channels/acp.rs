@@ -106,6 +106,10 @@ pub enum AcpErrorKind {
     Timeout,
     Cancelled,
     ForeignSession,
+    /// 对方要求登录（探测 ACP 登记的 agent 时用）。
+    Auth,
+    /// 对方会话报告的当前模型与请求的不同（ACP 登记的 agent）。
+    IdentityMismatch,
 }
 #[derive(Clone, Debug)]
 pub struct AcpError {
@@ -154,6 +158,8 @@ struct AcpClient {
 #[derive(Default)]
 struct SessionState {
     model: String,
+    /// 对方报告的当前模型（session/new 或设模型后回的配置项）；对方不报告时为空。
+    reported_model: String,
     config_options: Vec<Value>,
     /// 经 session/resume 接回的会话（不是本进程 session/new 建的）。
     resumed: bool,
@@ -188,11 +194,12 @@ fn pool() -> &'static Mutex<HashMap<String, Arc<ClientSlot>>> {
 /// 避免受用户 `trustedWorkspaces` 影响；若本机 agy 版本过低不支持 `acp` 子命令，启动失败自动回退一次性 CLI）；
 /// claude / codex 只在 interactive 会话走 ACP——流水线里的盲节点仍用一次性 CLI（claude 盲审 `--tools ""` 无工具，
 /// ACP 适配器做不到）。
+/// ACP 登记表里的 agent 只有 ACP 这一种调用方式。
 pub fn supports(agent: &str, interactive: bool) -> bool {
     match super::normalize_agent(agent) {
         "kimi" | "agy" => true,
         "claude" | "codex" => interactive,
-        _ => false,
+        other => crate::agent_catalog::is_acp_registry(other),
     }
 }
 
@@ -259,6 +266,13 @@ pub fn run(
     if let Some(client) = guard.as_mut() {
         client.interactive = None;
     }
+    // ACP 登记的 agent 没有一次性命令行可回退：可回退的错误按本轮失败报
+    let result = match result {
+        Err(error) if error.permits_fallback() && crate::agent_catalog::is_acp_registry(agent) => {
+            Err(AcpError::new(AcpErrorKind::Turn, error.message))
+        }
+        other => other,
+    };
     if result
         .as_ref()
         .is_err_and(|e| matches!(e.kind, AcpErrorKind::Process | AcpErrorKind::Timeout))
@@ -354,6 +368,13 @@ fn start_agent(
     // kimi 与 agy 原生内置 `acp` 子命令，直接拉起未修改的官方可执行文件。
     let (program, args) = match normalized.as_str() {
         "claude" | "codex" => (adapter_program(&normalized, &super::acp_setup::resolve_adapter)?, Vec::new()),
+        id if crate::agent_catalog::is_acp_registry(id) => {
+            let launch = crate::agent_catalog::find(id).and_then(|entry| entry.acp).expect("登记表里的 agent");
+            let program = crate::agent_catalog::resolve_program(id).ok_or_else(|| {
+                AcpError::new(AcpErrorKind::Process, format!("没找到 {}", launch.find.join(" / ")))
+            })?;
+            (program, launch.args.iter().map(|arg| arg.to_string()).collect())
+        }
         "agy" => {
             let program = super::resolve_binary("agy", crate::agent_catalog::fallback_path("agy"))
                 .map_err(|e| AcpError::new(AcpErrorKind::Process, e))?;
@@ -508,8 +529,10 @@ impl AcpClient {
             },
         };
         if let Some(config_options) = new_config_options {
+            let reported_model = current_model_of(&config_options);
             self.sessions.insert(session_id.clone(), SessionState {
                 model: String::new(),
+                reported_model,
                 config_options,
                 resumed,
             });
@@ -542,12 +565,25 @@ impl AcpClient {
         };
         let usage_node = response.pointer("/result/usage");
         let usage = parse_usage(usage_node);
+        // ACP 登记的 agent：真身只认对方会话报告的当前模型，与请求不符判真身不符
+        let identity = if crate::agent_catalog::is_acp_registry(&self.agent) {
+            let reported = self.sessions.get(&session_id).map(|state| state.reported_model.clone()).unwrap_or_default();
+            if !reported.is_empty() && !model.is_empty() && !same_model_id(&reported, model) {
+                return Err(AcpError::new(
+                    AcpErrorKind::IdentityMismatch,
+                    format!("请求 {model}，对方会话报告的当前模型是 {reported}"),
+                ));
+            }
+            reported
+        } else {
+            reported_model(&response, model)
+        };
         Ok(AcpOutput {
             channel: ChannelOutput {
                 text,
                 session_id,
                 usage,
-                identity: reported_model(&response, model),
+                identity,
                 usage_unreported: self.agent == "kimi"
                     && !matches!(usage_node, Some(value) if value.is_object()),
             },
@@ -601,6 +637,16 @@ impl AcpClient {
                 json!({"sessionId":session_id,"configId":config_id,"value":value}),
                 deadline, None, writable, blind, cancel_key, None,
             );
+            // 设完模型后对方回的配置项才算它报告的当前模型；不回配置项时记为未知，不拿请求值充数
+            let reported = configured
+                .as_ref()
+                .ok()
+                .and_then(|response| response.pointer("/result/configOptions").and_then(Value::as_array))
+                .map(|options| current_model_of(options))
+                .unwrap_or_default();
+            if let Some(state) = self.sessions.get_mut(session_id) {
+                state.reported_model = reported;
+            }
             if configured.is_err() {
                 let legacy = self.request(
                     "session/set_model",
@@ -940,7 +986,7 @@ impl AcpClient {
         let allow = if is_read_request(message) {
             true
         } else if writable && !blind {
-            if self.agent == "agy" {
+            if self.agent == "agy" || crate::agent_catalog::is_acp_registry(&self.agent) {
                 is_edit_request(message)
             } else {
                 true
@@ -1077,6 +1123,99 @@ fn permission_options(message: &Value) -> Vec<PermissionOption> {
                 })
         })
         .unwrap_or_default()
+}
+
+/// 配置项里模型那一项的 currentValue。
+fn current_model_of(options: &[Value]) -> String {
+    options
+        .iter()
+        .find(|option| {
+            option.get("category").and_then(Value::as_str) == Some("model")
+                || option.get("id").and_then(Value::as_str) == Some("model")
+        })
+        .and_then(|option| option.get("currentValue").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// `kimi-code/k3.1-pro` 与 `k3.1-pro` 视为同一个：去掉 provider 前缀、不分大小写。
+fn same_model_id(left: &str, right: &str) -> bool {
+    let tail = |value: &str| value.trim().rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    tail(left) == tail(right)
+}
+
+/// 探测 ACP 登记的 agent：开一个空会话读模型清单（值与显示名）和当前模型，不发提示词。
+/// 工作目录是 `$AICROSS_HOME/scratch/acp-probe/<id>`；部分工具会把这个空会话记进自己的历史。
+pub(crate) fn probe_models(agent: &str) -> Result<(Vec<(String, String)>, Option<String>), AcpError> {
+    let dir = crate::paths::aicross_root()
+        .map_err(|e| AcpError::new(AcpErrorKind::Process, e))?
+        .join("scratch")
+        .join("acp-probe")
+        .join(agent);
+    std::fs::create_dir_all(&dir).map_err(|e| AcpError::new(AcpErrorKind::Process, format!("建探测目录失败：{e}")))?;
+    let timeout = Duration::from_secs(25);
+    let deadline = Instant::now() + timeout;
+    let mut client = start_agent(agent, "", &dir, timeout, false, true).map_err(auth_or)?;
+    let response = client
+        .request("session/new", json!({"cwd":dir,"mcpServers":[]}), deadline, None, false, true, "", None)
+        .map_err(auth_or)?;
+    let options = response.pointer("/result/configOptions").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut models: Vec<(String, String)> = options
+        .iter()
+        .find(|option| {
+            option.get("category").and_then(Value::as_str) == Some("model")
+                || option.get("id").and_then(Value::as_str) == Some("model")
+        })
+        .and_then(|option| option.get("options").and_then(Value::as_array))
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|value| {
+                    let id = value.get("value").and_then(Value::as_str)?;
+                    let name = value.get("name").and_then(Value::as_str).unwrap_or("");
+                    Some((id.to_string(), name.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut current = Some(current_model_of(&options)).filter(|value| !value.is_empty());
+    if models.is_empty() {
+        // 旧版协议：models.availableModels
+        if let Some(legacy) = response.pointer("/result/models") {
+            models = legacy
+                .get("availableModels")
+                .and_then(Value::as_array)
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(|value| {
+                            let id = value.get("modelId").and_then(Value::as_str)?;
+                            Some((id.to_string(), value.get("name").and_then(Value::as_str).unwrap_or("").to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            current = current.or_else(|| legacy.get("currentModelId").and_then(Value::as_str).map(str::to_string));
+        }
+    }
+    if let Some(id) = response.pointer("/result/sessionId").and_then(Value::as_str) {
+        if client.can_close_session {
+            let _ = client.request("session/close", json!({"sessionId":id}), deadline, None, false, true, "", None);
+        }
+    }
+    Ok((models, current))
+}
+
+/// 报错文本像未登录时改记为 Auth。
+fn auth_or(error: AcpError) -> AcpError {
+    let lower = error.message.to_ascii_lowercase();
+    let auth = ["auth", "login", "log in", "sign in", "unauthorized"].iter().any(|sign| lower.contains(sign))
+        || error.message.contains("登录");
+    if auth {
+        AcpError::new(AcpErrorKind::Auth, error.message)
+    } else {
+        error
+    }
 }
 
 fn option_values(option: &Value) -> Vec<String> {
@@ -1881,6 +2020,46 @@ mod tests {
         assert_eq!(reported_model(&generations, "claude-opus-5"), "claude-opus-5");
         assert_eq!(normalize_cwd("C:\\Users\\Me\\Proj\\"), "c:/users/me/proj");
         assert_eq!(normalize_cwd("/work/Foo/"), "/work/Foo");
+    }
+    #[test]
+    fn task95_registry_agent_single_writer_allows_edit_and_rejects_execute() {
+        let _pool = test_pool_guard();
+        let cwd = std::env::current_dir().unwrap();
+        let Some(mut client) = fake_client() else { return };
+        let registered = crate::agent_catalog::reload_registry().first().expect("内置登记表非空").id;
+        client.agent = registered.to_string();
+        assert!(supports(registered, false));
+        assert!(!supports("no-such-agent", false));
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        let edit = client.prompt("fake-model", None, "edit", &cwd, deadline(), "高", true, false, "").unwrap();
+        assert_eq!(edit.channel.text, "turn-1:once");
+        let execute = client
+            .prompt("fake-model", Some(&edit.channel.session_id), "execute", &cwd, deadline(), "高", true, false, "")
+            .unwrap();
+        assert_eq!(execute.channel.text, "turn-2:no");
+        let read_only_edit = client
+            .prompt("fake-model", Some(&edit.channel.session_id), "edit", &cwd, deadline(), "高", false, false, "")
+            .unwrap();
+        assert_eq!(read_only_edit.channel.text, "turn-3:no");
+        // 设完模型对方没回配置项：真身未知，不拿请求值充数
+        assert_eq!(edit.channel.identity, "");
+    }
+    #[test]
+    fn task95_registry_agent_identity_comes_from_reported_model() {
+        let _pool = test_pool_guard();
+        let cwd = std::env::current_dir().unwrap();
+        let registered = crate::agent_catalog::reload_registry().first().expect("内置登记表非空").id;
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        let Some(mut client) = fake_client_with(&["--report-model=fake-model"]) else { return };
+        client.agent = registered.to_string();
+        let ok = client.prompt("fake-model", None, "read", &cwd, deadline(), "高", false, true, "").unwrap();
+        assert_eq!(ok.channel.identity, "fake-model");
+        let Some(mut client) = fake_client_with(&["--report-model=other-model"]) else { return };
+        client.agent = registered.to_string();
+        let error = client.prompt("fake-model", None, "read", &cwd, deadline(), "高", false, true, "").unwrap_err();
+        assert_eq!(error.kind, AcpErrorKind::IdentityMismatch);
+        assert!(same_model_id("kimi-code/k3.1-pro", "K3.1-PRO"));
+        assert!(!same_model_id("kimi-code/k3.1-pro", "k3"));
     }
     #[test]
     fn edit_requests_are_recognised_by_kind_or_by_kimi_title() {

@@ -3227,7 +3227,9 @@ fn run_one_attempt(
         None
     };
     // interactive 会话不看 ACP 开关：interactive 的授权询问只有 ACP 能接；失败照常回退一次性 CLI。
-    let uses_acp = (settings.acp_enabled || node.interactive) && channels::acp::supports(&node.agent, node.interactive);
+    // ACP 登记表里的 agent 只能走 ACP，不看开关。
+    let uses_acp = (settings.acp_enabled || node.interactive || crate::agent_catalog::is_acp_registry(&node.agent))
+        && channels::acp::supports(&node.agent, node.interactive);
     if needs_oneshot && !uses_acp && node.previous_runner == "acp" {
         (oneshot_session, oneshot_outbound) = reset_acp_fallback(&prompt);
         append_runner_note(&mut runner_note, "本轮不走 ACP，旧 ACP 会话已重置，改一次性完整上下文");
@@ -3292,9 +3294,12 @@ fn run_one_attempt(
             }
             AcpResolution::Failed(acp_error) => {
                 timed_out = acp_error.kind == channels::acp::AcpErrorKind::Timeout;
+                let mismatch = acp_error.kind == channels::acp::AcpErrorKind::IdentityMismatch;
                 error = acp_error.message;
                 status = if timed_out {
                     "timeout".into()
+                } else if mismatch {
+                    "identity_mismatch".into()
                 } else {
                     "error".into()
                 };

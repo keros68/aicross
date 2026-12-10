@@ -92,6 +92,8 @@ pub(crate) const AGENT_NAME_PI: &str = "pi agent";
 /// （`agent_catalog::SUPPORTED_AGENTS`）来；上面四个显示名常量与清单一致，
 /// 由 `task61_catalog_names_match_resource_constants` 钉住。
 const AGENT_KIND_BUILTIN: &str = "内置";
+/// ACP 登记表（skill 的 `acp-agents.json` 与用户的同名文件）里来的 agent。
+const AGENT_KIND_ACP: &str = "ACP 登记";
 
 /// 新 agent 的模型厂商按模型名推（TASK-61）：认不出的记「未知」——
 /// 不进验收 / 验证位，只能当执行位。
@@ -880,12 +882,17 @@ fn verification_rank(verification: &str) -> u8 {
 pub fn ensure_agents(store: &mut ResourceStore) {
     store.version = 1;
     store.agents.retain(|agent| agent.id != "cc-switch");
-    for entry in crate::agent_catalog::SUPPORTED_AGENTS {
+    // 用户从登记表里删掉的 agent 不再列出
+    store
+        .agents
+        .retain(|agent| agent.kind != AGENT_KIND_ACP || crate::agent_catalog::is_acp_registry(&agent.id));
+    for entry in crate::agent_catalog::all_agents() {
+        let kind = if entry.acp.is_some() { AGENT_KIND_ACP } else { AGENT_KIND_BUILTIN };
         if store.agents.iter().all(|agent| agent.id != entry.id) {
             store.agents.push(ResourceAgent {
                 id: entry.id.to_string(),
                 name: entry.name.to_string(),
-                kind: AGENT_KIND_BUILTIN.to_string(),
+                kind: kind.to_string(),
                 detected: false,
                 version: "未检测".to_string(),
                 models: Vec::new(),
@@ -898,8 +905,8 @@ pub fn ensure_agents(store: &mut ResourceStore) {
             agent.name = entry.name.to_string();
             agent.untested = entry.untested;
             agent.homepage = entry.homepage.to_string();
-            if agent.kind.trim().is_empty() {
-                agent.kind = AGENT_KIND_BUILTIN.to_string();
+            if agent.kind.trim().is_empty() || entry.acp.is_some() {
+                agent.kind = kind.to_string();
             }
         }
     }
@@ -930,10 +937,7 @@ fn resolve_cli(name: &str) -> Option<PathBuf> {
     // 支持清单里的 agent 统一走 `agent_catalog::resolve_program`（兜底路径
     // 优先，再查 PATH）：kimi 要原生 exe，agy 在 Windows 上 PATH 里常常没有；
     // 派发与冒烟对 agy 用同一个函数，三处结果一致。
-    if let Some(entry) = crate::agent_catalog::SUPPORTED_AGENTS
-        .iter()
-        .find(|entry| entry.command == name)
-    {
+    if let Some(entry) = crate::agent_catalog::all_agents().find(|entry| entry.command == name) {
         return crate::agent_catalog::resolve_program(entry.id);
     }
     let lookup = if cfg!(windows) { "where.exe" } else { "which" };
@@ -1091,6 +1095,14 @@ fn prepare_plain_detection(agent_id: &str) -> PreparedAgentDetection {
         }
         (Some(ModelSource::StaticTable), Some(_)) => Some(static_table_models(agent_id)),
         (Some(ModelSource::QoderTiers), Some(_)) => Some(Ok(qoder_tier_models())),
+        (Some(ModelSource::AcpSession), Some(_)) => match detect_acp(agent_id) {
+            Ok(models) => Some(Ok(models)),
+            // 读不到清单（多半未登录或启动参数不对）：照列、清单为空，原因写进错误
+            Err(error) => {
+                missing_error = Some(format!("探测 {agent_id} 失败：{error}"));
+                Some(Ok(Vec::new()))
+            }
+        },
         _ => Some(Ok(Vec::new())),
     };
     PreparedAgentDetection {
@@ -1410,6 +1422,36 @@ fn listed_model(id: &str, agent: &str, thinking: &str, source: &str, meta: &str)
         source,
         meta,
     )
+}
+
+/// ACP 登记表里的 agent：开一个空会话读 `session/new` 的模型清单，不发提示词。
+/// 厂商按登记表写的，没写按模型 ID 认。
+fn detect_acp(agent_id: &str) -> Result<Vec<ResourceModel>, String> {
+    let entry = crate::agent_catalog::find(agent_id).ok_or_else(|| format!("未知 agent：{agent_id}"))?;
+    let launch = entry.acp.ok_or_else(|| format!("{agent_id} 不在 ACP 登记表里"))?;
+    let (values, current) = crate::channels::acp::probe_models(agent_id).map_err(|error| match launch.login {
+        Some(login) if error.kind == crate::channels::acp::AcpErrorKind::Auth => {
+            format!("{}；登录：{login}", error.message)
+        }
+        _ => error.message,
+    })?;
+    let source = source_read("ACP session/new");
+    let with_vendor = |id: &str, name: &str| {
+        let mut model = listed_model(id, agent_id, "支持", &source, name);
+        if let Some(vendor) = launch.vendor {
+            model.vendor = vendor.to_string();
+        }
+        model
+    };
+    let mut models: Vec<ResourceModel> = values.iter().map(|(id, name)| with_vendor(id, name)).collect();
+    if models.is_empty() {
+        // 不列清单的工具：把当前模型当唯一可选项
+        models.extend(current.as_deref().map(|current| with_vendor(current, "")));
+    }
+    if models.is_empty() {
+        return Err("ACP 会话没有列出模型".into());
+    }
+    Ok(models)
 }
 
 fn detect_agy(binary: &Path) -> Result<Vec<ResourceModel>, String> {
@@ -2253,6 +2295,48 @@ fn claude_base_url_from_settings(contents: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// ACP 登记的 agent 冒烟：只有 ACP 这一种调用方式，盲跑、只读，在专属空目录里。
+/// 真身只认对方会话报告的当前模型，不符由 acp 层判失败；对方不报告时在 meta 注明。
+fn run_smoke_acp(model: &ResourceModel, registry_key: Option<&str>) -> Result<SmokeSuccess, String> {
+    let timeout = Duration::from_secs(SMOKE_TIMEOUT_SECS);
+    let scratch = match aicross_root() {
+        Ok(root) => SmokeScratch::create_in_with(&root, &model.agent, timeout, || {
+            registry_key.is_some_and(crate::dispatch::is_cancelled)
+        })?,
+        Err(_) => None,
+    };
+    let temp = std::env::temp_dir();
+    let cwd = scratch.as_ref().map_or(temp.as_path(), SmokeScratch::path).to_path_buf();
+    let result = channels::acp::run(
+        &model.agent,
+        &model.provider,
+        &model.id,
+        None,
+        SMOKE_PROMPT,
+        &cwd,
+        timeout,
+        "低",
+        false,
+        true,
+        false,
+        registry_key.unwrap_or(""),
+        crate::process::ProcessActivity::new(),
+    );
+    channels::acp::close_by_cwd(&cwd);
+    drop(scratch);
+    match result {
+        Ok(output) => {
+            let unreported = output.channel.identity.is_empty();
+            Ok(SmokeSuccess {
+                identity: output.channel.identity,
+                meta_marker: unreported.then(|| "未核对真身（对方未报告当前模型）".to_string()),
+            })
+        }
+        Err(error) if error.kind == channels::acp::AcpErrorKind::Timeout => Err(smoke_timeout_error()),
+        Err(error) => Err(error.message),
+    }
+}
+
 /// 手动冒烟：不进进程注册表（冒烟是一发短请求，无需叫停入口）。
 fn run_smoke(model: &ResourceModel) -> Result<SmokeSuccess, String> {
     run_smoke_registered(model, None)
@@ -2269,6 +2353,9 @@ fn run_smoke_registered(
     model: &ResourceModel,
     registry_key: Option<&str>,
 ) -> Result<SmokeSuccess, String> {
+    if crate::agent_catalog::is_acp_registry(&model.agent) {
+        return run_smoke_acp(model, registry_key);
+    }
     let session_dir = aicross_root().ok().map(|root| root.join("sessions").join("smoke"));
     if let Some(dir) = &session_dir {
         let _ = fs::create_dir_all(dir);
@@ -2910,8 +2997,7 @@ pub(crate) fn agent_state_note(agent: &ResourceAgent) -> String {
 /// 用户为支持清单里某个 agent 指定、且文件存在的可执行文件（TASK-66）。
 /// `command` 按命令名或 id 认；探测、派发、冒烟找程序时先查这里。
 pub(crate) fn custom_program(command: &str) -> Option<PathBuf> {
-    let entry = crate::agent_catalog::SUPPORTED_AGENTS
-        .iter()
+    let entry = crate::agent_catalog::all_agents()
         .find(|entry| entry.command.eq_ignore_ascii_case(command) || entry.id.eq_ignore_ascii_case(command))?;
     let path = crate::paths::aicross_root().ok()?.join("resources.json");
     custom_program_in(&path, entry.id)
@@ -3136,6 +3222,8 @@ fn detect_all_resources_inner(
     extra_hosts: Option<Vec<String>>,
     prepare: &(dyn Fn(&str) -> PreparedDetection + Sync),
 ) -> Result<ResourceOperation, String> {
+    // 用户改了 ACP 登记表后点「刷新」即生效
+    crate::agent_catalog::reload_registry();
     // agent 清单先在锁内取齐（ensure_agents 可能补内置骨架），探测全部
     // 放到锁外，不把其他写方挡在锁外几十秒。
     let ids = {
@@ -4271,9 +4359,10 @@ model = "kimi-for-coding"
             .iter()
             .map(|agent| (agent.id.as_str(), agent.detected))
             .collect();
-        // TASK-61：支持清单里其余五家按未安装列出。
+        // TASK-61：支持清单里其余五家按未安装列出；TASK-95 起 ACP 登记的排在后面，假探测下都未安装。
+        assert!(detected[9..].iter().all(|(_, found)| !found));
         assert_eq!(
-            detected,
+            detected[..9].to_vec(),
             vec![
                 ("claude", true), ("codex", true), ("kimi", false), ("pi", true),
                 ("agy", false), ("cursor", false), ("codebuddy", false), ("copilot", false),
@@ -4337,9 +4426,10 @@ model = "kimi-for-coding"
             .iter()
             .map(|agent| (agent.id.as_str(), agent.detected))
             .collect();
-        // TASK-61：支持清单里其余五家按未安装列出。
+        // TASK-61：支持清单里其余五家按未安装列出；TASK-95 起 ACP 登记的排在后面，假探测下都未安装。
+        assert!(detected[9..].iter().all(|(_, found)| !found));
         assert_eq!(
-            detected,
+            detected[..9].to_vec(),
             vec![
                 ("claude", true), ("codex", false), ("kimi", false), ("pi", true),
                 ("agy", false), ("cursor", false), ("codebuddy", false), ("copilot", false),
@@ -5415,9 +5505,10 @@ model = "kimi-for-coding"
             .iter()
             .map(|agent| (agent.id.as_str(), agent.name.as_str()))
             .collect();
-        // TASK-61：骨架按支持清单补齐，固定四家在前、名称不变
+        // TASK-61：骨架按支持清单补齐，固定四家在前、名称不变；TASK-95 起 ACP 登记的排在内置九家之后
+        assert_eq!(names.len(), crate::agent_catalog::all_agents().count());
         assert_eq!(
-            names,
+            names[..9].to_vec(),
             vec![
                 ("claude", "Claude Code"),
                 ("codex", "Codex"),

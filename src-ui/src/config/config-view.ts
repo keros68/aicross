@@ -199,6 +199,11 @@ export function isUntested(agent: Pick<ResourceAgentEntry, 'untested'>): boolean
   return agent.untested === true;
 }
 
+/** ACP 登记表里来的 agent（TASK-95）；旧引擎没有 kind 字段时按否。 */
+export function isAcpRegistered(agent: Pick<ResourceAgentEntry, 'kind'>): boolean {
+  return agent.kind === 'ACP 登记';
+}
+
 /** 官网地址；旧引擎没有 homepage 字段时为空串。 */
 export function agentHomepage(agent: Pick<ResourceAgentEntry, 'homepage'>): string {
   return (agent.homepage ?? '').trim();

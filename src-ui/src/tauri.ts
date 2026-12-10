@@ -333,6 +333,8 @@ export interface ResourceAgentEntry {
   homepage?: string;
   /** 用户指定的可执行文件路径（TASK-66）；没指定为空串，旧引擎没有。 */
   custom_path?: string;
+  /** 来源：「内置」或「ACP 登记」（TASK-95）；旧引擎没有。 */
+  kind?: string;
 }
 
 export interface ResourcesOutput {

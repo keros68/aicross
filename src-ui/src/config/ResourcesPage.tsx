@@ -26,6 +26,7 @@ import {
   isListed,
   isUnavailable,
   isUntested,
+  isAcpRegistered,
   notInstalledText,
   readAgentOpen,
   writeAgentOpen,
@@ -660,6 +661,7 @@ export function ResourcesPage({ active, host, refreshKey, onRefreshDone, onDetec
                     <AgentIcon agent={agent.id} size={24} />
                     <span className="card-title">{agent.name || agent.id}</span>
                     {isUntested(agent) && <span className="pill muted">未实测</span>}
+                    {isAcpRegistered(agent) && <span className="pill muted">ACP 登记</span>}
                     {versionText(agent.version) !== '' && <span className="pill mono">{versionText(agent.version)}</span>}
                     <span className="cfg-spacer" />
                     {stats}
@@ -689,6 +691,7 @@ export function ResourcesPage({ active, host, refreshKey, onRefreshDone, onDetec
                 <AgentIcon agent={agent.id} size={24} />
                 <span className="card-title">{agent.name || agent.id}</span>
                 {isUntested(agent) && <span className="pill muted">未实测</span>}
+                {isAcpRegistered(agent) && <span className="pill muted">ACP 登记</span>}
                 {version !== '' && <span className="pill mono">{version}</span>}
                 {pending && <span className="spin" aria-label="探测中"><Icon name="refresh" size={14} /></span>}
                 <span className="cfg-spacer" />
@@ -833,6 +836,7 @@ export function ResourcesPage({ active, host, refreshKey, onRefreshDone, onDetec
                     <div className="card-row">
                       <AgentIcon agent={agent.id} size={20} />
                       <span>{agent.name || agent.id}</span>
+                      {isAcpRegistered(agent) && <span className="pill muted">ACP 登记</span>}
                       <span className="cfg-spacer" />
                       {homepage !== '' && (
                         <>

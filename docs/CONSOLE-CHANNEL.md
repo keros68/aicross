@@ -354,7 +354,14 @@ aicross config recommend --host claude --mode blind --all
 null）。从未探测过时（`detected_at` 为 null）每个 agent 与其下模型都显示
 「未探测」，agent 的 note 为「尚未探测」；探测过后只有 可用 / 未安装 两态。
 agent 按支持清单列出（claude、codex、kimi、pi、agy、cursor、codebuddy、
-copilot、qoder），没装的也列（`state` 未安装、`models` 为空）。每个 agent
+copilot、qoder），其后是 ACP 登记表里的（内置登记表与 `$AICROSS_HOME/skill/acp-agents.json`
+合并，与内置 id 重名的跳过；`resources detect` 开始时重读），没装的也列（`state` 未安装、`models` 为空）。
+每个 agent 带 `kind`：「内置」或「ACP 登记」。ACP 登记的 agent 探测时开一个空会话，从 `session/new`
+的配置项读模型清单，厂商按登记表的 `vendor`，没写按模型名推；读不到时照列、清单为空，
+原因写 stderr（未登录时附登记表里的登录命令）。它们只走 ACP（不看 `acpEnabled`），没有一次性 CLI
+可回退；冒烟同样走 ACP；位置规则：接盲、只读、单写者，不接 worktree；权限：读放行，单写者放行改文件，
+其余拒绝；真身取对方会话报告的当前模型（`session/new` 或设模型后回的配置项），与请求不符判
+`identity_mismatch`，对方不报告时不核对。每个 agent
 另带 `untested`（布尔：命令模板只照官方文档写、没在真机跑通，一键推荐不选）
 与 `homepage`（官网链接）、`custom_path`（用户指定的可执行文件路径，没指定为空串）。
 未安装的 agent 的 note 写明找的是哪个命令（「没找到 pi；安装后重新探测，或指定路径」），
