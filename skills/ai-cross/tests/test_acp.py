@@ -165,12 +165,12 @@ class TestRegistryAndProbe(unittest.TestCase):
         user = inventory.data_root() / "skill" / "acp-agents.json"
         user.parent.mkdir(parents=True)
         user.write_text(json.dumps([
-            {"id": "gemini", "find": ["my-gemini"], "args": ["--acp"], "vendor": "Google"},
+            {"id": "qwen", "find": ["my-qwen"], "args": ["--acp"], "vendor": "Alibaba"},
             {"id": "mine", "find": ["mine"], "args": ["serve"]},
             {"id": "Bad Id", "find": ["x"]},
         ]), encoding="utf-8")
         agents = {a["id"]: a for a in inventory.acp_agents()}
-        self.assertEqual(agents["gemini"]["find"], ["my-gemini"])
+        self.assertEqual(agents["qwen"]["find"], ["my-qwen"])
         self.assertIn("mine", agents)
         self.assertNotIn("Bad Id", agents)
 

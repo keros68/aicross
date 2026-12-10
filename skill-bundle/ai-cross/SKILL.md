@@ -128,7 +128,7 @@ Windows 用 `python`，支持 Python 3.9 及以上。它判断这次走哪条路
 |---|---|
 | 装了 aicross，按它的配置派发 | `references/channels.md`「aicross 引擎通道」 |
 | 还没盘点、接新通道、模型或订阅变了 | `references/setup.md`；出了新模型、`pick` 提示检查新模型，看其中「之后：出了新模型」 |
-| 接入支持 ACP 的工具（Gemini CLI、Qwen Code、OpenCode 等，或自研 agent） | `references/channels.md`「ACP 通道」 |
+| 接入支持 ACP 的工具（Qwen Code、OpenCode、CodeBuddy 等，或自研 agent） | `references/channels.md`「ACP 通道」 |
 | 要手写派发命令（脚本不覆盖的派发） | `references/channels.md` 对应通道；`references/rules.md`「验证的框架隔离」「通道用法」 |
 | 拿不准派不派、派几路、能并行多少 | `rules.md`「先问要不要外派」「派发强度」「并行边界与任务分配」「派发单元与门槛」 |
 | 拿不准什么档、开不开思考、走哪条通道 | `rules.md`「路由：三步走」「推理强度 / thinking」 |

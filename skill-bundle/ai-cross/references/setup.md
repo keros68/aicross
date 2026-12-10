@@ -29,7 +29,7 @@ python <本skill目录>/references/inventory.py detect           # JSON：每个
 Windows 上若 `python` 不存在，改用 `py -3`。脚本一次做完这些事，约十秒：
 
 - 找 `claude` / `codex` / `kimi` / `pi` / `agy` 并取版本号（kimi、agy 在 Windows 上装完不进 PATH，脚本会补试默认安装位置）；`aichat` / `qoder` 只查在不在。
-- 找 `acp-agents.json` 登记的 ACP 工具（Gemini CLI、Qwen Code、Grok Build、DeepSeek Harness、MiniMax Code、OpenCode、Hermes Agent、CodeBuddy，以及用户在 `$AICROSS_HOME/skill/acp-agents.json` 里加的），找到的各开一个空会话读模型清单，通道名 `acp:<id>`；读不到时照列并写明原因（多半是未登录或启动参数不对）。写法见 channels.md「ACP 通道」。
+- 找 `acp-agents.json` 登记的 ACP 工具（Qwen Code、Grok Build、DeepSeek Harness、MiniMax Code、OpenCode、Hermes Agent、CodeBuddy，以及用户在 `$AICROSS_HOME/skill/acp-agents.json` 里加的），找到的各开一个空会话读模型清单，通道名 `acp:<id>`；读不到时照列并写明原因（多半是未登录或启动参数不对）。写法见 channels.md「ACP 通道」。
 - 读各家的模型清单事实源：codex 的 `~/.codex/models_cache.json`、kimi 的 `~/.kimi-code/config.toml` `[models]` 段、`agy models`、`pi --list-models`（只列已登录的 provider）、cc-switch 里已存 key 的 Anthropic 兼容供应商。claude 没有清单，用静态档位 haiku / sonnet / opus。
 - 按模型 ID 标出权重厂商；认不出的留空，不猜。
 - 读 `~/.claude/settings.json`、`~/.codex/config.toml`、kimi 配置里的当前默认模型，作为 `preferred_model`。

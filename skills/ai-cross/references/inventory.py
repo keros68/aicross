@@ -79,8 +79,6 @@ HOST_VENDOR = {
     "kimi-code": "Moonshot",
     "antigravity": "Google",
     "agy": "Google",
-    "gemini-cli": "Google",
-    "gemini": "Google",
     "qwen-code": "Alibaba",
     "qwen": "Alibaba",
     "grok": "xAI",

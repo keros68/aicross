@@ -46,7 +46,7 @@ python3 <本skill目录>/references/dispatch.py verdict --verdict-file <裁决�
 | agy | `agy --model M --print-timeout … --input-format stream-json --output-format stream-json [--project aicross] [--settings …]`，材料是 stdin 的一行 NDJSON；不进 `--read-dir` 时 cwd 固定为 `<AICROSS_HOME>/blind/agy-1..8` | `response` 为空判失败；`review` / `smoke` 传 `--project aicross`，`run` 不传 |
 | kimi | `kimi -p <材料> -m M --output-format stream-json`，cwd 固定为 `<AICROSS_HOME>/kimi-oneshot` | 材料超过约 30KB 这一路跳过（没有 stdin 入口）；同一时间只跑一路 |
 | cc-switch:<名字> | `cc_switch.py exec --provider … --model M --task-file … --tools ""`（内部传 `--no-session-persistence --settings '{"autoMemoryEnabled":false}'`） | key 由桥注入；没有 `--restricted`，隔离记为部分 |
-| acp:<id> | 登记表里的启动命令（如 `gemini --acp`），经 `acp_client.py` 走 ACP：`initialize` → `session/new` → 设模型与思考档 → `session/prompt` | 权限请求一律拒绝，`fs/*`、`terminal/*` 不提供；隔离记为部分；对方会话报告的当前模型与请求不符判 `identity_mismatch`（核对的是会话报告，不是应答里的模型；对方设完模型不回配置项时不核对） |
+| acp:<id> | 登记表里的启动命令（如 `qwen --acp`），经 `acp_client.py` 走 ACP：`initialize` → `session/new` → 设模型与思考档 → `session/prompt` | 权限请求一律拒绝，`fs/*`、`terminal/*` 不提供；隔离记为部分；对方会话报告的当前模型与请求不符判 `identity_mismatch`（核对的是会话报告，不是应答里的模型；对方设完模型不回配置项时不核对） |
 
 - 每路各在 `${AICROSS_HOME:-~/.aicross}/scratch/<时间>-blind/<条目>/` 这个空目录里跑，带 `AI_CROSS_PEER=1`，跑完目录即删。
 - prompt 只有冻结模板加原始材料原文，外发前做六类脱敏（私钥块、Bearer、口令与密钥字面量、环境变量式赋值、`AKIA…`、带口令的数据库 URL）；脱敏只处理字面量，是兜底不是保证。
@@ -240,7 +240,7 @@ AI_CROSS_PEER=1 pi --provider zai-coding-cn --model glm-4.7 -p --no-tools \
 
 ## ⚠️ 已停用/不适用的通道（2026-07 核实，勿再假设可用）
 
-- **gemini / qoder / codebuddy CLI**：这些产品的独立 CLI 曾下线（用户 2026-07 核实），曾经的命令模板（`gemini -m …` / `qoder -p …` / `codebuddy …`）**不再有效**，别再照抄。同类 skill 在 2026-12 记录 Gemini CLI 与 CodeBuddy 提供 ACP 入口，本机未装、未核实；装了的话由「ACP 通道」探测，读得到模型清单才算可用。若将来它们恢复 CLI，先 `<cli> --version` 冒烟确认存在再用。**注意区分**：下线的是 Qoder 作为**被派发通道**的 CLI；Qoder 作为**宿主**（在 Qoder 里装本 skill）仍受支持，适配见仓库 `qoder/` 目录。
+- **gemini / qoder / codebuddy CLI**：这些产品的独立 CLI 曾下线（用户 2026-07 核实），曾经的命令模板（`gemini -m …` / `qoder -p …` / `codebuddy …`）**不再有效**，别再照抄。Gemini 已全部并入 Antigravity，走 `agy` 通道。CodeBuddy 现有 ACP 入口（本机未装、未核实），装了的话由「ACP 通道」探测，读得到模型清单才算可用。若将来它们恢复 CLI，先 `<cli> --version` 冒烟确认存在再用。**注意区分**：下线的是 Qoder 作为**被派发通道**的 CLI；Qoder 作为**宿主**（在 Qoder 里装本 skill）仍受支持，适配见仓库 `qoder/` 目录。
 - **Hermes**：跨供应商路由壳，需单独部署，多数场景不划算（多一层壳、多一层折损）。仅当用户已部署好、且明确要用时才走；装了的话按「ACP 通道」探测（`hermes acp`），按模型 ID 认厂商。
 
 结论：**当前实测可用的外部通道就是 `codex exec` + `kimi`（Kimi Code CLI）+ `pi`（外部 agent harness）+ coding plan（claude -p + 端点覆写）+ cc_switch 桥 + 裸 API/aichat**。上面这些是历史遗留，保留仅为说明"命令模板+模型参数"抽象可随时接新 CLI。
@@ -251,7 +251,7 @@ AI_CROSS_PEER=1 pi --provider zai-coding-cn --model glm-4.7 -p --no-tools \
 
 **安全铁律（不遵守就会串官方订阅）**：`ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` 只能作为**子进程环境变量临时传入**，**绝不写进 `~/.claude/settings.json` 的 env 或任何全局配置**——一旦写全局，所有 claude 调用（含官方订阅的宿主会话）都会被重定向到第三方端点，这是最常见的冲突根因。智谱等厂商的"一键助手"常写全局配置，若用户已被它改过，盘点时提示用户清掉 settings.json 里的这两行。
 
-只对 **Anthropic 协议端点**有效（GLM/Kimi/DeepSeek-anthropic 等）；GPT 走 codex、Gemini 走 gemini，不要硬塞进 claude CLI。覆写是否成功盖过 OAuth 因 CLI 版本而异，接入时务必冒烟测试确认走到了第三方端点。
+只对 **Anthropic 协议端点**有效（GLM/Kimi/DeepSeek-anthropic 等）；GPT 走 codex、Gemini 走 agy，不要硬塞进 claude CLI。覆写是否成功盖过 OAuth 因 CLI 版本而异，接入时务必冒烟测试确认走到了第三方端点。
 
 **⚠️ 冒烟判据必须是「回答的是不是它」，不是「有没有回答」（2026-07-09 实测，血泪）**：GLM 的 Anthropic 兼容端点对**格式合法但它不提供**的模型名（如任何 Anthropic 官方 ID、`haiku`/`sonnet`/`opus` 别名）**不报错，而是静默用 `glm-4.7` 应答**；只有完全无法解析的名字才吃 400。后果：你以为在用 opus 档，其实拿到的是最便宜模型的回答，全程零报错。
 - **冒烟不能只看"有回复"**——必须直接打 `{base}/v1/messages`，比对**响应体的 `model` 字段**与请求是否一致；不一致即静默降级，结论记入 manifest（`inventory.py set --smoke`）。现成工具：`python3 <本skill目录>/references/verify_model.py --provider "<cc-switch里的名字>"`（只读 cc-switch 取端点，逐档打端点比对真身；也可 `--models "a,b,c"` 测指定 ID）。**连官方文档给的 ID 也要过这一关**——实测出现过文档说可用、该账号却 400 的情况（如某些 1M 长上下文版按套餐开通）。
@@ -374,7 +374,7 @@ cat file.txt | aichat -m <provider>:<model> "总结要点"   # 长文本走 stdi
 
 ## ACP 通道（`acp:<id>`，2026-12-10 接入）
 
-支持 Agent Client Protocol 的工具都能经这条通道派发，不必为每家单写调用代码。登记表 `references/acp-agents.json` 内置了 Gemini CLI、Qwen Code、Grok Build、DeepSeek Harness、MiniMax Code、OpenCode、Hermes Agent、CodeBuddy 的启动参数（取自各工具文档，**本机没有实测**，参数不对时盘点会写明「未读到模型清单」）。已有原生通道的 claude、codex、kimi、agy、pi 不在表里。
+支持 Agent Client Protocol 的工具都能经这条通道派发，不必为每家单写调用代码。登记表 `references/acp-agents.json` 内置了 Qwen Code、Grok Build、DeepSeek Harness、MiniMax Code、OpenCode、Hermes Agent、CodeBuddy 的启动参数（取自各工具文档，**本机没有实测**，参数不对时盘点会写明「未读到模型清单」）。已有原生通道的 claude、codex、kimi、agy、pi 不在表里。
 
 - **接入自己的工具**：在 `${AICROSS_HOME:-~/.aicross}/skill/acp-agents.json` 写同格式的数组，同 id 覆盖内置项。每项：`id`（小写字母、数字、点与连字符）、`find`（命令名，按顺序找）、`args`（启动 ACP 服务的参数）、`vendor`（可选，工具只接一家时写；聚合型工具不写，按模型 ID 认厂商）、`login`（可选，未登录时提示的命令）。改完跑 `inventory.py detect` 看是否读到模型清单，再按 setup.md 纳入 manifest。
   ```json

@@ -1,5 +1,4 @@
 [
-  {"id": "gemini", "name": "Gemini CLI", "find": ["gemini"], "args": ["--acp"], "vendor": "Google", "login": "gemini（首次运行按提示登录）"},
   {"id": "qwen", "name": "Qwen Code", "find": ["qwen"], "args": ["--acp"], "vendor": "Alibaba", "login": "qwen（首次运行按提示登录）"},
   {"id": "grok", "name": "Grok Build", "find": ["grok"], "args": ["agent", "stdio"], "vendor": "xAI", "login": "grok login"},
   {"id": "deepseek", "name": "DeepSeek Harness", "find": ["dsh"], "args": ["--profile", "acp"], "vendor": "DeepSeek"},
