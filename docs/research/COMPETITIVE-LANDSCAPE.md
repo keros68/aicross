@@ -467,3 +467,28 @@ Sources: github.com/op7418/CodePilot（README、ARCHITECTURE.md、docs/handover/
 - **不借的**：grill / 术语表 / TDD 等工程纪律类 skill 本身（与 ai-cross 定位无关，用户可直接装它）。
 
 Sources: github.com/mattpocock/skills（README、SCOPE.md、AGENTS.md、.agents/adr/0001–0002、.agents/invocation.md、.agents/install-block.md、.out-of-scope/、skills/engineering/code-review 与 implement-spec 的 SKILL.md，GitHub API 元数据，均 10-07 读，未装机实测）
+
+## 2026-12-11 · ACP 客户端怎么管权限与只读（T3 Code / Amp / Orca / OpenClaw acpx / 几个接 agy 的项目）
+
+起因：aicross 只读派发走 agy ACP 时，权限被拒后整轮无回复；本机复现见 `FINDINGS-acp-readonly.md`。
+
+| 项目 | 做法 | 只读怎么来 | 被拒后 |
+|---|---|---|---|
+| **T3 Code**（pingdotgg/t3code） | 2026-09 起去掉自己的客户端文件守卫（#13633，原话：依赖 agent 自己的沙箱与权限模型，「like Claude and Codex」）；只按会话的权限模式回答 `session/request_permission`，读类与搜索一律放行（#13584）。曾提出按 agent 映射原生模式（codex-acp 只读 → `read-only`，claude → `default`/`acceptEdits`…，未确认就拒开会话，#13629），被维护者否决，改为不做映射、保留 agent 自己的模式选择（#13724，未读原文） | 靠 agent 自己 | 文中未写 |
+| T3 Code issue #52151（12-09，open） | agy 1.5.27 把 MCP 工具的权限请求标成 `kind: "execute"`，即使工具声明 `readOnlyHint: true`；只读沙箱下 T3 自己的只读 MCP 工具也被拒 | — | — |
+| **Amp** | 无官方 ACP；社区 `amp-acp` 只有 Default / Bypass 两档。另一项目实测 amp-acp 0.12.0 不为 Amp 的 ask 规则发 `session/request_permission`，默认不问就跑工具 | 无 | — |
+| **Orca**（stablyai/orca） | 每任务一个 git worktree；新建 agent 默认预填各家跳过审批参数（claude `--dangerously-skip-permissions`、codex `--dangerously-bypass-approvals-and-sandbox`），可在设置里改回手动 | 不做只读，靠 worktree 隔离 | — |
+| **OpenClaw acpx** | 无人值守时 `permissionMode` 三档：`approve-reads` / `approve-all` / `deny-all`；`nonInteractivePermissions`：`fail` 直接中止，`deny` 拒绝并尽量继续 | 客户端按次拒绝 | 由 agent 决定 |
+| **omp-gui #800 / PR #817**（12-06 关闭，agy 1.5.25 Windows 实测） | 独立配置目录写 `{"toolPermission":"strict"}` 且不放 `trustedWorkspaces`；`TEMP`/`TMP` 改指本次派发的临时目录（strict 之外 `%TEMP%` 写入不问）；`default` 模式；未回答的请求一律拒；工作区有 `.agents/hooks.json` 或 `.agents/mcp_config.json` 就不启动（这些不经询问直接执行） | 原话：`permissions` 规则在 ACP 下不生效，`toolPermission: "strict"` 生效 | — |
+| **kaoiro #1461**（12-07） | 去掉自建工具闸门，改用 agy 原生 `--sandbox` + ACP 模式；只读 = `--sandbox` + `default`；原话：settings.json 权限规则「parsed but not applied to ACP sessions」（1.5.25） | agy 沙箱 | `reject_once` 与 `cancelled` 都以 `end_turn` 结束本轮，同一会话下一轮正常 |
+| **rho PR #1645**（11-05 合并） | `agy acp --cli_dir_name rho --agent rho-run-<随机>`，每次写一个 agent 文件，`tools:` 列表就是白名单；只读 = `plan` 模式 + 只留读工具 + 全部拒绝；自动、允许编辑等档拒绝启动。原话：agy 1.5.0「never asks before workspace edits」；指定的 agent 不存在时会静默回到全部内置工具 | 工具白名单 | — |
+| **codex-acp** | 1.x 的 `read-only` 实际是 workspace-write + 按需审批，挡不住写；PR #480 改成真正的 readOnly 沙箱，首个稳定版 2.0.0（2026-12-11 npm latest 为 2.13.0）。1.x 被拒的改动会取消整轮（只有 cancel 没有 decline）；#558 提议用 `clientCapabilities._meta.continueOnReject` 让被拒后继续，是否已合并未核实 | 升级到 2.x | 1.x 取消整轮 |
+| agy 官方 issue #1449（11-07，open，security） | `agy acp` / `-p` 不经信任检查直接执行工作区 `.agents/hooks.json`；`--cli_dir_name` 下的设置文件不读 hooks | — | — |
+
+### 对 aicross 的启示
+
+- 主流做法分两派：T3 Code、kaoiro 把只读交给 agent 自己的沙箱与模式；Orca 一类不做只读，靠 worktree 隔离、事后看 diff。没有哪家只靠客户端拒绝权限请求就当作只读。
+- 只靠 `session/request_permission` 守只读不够：agy 在 `%TEMP%` 下、amp-acp、codex-acp 1.x 都有不问就写的路径。
+- 能直接落地的三条：agy 只读与可写配置目录加 `toolPermission: "strict"`，并把子进程的 `TEMP`/`TMP` 指向本次派发的临时目录；codex-acp 从 1.12.0 升到 2.x；只读节点派发前后核对项目文件变化（已对 kimi 与 ACP 登记 agent 做，扩到 agy、codex）。
+
+Sources: github.com/pingdotgg/t3code（PR #13584、#13629、#13633、#13634，issue #52151）· github.com/nguyenphutrong/amp-acp · npmjs.com/package/amp-acp · github.com/sandbox-quantum/switch/pull/1470 · orca.dev 与第三方介绍（blog.openreplay.com/orca-ai-coding-ide） · docs.openclaw.ai/tools/permission-modes · github.com/MrGreenGaming14/omp-gui/issues/800 · github.com/sakuraiyuta/kaoiro/issues/1461 · github.com/matthewyjiang/rho/pull/1645 · github.com/managoat/managoat/issues/2553 · github.com/google-antigravity/antigravity-cli/issues/1449（均 12-11 读；表中他人实测未在本机复核，本机复核结果见 FINDINGS-acp-readonly.md）
