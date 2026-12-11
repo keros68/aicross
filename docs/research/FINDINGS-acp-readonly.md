@@ -18,4 +18,4 @@
 - agy 的 `aicross-readonly/settings.json` 里 `deny` 了 `write_file(*)`、`command(*)`、`mcp(*)`，但跑命令与 MCP 仍转来申请权限，说明这些 deny 规则在 ACP 下没有生效（与外部 issue 一致，见 `COMPETITIVE-LANDSCAPE.md` 2026-12-11 节）。
 - 2026-12-11 两次失败派发的原始现场：`~/.gemini/antigravity-cli/aicross-readonly/log/acp-server-20261211_1023*.log`，`Tool confirmation … approved=false` 后紧接 `CancelCascadeInvocation`。
 - codex-acp 默认模型 gpt-6.2-sol 在 ChatGPT 账号下报 400，需显式设模型。
-- 千问办公（2.3.4）自带 `resources\bin\qoderclicn.exe`，帮助里未列但支持 `--acp`；握手正常，`session/new` 报「Authentication required」，需先单独登录这个命令行。
+- 千问办公（2.3.4）自带 `resources\bin\qoderclicn.exe`，帮助里未列但支持 `--acp`；未登录时 `session/new` 报「Authentication required」；单独 `qoderclicn login` 后会话能建，但账号模型目录为空（`--list-models`：no models available，日志 `No models are available in the current catalog`），提示词一律报 500。App 内的模型经 App 自己的代理通道提供。用户决定不接入。
