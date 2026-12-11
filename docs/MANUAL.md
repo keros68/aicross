@@ -77,6 +77,7 @@ ACP 默认关闭，派发走各家 CLI 自带的续聊。要用 ACP 时执行
 `aicross config set acpEnabled true`，或在窗口设置对话框打开 ACP：kimi 与 Antigravity（`agy`）走各自原生内置的 ACP 接口，无需额外安装适配器；写入设置后当场
 安装 claude、codex 的 ACP 适配器并输出每家结果；对话框里可以看到各适配器状态。安装需要 npm 与
 对应的 CLI；装不上的，命令退出 1 并说明原因，派发对它们回退一次性 CLI。
+目前走 ACP 的只有 kimi、agy 与 ACP 登记的工具；claude、codex 的派发仍走各自的命令行，适配器暂未用于派发。
 `aicross config show` 的 `acp` 一项显示各家适配器是否就绪。
 
 ## 崩溃后核对

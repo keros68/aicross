@@ -215,10 +215,13 @@ export function changedCount(patch: SettingsPatch | null): number {
 
 // ── ACP 适配器状态 ─────────────────────────────────────
 
-/** 适配器状态一行：如「claude 已就绪，codex 未安装」；空清单为空串。 */
+/** 只列 claude、codex 的适配器，kimi、agy 不出现，补一句免得读成「ACP 只有这两家」。 */
+export const ACP_SCOPE_NOTE = 'kimi、agy 自带 ACP；claude、codex 的派发目前仍走各自的命令行。';
+
+/** 适配器状态一行：如「适配器：claude 已就绪，codex 未安装。」加适用范围；空清单为空串。 */
 export function acpStatusText(reports: { agent: string; state: string }[] | null | undefined): string {
   const parts = (reports ?? []).map((report) => `${report.agent} ${report.state}`);
-  return parts.length === 0 ? '' : `适配器：${parts.join('，')}`;
+  return parts.length === 0 ? '' : `适配器：${parts.join('，')}。${ACP_SCOPE_NOTE}`;
 }
 
 // ── 单位换算（超时按分钟展示） ───────────────────────

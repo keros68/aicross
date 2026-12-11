@@ -185,7 +185,7 @@ describe('保存补丁', () => {
 describe('ACP 适配器状态行', () => {
   it('拼接各家状态；没有报告为空串', () => {
     expect(acpStatusText([{ agent: 'claude', state: '已就绪' }, { agent: 'codex', state: '未安装' }]))
-      .toBe('适配器：claude 已就绪，codex 未安装');
+      .toBe('适配器：claude 已就绪，codex 未安装。kimi、agy 自带 ACP；claude、codex 的派发目前仍走各自的命令行。');
     expect(acpStatusText([])).toBe('');
     expect(acpStatusText(null)).toBe('');
   });
