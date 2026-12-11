@@ -1,0 +1,8 @@
+{
+  "build": {
+    "beforeBuildCommand": {
+      "script": "npm run build && powershell -NoProfile -ExecutionPolicy Bypass -File ../scripts/build-console-shim.ps1",
+      "cwd": "./src-ui"
+    }
+  }
+}

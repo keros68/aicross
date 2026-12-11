@@ -419,25 +419,27 @@ aicross 是 ai-cross 的桌面配套程序，安装包在 GitHub Release；入�
    - 用户逐件选「改 / 不改 / 以后不再报」后，把选择写成表存进 scratch，调 `aicross adopt <run_id> --verdict-file <表>`，引擎存进这次派发目录的 `裁决.md`。表头固定：`| 结论 | 选择 | 理由 | 写入已定事项 |`。
    - 选「以后不再报」的，或用户说「这个定了」「以后都这样」，**先在对话里问一句确认**，再调 `aicross decided add --project <项目> --kind 不做|已定 --text <一句> --reason <一句>`。写进 `<项目>/.aicross/decided.md` 后，以后每次派发引擎都会把它附给各方，审查者不再反复报同一件事。用户没点头不写。
 
+**Windows PowerShell 里调 `aicross` 一律在末尾接 `2>&1 | Out-String`**（下面示例照此写）。`aicross.exe` 是窗口程序：不接管道时 PowerShell 不等它结束、不设 `$LASTEXITCODE`、也拿不到输出，看起来像什么都没发生，其实可能已经派出（重发会多派一路）；在 Antigravity 里还会在命令结束时被一并结束，连记录都没有（2026-12-10 实测）。aicross 2.1.4 起安装目录里另有控制台入口 `aicross.com`，PowerShell、cmd 敲 `aicross` 会先找到它，不接管道也能等待与拿到输出；接管道的写法对新旧版本都成立。Git Bash、Python 子进程不受影响。
+
 ```powershell
 $s = if ($env:AICROSS_HOME) { "$env:AICROSS_HOME\scratch" } else { "$HOME\.aicross\scratch" }
-aicross config show --host claude
-aicross stats --kind frontend                                                                        # 派发前看这一类的记录
-aicross dispatch --host claude --project D:\work\project --kind frontend --text-file $s\dispatch.txt  # 默认模式
-aicross dispatch --host claude --project D:\work\project --kind other --read-only-task --text-file $s\dispatch.txt  # 明确只读分析任务
-aicross dispatch --host claude --project D:\work\project --preset blind --text-file $s\dispatch.txt   # 指定模式
-aicross resources find claude 5.5                                                                    # 用户点名模型时先找
-aicross dispatch --host claude --project D:\work\project --preset blind --seat 1.1=pi:opencode-go:claude-opus-5-5 --text-file $s\dispatch.txt   # 这一次换人
-aicross dispatch --host claude --project D:\work\project --text-file $s\dispatch.txt --accept-file $s\accept.md
-aicross status <run_id>
-aicross status <run_id> --wait --timeout 540
-aicross adopt <run_id> <node_id>
-aicross adopt <run_id> --verdict-file $s\verdict.md                                                  # 记下用户的裁决
-aicross decided add --project D:\work\project --kind 不做 --text "不处理 IE 兼容" --reason "只用 Chrome"   # 用户点头后
-aicross decided show --project D:\work\project
-aicross cancel <run_id>
-aicross open <run_id>        # 查看器：一次派发一页，各路并排、可采纳
-aicross recover <run_id> [--rollback]   # 引擎中断后核对；--rollback 恢复改了一半的项目文件
+aicross config show --host claude 2>&1 | Out-String
+aicross stats --kind frontend 2>&1 | Out-String                                                                        # 派发前看这一类的记录
+aicross dispatch --host claude --project D:\work\project --kind frontend --text-file $s\dispatch.txt 2>&1 | Out-String  # 默认模式
+aicross dispatch --host claude --project D:\work\project --kind other --read-only-task --text-file $s\dispatch.txt 2>&1 | Out-String  # 明确只读分析任务
+aicross dispatch --host claude --project D:\work\project --preset blind --text-file $s\dispatch.txt 2>&1 | Out-String   # 指定模式
+aicross resources find claude 5.5 2>&1 | Out-String                                                                    # 用户点名模型时先找
+aicross dispatch --host claude --project D:\work\project --preset blind --seat 1.1=pi:opencode-go:claude-opus-5-5 --text-file $s\dispatch.txt 2>&1 | Out-String   # 这一次换人
+aicross dispatch --host claude --project D:\work\project --text-file $s\dispatch.txt --accept-file $s\accept.md 2>&1 | Out-String
+aicross status <run_id> 2>&1 | Out-String
+aicross status <run_id> --wait --timeout 540 2>&1 | Out-String
+aicross adopt <run_id> <node_id> 2>&1 | Out-String
+aicross adopt <run_id> --verdict-file $s\verdict.md 2>&1 | Out-String                                                  # 记下用户的裁决
+aicross decided add --project D:\work\project --kind 不做 --text "不处理 IE 兼容" --reason "只用 Chrome" 2>&1 | Out-String   # 用户点头后
+aicross decided show --project D:\work\project 2>&1 | Out-String
+aicross cancel <run_id> 2>&1 | Out-String
+aicross open <run_id>        # 查看器：一次派发一页，各路并排、可采纳。不接管道：窗口没开时它自己成为窗口进程，接管道会一直等到窗口关闭
+aicross recover <run_id> [--rollback] 2>&1 | Out-String   # 引擎中断后核对；--rollback 恢复改了一半的项目文件
 ```
 
 - **派发前在对话里给一行**：模式、几路、各派给谁。用户自己发起并点明了材料、所用模式只读（盲审、评审、共享）时，给出这一行后直接调 `dispatch`；派发是你提议的，或所用模式会改项目文件（经济、擂台、蜂群）时，用户同意才调。

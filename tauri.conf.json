@@ -66,10 +66,12 @@
     "windows": {
       "wix": {
         "fragmentPaths": [
-          "./windows/fragments/path.wxs"
+          "./windows/fragments/path.wxs",
+          "./windows/fragments/console.wxs"
         ],
         "componentRefs": [
-          "AicrossConsolePath"
+          "AicrossConsolePath",
+          "AicrossConsoleCom"
         ],
         "language": "zh-CN"
       },

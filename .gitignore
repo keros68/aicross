@@ -41,3 +41,7 @@ desktop.ini
 # Python 测试缓存
 .pytest_cache/
 __pycache__/
+
+# Windows 控制台入口的编译产物（打包前生成）
+/windows/bin/
+/windows/console-shim/target/

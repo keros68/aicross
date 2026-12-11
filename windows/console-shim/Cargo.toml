@@ -1,0 +1,17 @@
+[package]
+name = "aicross-console"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Console entry for aicross on Windows: runs aicross.exe, waits, and forwards output and exit code"
+
+[[bin]]
+name = "aicross-console"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

@@ -25,10 +25,16 @@
   ${EndIf}
 !macroend
 
+; 控制台入口 aicross.com：与 aicross.exe 同目录，PowerShell、cmd 里敲 aicross 时先找到它，
+; 由它等主程序结束并带回输出与退出码（见 windows/console-shim）。打包前由
+; scripts/build-console-shim.ps1 放到 windows/bin。
 !macro NSIS_HOOK_POSTINSTALL
+  SetOutPath "$INSTDIR"
+  File "/oname=$INSTDIR\aicross.com" "${AICROSS_HOOKS_DIR}\bin\aicross.com"
   !insertmacro AICROSS_PATH_ENTRY "add"
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  Delete "$INSTDIR\aicross.com"
   !insertmacro AICROSS_PATH_ENTRY "remove"
 !macroend

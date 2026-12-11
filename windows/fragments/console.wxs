@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  控制台入口 aicross.com（windows/console-shim 编出，打包前由 scripts/build-console-shim.ps1
+  放到 windows/bin）。与 aicross.exe 同目录：查找命令时 .com 先于 .exe，PowerShell 与 cmd
+  里敲 aicross 会走它，等主程序结束并带回输出与退出码。文件做 KeyPath，GUID 可自动生成。
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="AicrossConsoleCom" Guid="*" Win64="yes">
+        <File Id="AicrossConsoleComFile" Name="aicross.com" Source="$(sys.SOURCEFILEDIR)..\bin\aicross.com" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+  </Fragment>
+</Wix>
