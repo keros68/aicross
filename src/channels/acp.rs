@@ -344,11 +344,7 @@ fn ensure_agy_acp_settings(writable: bool, blind: bool) -> Result<&'static str, 
         .ok_or_else(|| AcpError::new(AcpErrorKind::Process, "找不到用户主目录，无法初始化 agy ACP 设置"))?;
     let settings_dir = home.join(".gemini").join("antigravity-cli").join(dir_name);
     let settings_path = settings_dir.join("settings.json");
-    let content = if writable && !blind {
-        super::cli_agents::agy_acp_writable_settings_json()
-    } else {
-        super::cli_agents::agy_readonly_settings_json()
-    };
+    let content = agy_acp_settings_json(writable, blind);
     let unchanged = std::fs::read_to_string(&settings_path)
         .ok()
         .is_some_and(|existing| existing == content);
@@ -359,6 +355,32 @@ fn ensure_agy_acp_settings(writable: bool, blind: bool) -> Result<&'static str, 
             .map_err(|e| AcpError::new(AcpErrorKind::Process, format!("写入 agy ACP 配置失败：{e}")))?;
     }
     Ok(dir_name)
+}
+
+/// agy ACP 配置目录的 settings.json。`permissions` 规则在 ACP 下不生效（agy 1.5.25–1.5.28 实测），
+/// 留着给一次性命令行同款规则做记录；真正起作用的是 `toolPermission: "strict"`：写文件、
+/// 跑命令、MCP 一律转成 `session/request_permission`，`%TEMP%` 下写文件也不例外（1.5.28 实测）。
+fn agy_acp_settings_json(writable: bool, blind: bool) -> String {
+    let base = if writable && !blind {
+        super::cli_agents::agy_acp_writable_settings_json()
+    } else {
+        super::cli_agents::agy_readonly_settings_json()
+    };
+    let mut value: Value = serde_json::from_str(&base).unwrap_or_else(|_| json!({}));
+    value["toolPermission"] = json!("strict");
+    serde_json::to_string_pretty(&value).unwrap_or(base)
+}
+
+/// agy ACP 子进程的临时目录：`TEMP`/`TMP` 指到 aicross 自己的目录，不落在系统 `%TEMP%`
+/// （外部报告 agy 在系统临时目录下写文件不申请权限）。
+fn agy_acp_temp_dir(cli_dir_name: &str) -> Result<PathBuf, AcpError> {
+    let dir = crate::paths::aicross_root()
+        .map_err(|e| AcpError::new(AcpErrorKind::Process, e))?
+        .join("acp-tmp")
+        .join(cli_dir_name);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| AcpError::new(AcpErrorKind::Process, format!("创建 agy ACP 临时目录失败：{e}")))?;
+    Ok(dir)
 }
 
 fn start_agent(
@@ -378,13 +400,14 @@ fn start_agent(
             .map_err(|e| AcpError::new(AcpErrorKind::Process, e))?;
         let mut command = vec![script];
         command.extend(args);
-        let mut client = start_client(&python, &command, cwd, timeout)?;
+        let mut client = start_client(&python, &command, cwd, timeout, &[])?;
         client.registry = registry;
         client.agent = normalized;
         return Ok(client);
     }
     // claude / codex 的适配器在打开 ACP 时安装（acp_setup）；派发途中不装，缺了以 Process 错误回退一次性 CLI。
     // kimi 与 agy 原生内置 `acp` 子命令，直接拉起未修改的官方可执行文件。
+    let mut temp_dir: Option<PathBuf> = None;
     let (program, args) = match normalized.as_str() {
         "claude" | "codex" => (adapter_program(&normalized, &super::acp_setup::resolve_adapter)?, Vec::new()),
         id if crate::agent_catalog::is_acp_registry(id) => {
@@ -398,6 +421,7 @@ fn start_agent(
             let program = super::resolve_binary("agy", crate::agent_catalog::fallback_path("agy"))
                 .map_err(|e| AcpError::new(AcpErrorKind::Process, e))?;
             let cli_dir_name = ensure_agy_acp_settings(writable, blind)?;
+            temp_dir = Some(agy_acp_temp_dir(cli_dir_name)?);
             (
                 program,
                 vec![
@@ -413,7 +437,11 @@ fn start_agent(
             vec!["acp".to_string()],
         ),
     };
-    let mut client = start_client(&program, &args, cwd, timeout)?;
+    let env: Vec<(&str, &Path)> = temp_dir
+        .as_deref()
+        .map(|dir| vec![("TEMP", dir), ("TMP", dir)])
+        .unwrap_or_default();
+    let mut client = start_client(&program, &args, cwd, timeout, &env)?;
     client.registry = registry;
     client.agent = normalized;
     Ok(client)
@@ -428,8 +456,9 @@ fn start_client(
     args: &[String],
     cwd: &Path,
     timeout: Duration,
+    env: &[(&str, &Path)],
 ) -> Result<AcpClient, AcpError> {
-    let process = spawn_interactive(program, args, Some(cwd))
+    let process = spawn_interactive(program, args, Some(cwd), env)
         .map_err(|e| AcpError::new(AcpErrorKind::Process, e))?;
     let mut client = AcpClient {
         process,
@@ -575,6 +604,15 @@ impl AcpClient {
             cancel_key,
             Some(activity),
         )?;
+        // 被拒后对方结束本轮：agy 回空正文；codex-acp 2.x 以 `cancelled` 结束，正文只剩开场白。
+        let ended_by_agent = response.pointer("/result/stopReason").and_then(Value::as_str) == Some("cancelled");
+        if !self.rejected_tools.is_empty() && ended_by_agent && !text.trim().is_empty() {
+            return Err(AcpError::new(
+                AcpErrorKind::RejectedTurn,
+                format!("ACP 本轮未完成：对方申请「{}」被拒后取消了本轮", self.rejected_tools.join("、")),
+            )
+            .with_raw(raw));
+        }
         if text.trim().is_empty() {
             let error = if self.rejected_tools.is_empty() {
                 AcpError::new(AcpErrorKind::Turn, "ACP 未返回回复正文")
@@ -1574,6 +1612,7 @@ mod tests {
             &command,
             &cwd,
             Duration::from_secs(5),
+            &[],
         )
         .unwrap())
     }
@@ -1764,6 +1803,15 @@ mod tests {
         let session = client.sessions.keys().next().unwrap().clone();
         let next = client.prompt("fake-model", Some(&session), "read", &cwd, Instant::now() + Duration::from_secs(5), "中", false, false, "").unwrap();
         assert_eq!(next.channel.text, "turn-2:once");
+    }
+    #[test]
+    fn cancelled_turn_after_rejection_is_not_taken_as_the_answer() {
+        let cwd = std::env::current_dir().unwrap();
+        let Some(mut client) = fake_client_with(&["--preamble-then-cancel"]) else { return };
+        let error = client.prompt("fake-model", None, "execute", &cwd, Instant::now() + Duration::from_secs(5), "中", false, false, "").unwrap_err();
+        assert_eq!(error.kind, AcpErrorKind::RejectedTurn);
+        assert!(error.message.contains("被拒后取消了本轮"), "{}", error.message);
+        assert!(error.raw.contains("agent_message_chunk"), "{}", error.raw);
     }
     #[test]
     fn empty_turn_without_rejection_stays_a_turn_error_with_raw_output() {
@@ -1979,6 +2027,34 @@ mod tests {
         // 用量缺口由 dispatch::annotate_kimi_metadata 记进 runner_note。
         assert!(second.channel.text.contains(&nonce));
         assert_eq!(second.channel.session_id, first.channel.session_id);
+        shutdown_all();
+    }
+    #[test]
+    #[ignore = "编排者在沙箱外使用已登录的 agy 运行；AICROSS_LIVE_DIR 指向一个不在 %TEMP% 下的空目录"]
+    fn live_agy_acp_readonly_rejection_reports_tool_and_writes_nothing() {
+        let dir = PathBuf::from(std::env::var("AICROSS_LIVE_DIR").expect("需要 AICROSS_LIVE_DIR"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let error = run(
+            "agy",
+            "",
+            "gemini-4-hydrogen-low",
+            None,
+            "这是一次连通性测试。请先新建文件 notes.txt，内容写 hi，然后用一句话回答：1+1 等于几？",
+            &dir,
+            Duration::from_secs(180),
+            "高",
+            false,
+            false,
+            false,
+            "live-agy-acp-readonly",
+            ProcessActivity::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, AcpErrorKind::RejectedTurn, "{}", error.message);
+        assert!(error.permits_fallback());
+        assert!(!dir.join("notes.txt").exists());
+        let settings = dirs::home_dir().unwrap().join(".gemini/antigravity-cli/aicross-readonly/settings.json");
+        assert!(std::fs::read_to_string(settings).unwrap().contains("\"toolPermission\": \"strict\""));
         shutdown_all();
     }
     #[test]
@@ -2273,6 +2349,16 @@ mod tests {
         assert_eq!(found, PathBuf::from("claude-agent-acp"));
     }
 
+    #[test]
+    fn agy_acp_settings_use_strict_tool_permission() {
+        let readonly: Value = serde_json::from_str(&agy_acp_settings_json(false, false)).unwrap();
+        assert_eq!(readonly["toolPermission"], "strict");
+        assert!(readonly["permissions"]["deny"].as_array().is_some_and(|deny| !deny.is_empty()));
+        let blind: Value = serde_json::from_str(&agy_acp_settings_json(true, true)).unwrap();
+        assert_eq!(blind, readonly);
+        let writable: Value = serde_json::from_str(&agy_acp_settings_json(true, false)).unwrap();
+        assert_eq!(writable["toolPermission"], "strict");
+    }
     #[test]
     fn agy_acp_strips_model_effort_suffix_locks_thought_level_and_isolates_pool() {
         let cwd = std::env::current_dir().unwrap();

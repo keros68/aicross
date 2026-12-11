@@ -474,10 +474,36 @@ pub(crate) const KIMI_CHANGED_FILES_PREFIX: &str = "派发期间项目里这些�
 
 type GitFileStamp = (String, Option<SystemTime>, Option<u64>);
 
-pub(crate) fn format_kimi_changed_files_note(moved: &[String]) -> String {
+fn format_changed_files_note(moved: &[String], reason: &str) -> String {
     let head = moved[..moved.len().min(8)].join("、");
     let suffix = if moved.len() > 8 { "等" } else { "" };
-    format!("{KIMI_CHANGED_FILES_PREFIX}{head}{suffix}。kimi 没有只读档，核对是不是它改的。")
+    format!("{KIMI_CHANGED_FILES_PREFIX}{head}{suffix}。{reason}，核对是不是它改的。")
+}
+
+/// 只读位置派发前后要对照项目文件的 agent，及记录里给出的理由。这些 agent 的只读
+/// 不能只靠拒绝权限请求保证（docs/research/FINDINGS-acp-readonly.md）：kimi 没有只读档；
+/// agy 在部分目录写文件不申请权限；codex-acp 1.x 的只读模式实际可写；ACP 登记的 agent 未逐家实测。
+fn readonly_change_check_reason(agent: &str) -> Option<&'static str> {
+    match channels::normalize_agent(agent) {
+        "kimi" => Some("kimi 没有只读档"),
+        "agy" => Some("agy 的只读不完全可靠"),
+        "codex" => Some("codex 经 ACP 时只读不完全可靠"),
+        other if crate::agent_catalog::is_acp_registry(other) => Some("这类 ACP agent 的只读未逐家核实"),
+        _ => None,
+    }
+}
+
+/// agy 会不经询问执行工作区 `.agents/hooks.json` 里的钩子、启动 `.agents/mcp_config.json`
+/// 里的 MCP 服务（antigravity-cli issue #1449），派发前在记录里提示一句。
+fn agy_workspace_hooks_note(agent: &str, workdir: &Path) -> Option<String> {
+    if channels::normalize_agent(agent) != "agy" {
+        return None;
+    }
+    let found: Vec<&str> = [".agents/hooks.json", ".agents/mcp_config.json"]
+        .into_iter()
+        .filter(|path| workdir.join(path).is_file())
+        .collect();
+    (!found.is_empty()).then(|| format!("工作目录有 {}，agy 会不经询问执行其中的钩子或 MCP 服务", found.join("、")))
 }
 
 fn is_aicross_relative_path(path: &str) -> bool {
@@ -3196,11 +3222,17 @@ fn run_one_attempt(
     }
 
     let mut needs_oneshot = error.is_empty();
-    let kimi_before = if !writable && needs_oneshot && channels::normalize_agent(&node.agent) == "kimi" {
-        git_project_state(project)
+    let change_check_reason = if !writable && needs_oneshot {
+        readonly_change_check_reason(&node.agent)
     } else {
         None
     };
+    let readonly_before = change_check_reason.and_then(|_| git_project_state(project));
+    if needs_oneshot {
+        if let Some(note) = agy_workspace_hooks_note(&node.agent, &workdir) {
+            append_runner_note(&mut runner_note, &note);
+        }
+    }
     // TASK-44 R1：单写者在拉起 CLI 之前把派发前快照落盘为执行中快照，引擎
     // 中途被杀时 `aicross recover --rollback` 才有据可回。落盘失败不阻断
     // 派发，只在 runner_note 记一笔。
@@ -3622,9 +3654,9 @@ fn run_one_attempt(
 
     let mut summary_notes = Vec::new();
     if entered_channel {
-        let moved = git_changed_files(kimi_before.as_ref(), project);
+        let moved = git_changed_files(readonly_before.as_ref(), project);
         if !moved.is_empty() {
-            let note = format_kimi_changed_files_note(&moved);
+            let note = format_changed_files_note(&moved, change_check_reason.unwrap_or(""));
             append_runner_note(&mut runner_note, &note);
             summary_notes.push(note);
         }
@@ -11866,13 +11898,35 @@ else:
     }
 
     #[test]
+    fn readonly_change_check_covers_agents_without_reliable_readonly() {
+        assert_eq!(readonly_change_check_reason("agy"), Some("agy 的只读不完全可靠"));
+        assert_eq!(readonly_change_check_reason("codex"), Some("codex 经 ACP 时只读不完全可靠"));
+        assert_eq!(readonly_change_check_reason("claude"), None);
+        assert_eq!(readonly_change_check_reason("pi"), None);
+    }
+
+    #[test]
+    fn agy_workspace_hooks_note_names_hook_files_only_for_agy() {
+        let dir = crate::paths::test_temp_dir().join(format!("aicross-agy-hooks-{}", Uuid::new_v4()));
+        fs::create_dir_all(dir.join(".agents")).unwrap();
+        assert_eq!(agy_workspace_hooks_note("agy", &dir), None);
+        fs::write(dir.join(".agents/hooks.json"), "{}").unwrap();
+        assert_eq!(
+            agy_workspace_hooks_note("agy", &dir).as_deref(),
+            Some("工作目录有 .agents/hooks.json，agy 会不经询问执行其中的钩子或 MCP 服务")
+        );
+        assert_eq!(agy_workspace_hooks_note("kimi", &dir), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn task83_kimi_readonly_warns_on_project_file_changes_and_skips_non_git() {
         assert_eq!(
-            format_kimi_changed_files_note(&[
+            format_changed_files_note(&[
                 "a.txt".into(), "b.txt".into(), "c.txt".into(), "d.txt".into(),
                 "e.txt".into(), "f.txt".into(), "g.txt".into(), "h.txt".into(),
                 "i.txt".into(),
-            ]),
+            ], readonly_change_check_reason("kimi").unwrap()),
             "派发期间项目里这些文件有变化：a.txt、b.txt、c.txt、d.txt、e.txt、f.txt、g.txt、h.txt等。kimi 没有只读档，核对是不是它改的。"
         );
 

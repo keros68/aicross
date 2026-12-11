@@ -282,11 +282,13 @@ pub fn spawn_interactive(
     program: &Path,
     args: &[String],
     cwd: Option<&Path>,
+    env: &[(&str, &Path)],
 ) -> Result<InteractiveProcess, String> {
     let mut command = process_command(program, args);
     command
         .env("AI_CROSS_PEER", "1")
         .env("PYTHONUTF8", "1")
+        .envs(env.iter().map(|(key, value)| (*key, *value)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1077,7 +1079,7 @@ mod tests {
             return;
         };
         let args = vec!["-c".to_string(), format!("print('x'*{})\nprint('after')", MAX_INTERACTIVE_OUTPUT + 1024)];
-        let mut process = spawn_interactive(&python, &args, None).unwrap();
+        let mut process = spawn_interactive(&python, &args, None, &[]).unwrap();
         let first = process.recv_line(Duration::from_secs(5)).unwrap();
         assert_eq!(first, "[ACP stdout 已截断]");
         assert_eq!(process.recv_line(Duration::from_secs(2)).unwrap(), "after");
@@ -1092,7 +1094,7 @@ mod tests {
         };
         let first_len = MAX_INTERACTIVE_OUTPUT - 17;
         let args = vec!["-c".to_string(), format!("import time\nprint('x'*{first_len})\nprint('y'*32)\ntime.sleep(1)")];
-        let mut process = spawn_interactive(&python, &args, None).unwrap();
+        let mut process = spawn_interactive(&python, &args, None, &[]).unwrap();
         let expected = first_len + 1 + "[ACP stdout 已截断]".len() + 1;
         let deadline = Instant::now() + Duration::from_secs(10);
         while process.queued_stdout_bytes() < expected && Instant::now() < deadline {

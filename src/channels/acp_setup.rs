@@ -32,7 +32,7 @@ const ADAPTERS: [Adapter; 2] = [
         agent: "codex",
         binary: "codex-acp",
         package: "@agentclientprotocol/codex-acp",
-        version: "1.12.0",
+        version: "2.13.0",
         cli: "codex",
     },
 ];
@@ -129,9 +129,27 @@ pub(crate) struct InstallEnv<'a> {
     pub run_npm: &'a dyn Fn(&Path, &[String], &Path) -> Result<ProcessResult, String>,
 }
 
+/// 私有前缀里装的版本与钉住的版本不同（例如钉住版本升级后的旧安装）。PATH 上自带的适配器不在此列。
+fn private_install_outdated(prefix: &Path, adapter: &Adapter) -> bool {
+    let manifest = prefix.join("node_modules").join(adapter.package).join("package.json");
+    std::fs::read_to_string(manifest)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.get("version").and_then(|v| v.as_str()).map(str::to_string))
+        .is_some_and(|installed| installed != adapter.version)
+}
+
+/// 适配器可用且不是待升级的旧版：旧版按未安装报，下一次安装装上钉住的版本。
+fn adapter_ready(agent: &str) -> bool {
+    let outdated = adapter(agent)
+        .zip(prefix().ok())
+        .is_some_and(|(adapter, prefix)| private_install_outdated(&prefix, adapter));
+    !outdated && resolve_adapter(agent).is_ok()
+}
+
 /// 每家适配器当前是否就绪，只查不装。
 pub(crate) fn adapter_status() -> Vec<AdapterReport> {
-    adapter_status_with(&|agent| resolve_adapter(agent).is_ok(), &|cli| super::resolve_binary(cli, None).is_ok())
+    adapter_status_with(&adapter_ready, &|cli| super::resolve_binary(cli, None).is_ok())
 }
 
 /// 窗口进程的适配器状态缓存（走查 #9）：adapter_status 每次拉起 where.exe
@@ -191,7 +209,6 @@ pub(crate) fn install_missing_blocking() -> Vec<AdapterReport> {
     if cfg!(test) {
         panic!("测试里不得真的执行 npm 安装，改用 install_missing_with 注入");
     }
-    let adapter_ready = |agent: &str| resolve_adapter(agent).is_ok();
     let cli_present = |cli: &str| super::resolve_binary(cli, None).is_ok();
     let run_npm = |npm: &Path, args: &[String], prefix: &Path| {
         let _ = std::fs::create_dir_all(prefix);
@@ -263,6 +280,20 @@ fn npm_failure(result: &Result<ProcessResult, String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_install_with_other_version_is_outdated() {
+        let root = crate::paths::test_temp_dir().join(format!("aicross-acp-version-{}", uuid::Uuid::new_v4()));
+        let codex = adapter("codex").unwrap();
+        assert!(!private_install_outdated(&root, codex), "没装时不算旧版");
+        let dir = root.join("node_modules").join(codex.package);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"version":"1.12.0"}"#).unwrap();
+        assert!(private_install_outdated(&root, codex));
+        std::fs::write(dir.join("package.json"), format!(r#"{{"version":"{}"}}"#, codex.version)).unwrap();
+        assert!(!private_install_outdated(&root, codex));
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn private_install_is_preferred_and_found_under_node_modules_bin() {

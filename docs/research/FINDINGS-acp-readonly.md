@@ -10,6 +10,8 @@
 | agy 1.5.28 MCP 工具（`mcp_agy-fast_fast_batch_search`） | 申请（kind `other`），被拒 | — | 回复为空，`end_turn` |
 | agy 1.5.28，配置目录只放 `{"toolPermission":"strict"}` | — | `%TEMP%` 下也改为申请（edit），被拒，未写 | 回复为空 |
 | codex（codex-acp 1.12.0，模式设为 `read-only`，模型 gpt-6-astra） | **不申请，直接建了 made.txt** | **不申请，直接写了 notes.txt** | — |
+| codex（codex-acp 2.13.0，`read-only`，gpt-6-astra） | 申请（execute），被拒，未执行 | 用 PowerShell `New-Item` 写，申请（execute），被拒，未写 | 正文只剩开场白，`stopReason: cancelled`；`clientCapabilities._meta.continueOnReject` 不起作用 |
+| agy 1.5.28，`aicross-readonly` 加 `toolPermission: strict` | — | 读文件也申请（kind `read`），放行后正常读到 | — |
 
 补充：
 
