@@ -3295,6 +3295,7 @@ fn run_one_attempt(
             AcpResolution::Failed(acp_error) => {
                 timed_out = acp_error.kind == channels::acp::AcpErrorKind::Timeout;
                 let mismatch = acp_error.kind == channels::acp::AcpErrorKind::IdentityMismatch;
+                raw_stdout = acp_error.raw;
                 error = acp_error.message;
                 status = if timed_out {
                     "timeout".into()
@@ -6246,13 +6247,37 @@ mod tests {
         let log_dir = root.join("logs");
         fs::create_dir_all(&project).unwrap();
         fs::create_dir_all(&log_dir).unwrap();
-        let (request, mut settings, count) = acp_run_one_fixture(&root, &["--late-update"]);
+        let (mut request, mut settings, count) = acp_run_one_fixture(&root, &["--late-update"]);
+        // 单写者放行这条权限请求：本轮没有拒绝，空回复按普通失败处理。
+        request.write = "单写者".into();
         settings.timeout_secs = 10;
         let result = run_one("acp-failed", &project, &root.join("runs"), &log_dir, &settings, request);
         assert_eq!(result.status, "error");
         assert_eq!(result.runner, "acp");
         assert!(result.runner_note.contains("ACP 失败，未回退"));
+        assert!(!result.raw_stdout.is_empty());
         assert!(!count.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn run_one_acp_turn_ended_after_rejection_falls_back_to_oneshot() {
+        let _pool_guard = channels::acp::test_pool_guard();
+        let Some(_) = channels::resolve_binary("python", None).ok() else { eprintln!("跳过：PATH 中没有 python"); return };
+        let root = crate::paths::test_temp_dir().join(format!("aicross-run-one-rejected-{}", Uuid::new_v4()));
+        let project = root.join("project");
+        let log_dir = root.join("logs");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&log_dir).unwrap();
+        let (mut request, mut settings, count) = acp_run_one_fixture(&root, &["--cancel-on-reject"]);
+        request.write = "只读".into();
+        settings.timeout_secs = 10;
+        let result = run_one("acp-rejected", &project, &root.join("runs"), &log_dir, &settings, request);
+        assert_eq!(result.status, "ok", "{}", result.error);
+        assert_eq!(result.runner, "oneshot");
+        assert!(result.runner_note.contains("被拒后结束了本轮"), "{}", result.runner_note);
+        assert_eq!(fs::read_to_string(count).unwrap().lines().count(), 1);
+        channels::acp::shutdown_all();
         let _ = fs::remove_dir_all(root);
     }
 

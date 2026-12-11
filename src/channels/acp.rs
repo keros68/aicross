@@ -110,23 +110,35 @@ pub enum AcpErrorKind {
     Auth,
     /// 对方会话报告的当前模型与请求的不同（ACP 登记的 agent）。
     IdentityMismatch,
+    /// 本轮有权限请求被拒，随后对方结束本轮且没有回复正文（agy 被拒后会取消整轮）。
+    RejectedTurn,
 }
 #[derive(Clone, Debug)]
 pub struct AcpError {
     pub kind: AcpErrorKind,
     pub message: String,
+    /// 本轮已收到的 ACP 原始输出（失败时写进记录，便于排查）；没有时为空。
+    pub raw: String,
 }
 impl AcpError {
     pub fn new(kind: AcpErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),
+            raw: String::new(),
         }
+    }
+    pub fn with_raw(mut self, raw: String) -> Self {
+        self.raw = raw;
+        self
     }
     pub fn permits_fallback(&self) -> bool {
         matches!(
             self.kind,
-            AcpErrorKind::Process | AcpErrorKind::Protocol | AcpErrorKind::ForeignSession
+            AcpErrorKind::Process
+                | AcpErrorKind::Protocol
+                | AcpErrorKind::ForeignSession
+                | AcpErrorKind::RejectedTurn
         )
     }
 }
@@ -155,6 +167,8 @@ struct AcpClient {
     interactive: Option<String>,
     /// 启动时是否来自 ACP 登记表。在启动时定下：运行中刷新登记表不改变已起会话的权限与真身核对。
     registry: bool,
+    /// 本轮被拒的权限请求（工具标题），每轮 session/prompt 前清空。
+    rejected_tools: Vec<String>,
 }
 
 #[derive(Default)]
@@ -271,7 +285,7 @@ pub fn run(
     // ACP 登记的 agent 没有一次性命令行可回退：可回退的错误按本轮失败报
     let result = match result {
         Err(error) if error.permits_fallback() && crate::agent_catalog::is_acp_registry(agent) => {
-            Err(AcpError::new(AcpErrorKind::Turn, error.message))
+            Err(AcpError { kind: AcpErrorKind::Turn, ..error })
         }
         other => other,
     };
@@ -428,6 +442,7 @@ fn start_client(
         agent: String::new(),
         interactive: None,
         registry: false,
+        rejected_tools: Vec::new(),
     };
     let mut initialize_text = String::new();
     let mut initialize_raw = String::new();
@@ -549,6 +564,7 @@ impl AcpClient {
         let mut text = String::new();
         let mut raw = std::mem::take(&mut self.prelude_raw);
         self.drain_pending(&mut raw)?;
+        self.rejected_tools.clear();
         let response = self.request(
             "session/prompt",
             json!({"sessionId":session_id,"prompt":[{"type":"text","text":prompt}]}),
@@ -560,7 +576,15 @@ impl AcpClient {
             Some(activity),
         )?;
         if text.trim().is_empty() {
-            return Err(AcpError::new(AcpErrorKind::Turn, "ACP 未返回回复正文"));
+            let error = if self.rejected_tools.is_empty() {
+                AcpError::new(AcpErrorKind::Turn, "ACP 未返回回复正文")
+            } else {
+                AcpError::new(
+                    AcpErrorKind::RejectedTurn,
+                    format!("ACP 未返回回复正文：对方申请「{}」被拒后结束了本轮", self.rejected_tools.join("、")),
+                )
+            };
+            return Err(error.with_raw(raw));
         }
         let text = strip_adapter_notices(&text);
         // interactive 会话只展示回答本身：原文完整留在 raw_stdout（记录），流水线节点不做这一步
@@ -751,6 +775,7 @@ impl AcpClient {
 
     /// 按拒绝回一条权限应答：有 reject_once 选项就选它，否则 outcome=cancelled。
     fn reject_permission_request(&mut self, message: &Value) -> Result<(), AcpError> {
+        self.note_rejected(message);
         let selected = permission_options(message)
             .into_iter()
             .find(|option| option.kind == "reject_once")
@@ -1001,6 +1026,9 @@ impl AcpClient {
         } else {
             false
         };
+        if !allow {
+            self.note_rejected(message);
+        }
         let wanted = if allow { "allow_once" } else { "reject_once" };
         let selected = message
             .pointer("/params/options")
@@ -1016,6 +1044,20 @@ impl AcpClient {
         self.process
             .send_json_line(&json!({"jsonrpc":"2.0","id":message["id"],"result":result}))
             .map_err(|e| AcpError::new(AcpErrorKind::Process, e))
+    }
+
+    /// 记下被拒的工具（同名只记一次），空回复时写进错误说明。
+    fn note_rejected(&mut self, message: &Value) {
+        let tool = message.pointer("/params/toolCall/title")
+            .or_else(|| message.pointer("/params/toolCall/kind"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .unwrap_or("未命名工具")
+            .to_string();
+        if !self.rejected_tools.contains(&tool) {
+            self.rejected_tools.push(tool);
+        }
     }
 
     fn close_session(&mut self, session_id: &str) {
@@ -1702,11 +1744,35 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let Some(mut client) = fake_client_with(&["--late-update"]) else { return };
         let first = client.prompt("fake-model", None, "first", &cwd, Instant::now() + Duration::from_secs(5), "中", false, false, "").unwrap_err();
-        assert_eq!(first.kind, AcpErrorKind::Turn);
+        // 首轮是只读节点拒掉的执行类请求，空回复归为被拒后结束本轮。
+        assert_eq!(first.kind, AcpErrorKind::RejectedTurn);
         let session = client.sessions.keys().next().unwrap().clone();
         let second = client.prompt("fake-model", Some(&session), "second", &cwd, Instant::now() + Duration::from_secs(5), "中", false, false, "").unwrap();
         assert_eq!(second.channel.text, "turn-2:no");
         assert!(!second.channel.text.contains("LATE"));
+    }
+    #[test]
+    fn empty_turn_after_rejected_permission_names_the_tool_and_permits_fallback() {
+        let cwd = std::env::current_dir().unwrap();
+        let Some(mut client) = fake_client_with(&["--cancel-on-reject"]) else { return };
+        let error = client.prompt("fake-model", None, "execute", &cwd, Instant::now() + Duration::from_secs(5), "中", false, false, "").unwrap_err();
+        assert_eq!(error.kind, AcpErrorKind::RejectedTurn);
+        assert!(error.message.contains("「Read misleading title」被拒"), "{}", error.message);
+        assert!(error.permits_fallback());
+        assert!(error.raw.contains("session/request_permission"), "{}", error.raw);
+        // 下一轮读类请求放行，不带上一轮的拒绝记录。
+        let session = client.sessions.keys().next().unwrap().clone();
+        let next = client.prompt("fake-model", Some(&session), "read", &cwd, Instant::now() + Duration::from_secs(5), "中", false, false, "").unwrap();
+        assert_eq!(next.channel.text, "turn-2:once");
+    }
+    #[test]
+    fn empty_turn_without_rejection_stays_a_turn_error_with_raw_output() {
+        let cwd = std::env::current_dir().unwrap();
+        let Some(mut client) = fake_client_with(&["--late-update"]) else { return };
+        let error = client.prompt("fake-model", None, "read", &cwd, Instant::now() + Duration::from_secs(5), "中", false, false, "").unwrap_err();
+        assert_eq!(error.kind, AcpErrorKind::Turn);
+        assert_eq!(error.message, "ACP 未返回回复正文");
+        assert!(!error.raw.is_empty());
     }
     #[test]
     fn killed_acp_process_returns_process_error_from_real_client_path() {

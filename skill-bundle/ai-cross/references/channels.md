@@ -198,6 +198,7 @@ cat in.ndjson | "$AGY" --model gemini-3.8-flash-high --print-timeout 5m \
 - **历史与项目归组（2026-11-14 v1.5.8 实测）**：无头模式每换一个 `cwd` 就会在 `~/.gemini/antigravity-cli/cache/last_conversations.json` 与 `conversation_summaries.db` 的 `workspace_uris` 里多记一个工作区，默认落到 `default-cli-project`；仅用 `--new-project` 在目录名 `aicross` 下创建同名项目时，后续在其他目录加 `--project aicross` 才会把对话归到该项目下（项目不存在时静默回退到 `default-cli-project`，不影响执行）。因此盲位置 / `smoke` / 无 `--read-dir` 派发复用 `<AICROSS_HOME>/blind/agy-1..8` 固定槽位并按需传 `--project aicross`，非盲 `run` / 共享与单写者位置不传 `--project`。
 - **其它开关**：`--effort low|medium|high|xhigh|max`（与档位正交的思考旋钮）、`--mode plan|accept-edits|auto`（`plan` 会改走产出计划并等待审批，别按普通只读档用）、`--sandbox`（只限制终端，不解决权限拒绝）、`--json-schema`（结构化输出）、`-c` / `--conversation` 续聊。
 - **原生 ACP 入口（2026-12-02 实测，agy 1.5.21 `agy acp --stdio`，JSON-RPC over stdio）**：支持 `session/new`、`session/resume`、`session/close`、`configOptions`（`model` 列出不带档位后缀的基础模型名，`thought_level` 含 `low`/`medium`/`high`/`xhigh`）与标准 `usage` 上报。引擎开启 ACP 后，通过 `--cli_dir_name` 在 `~/.gemini/antigravity-cli/{aicross-readonly|aicross-writable}/settings.json` 隔离权限设置（不含 `trustedWorkspaces`）并按次审批，避免污染主目录 `cache/last_conversations.json`；若本机 agy 版本过低无 `acp` 子命令，自动回退无头 CLI。
+- **ACP 下权限被拒会结束整轮（2026-12-11 agy 1.5.28 实测）**：只读或盲位置拒绝非读类请求（如插件带来的 MCP 搜索工具 `mcp_agy-fast_fast_batch_search`）后，agy 不把拒绝交回模型，而是直接取消本轮，回复正文为空。引擎遇到「本轮有拒绝且回复为空」时改走一次性命令行，并在记录里写明被拒的工具；装了带 MCP 工具的 agy 插件时，ACP 只读派发更容易碰到这种情况。
 
 ## pi（外部 agent harness，接多家 coding plan）
 

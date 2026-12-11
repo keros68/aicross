@@ -21,6 +21,7 @@ emit_commands = "--commands" in sys.argv
 codex_config = "--codex-config" in sys.argv
 agy_config = "--agy-config" in sys.argv
 other_session_permission = "--other-session-permission" in sys.argv
+cancel_on_reject = "--cancel-on-reject" in sys.argv
 start_file = next((arg.split("=", 1)[1] for arg in sys.argv if arg.startswith("--start-file=")), None)
 close_file = next((arg.split("=", 1)[1] for arg in sys.argv if arg.startswith("--close-file=")), None)
 report_model = next((arg.split("=", 1)[1] for arg in sys.argv if arg.startswith("--report-model=")), None)
@@ -118,6 +119,10 @@ for line in sys.stdin:
             raise RuntimeError("unknown request response did not use -32601")
         if fail_prompt_after_tools:
             print(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "fake prompt failure"}}), flush=True)
+            continue
+        if cancel_on_reject and choice == "no":
+            # 仿 agy：权限被拒后取消整轮，不发回复正文。
+            print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}}), flush=True)
             continue
         if late_update and turn == 1:
             print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"usage": {"inputTokens": 11, "outputTokens": 7, "cachedReadTokens": 5}}}), flush=True)
