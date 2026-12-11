@@ -430,8 +430,8 @@ true）与 `target`（`<agent>:<provider>:<model>`，可直接给 `dispatch --se
 agent 的条目（同 `resources`），stderr 提示重新探测后生效。窗口命令 `resources_set_path`
 同一实现体。
 
-`config show [--host <h>]` 输出 `{ "roles": …, "dispatch": …, "acp": …, "defaultMode": …,
-"modes": … }`，`acp` 列出每家 ACP 适配器当前是否就绪，只查不装。`--host` 规则
+`config show [--host <h>]` 输出 `{ "roles": …, "dispatch": …, "defaultMode": …,
+"modes": … }`。`--host` 规则
 见「主 agent 与 --host」；modes 段按该主 agent 的配置显示。`config set-role` 把角色指
 到资源库里的模型，目标不在资源库时退出 2 并列出可选模型；目标是「未发现」的
 模型（最近一次探测没有发现）时同样退出 2，原因与可选模型一并写在 stderr
@@ -462,15 +462,8 @@ pi 思考档位读取 `~/.pi/agent/models-store.json` 中模型的 `thinkingLeve
 git 项目的目录快照只包含已跟踪文件和未被忽略的未跟踪文件。快照超出总量上限时，错误会列出占用最大的三个顶层目录及其大小。
 执行中快照 `manifest.json` 可包含 `ignored`（派发前被忽略的路径）与 `used_git`（是否使用 git 文件清单）字段；旧清单可不含这两项。
 
-ACP 默认关闭，派发走各家 CLI 自带的续聊。打开 ACP 后，kimi 与 agy 走各自原生内置的 `acp` 子命令（无需额外安装适配器；agy 以 `--cli_dir_name` 隔离设置目录，分别生成只读与单写者配置，不读取用户 `trustedWorkspaces`，模型自带档位后缀时 ACP 自动剥离后缀并锁定对应 `thought_level`，支持跨进程 `session/resume`，若本机 agy 版本过低不支持 `acp` 子命令则自动回退无头 CLI）；claude 与 codex 经适配器接入。`config set acpEnabled true` 写入设置
-后当场检查并安装 claude、codex 的 ACP 适配器（npm 装进 `~/.aicross/acp`，版本
-固定），装完才返回；安装需要 npm 与对应的 CLI，没装对应 CLI 的那家跳过。stdout
-输出 `{ "dispatch": …, "acp": [{ "agent": "claude", "state": "已就绪" }, …] }`，
-`state` 为 已就绪 / 刚装好 / 未装对应 CLI / 没有 npm / 安装失败，后两种带
-`reason`（失败时为 npm 输出的最后几行）。有一家没装上时设置照样保留，退出 1，
-stderr 写明是哪几家；派发对它们回退一次性 CLI。派发途中不安装。设为 `false`
-时不安装。窗口进程把适配器状态缓存 60 秒，`config set acpEnabled true` 装完
-适配器后清缓存；命令行一次性调用不缓存、每次实查。
+ACP 默认关闭，派发走各家 CLI 自带的续聊。打开 ACP 后，kimi 与 agy 走各自原生内置的 `acp` 子命令（无需额外安装适配器；agy 以 `--cli_dir_name` 隔离设置目录，分别生成只读与单写者配置，不读取用户 `trustedWorkspaces`，模型自带档位后缀时 ACP 自动剥离后缀并锁定对应 `thought_level`，支持跨进程 `session/resume`，若本机 agy 版本过低不支持 `acp` 子命令则自动回退无头 CLI）。claude 与 codex 的派发不走 ACP，
+仍用各自的命令行；`config set acpEnabled` 只写设置，不安装任何东西，输出与其他键相同。
 
 ### 模式人选与默认模式（modes.json）
 

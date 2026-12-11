@@ -1,7 +1,6 @@
 //! `aicross dispatch/status/adopt/cancel/resources/config` 命令行入口。
 //! `resources` 与 `config`（TASK-39）直读资源库与配置文件，不经过窗口。
 
-use crate::channels::acp_setup::{self, AdapterReport};
 use crate::orchestration::{
     FallbackTarget, ModesFile, Preset, RoleProfile, RoleSettings, SeatChoice, Target,
     THINKING_LEVELS,
@@ -320,7 +319,7 @@ fn run_at_with(
             return 2;
         }
         Some("resources") => return run_resources(root, args, ops, stdout, stderr),
-        Some("config") => return run_config(root, args, &AcpOps::production(), stdout, stderr),
+        Some("config") => return run_config(root, args, stdout, stderr),
         Some("recover") => return run_recover(root, args, stdout, stderr),
         Some("hosts") => return run_hosts(root, stdout, stderr),
         Some("skill") => return run_skill(root, args, stdout, stderr),
@@ -1223,30 +1222,7 @@ fn setting_kind(key: &str) -> Option<SettingKind> {
     })
 }
 
-/// ACP 适配器的检查与安装；生产走 acp_setup，测试注入假实现，不在单测里真跑 npm。
-pub(crate) struct AcpOps {
-    install: Box<dyn Fn() -> Vec<AdapterReport>>,
-    status: Box<dyn Fn() -> Vec<AdapterReport>>,
-}
-
-impl AcpOps {
-    pub(crate) fn production() -> Self {
-        AcpOps {
-            install: Box::new(acp_setup::install_missing_blocking),
-            status: Box::new(acp_setup::adapter_status),
-        }
-    }
-
-    /// 只查状态不安装：窗口保存设置时用，安装另起后台线程（server.rs）。
-    pub(crate) fn status_only() -> Self {
-        AcpOps {
-            install: Box::new(acp_setup::adapter_status),
-            status: Box::new(acp_setup::adapter_status),
-        }
-    }
-}
-
-fn run_config(root: &Path, args: &[String], acp: &AcpOps, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+fn run_config(root: &Path, args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     // 家目录注入是为了测试不碰真实家目录；只有 set-host-vendor 与
     // recommend（厂商推定）会读它。claude 的进程环境变量同样注入，
     // 不在库内读真实环境（fix-50-r2）。
@@ -1258,7 +1234,6 @@ fn run_config(root: &Path, args: &[String], acp: &AcpOps, stdout: &mut dyn Write
                 &home,
                 env_base_url.as_deref(),
                 args,
-                acp,
                 stdout,
                 stderr,
             )
@@ -1276,7 +1251,6 @@ fn run_config_at(
     home: &Path,
     claude_base_url_env: Option<&str>,
     args: &[String],
-    acp: &AcpOps,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
@@ -1299,13 +1273,13 @@ fn run_config_at(
             if let Err(message) = crate::orchestration::roles_from_strict(root) {
                 let _ = writeln!(stderr, "{message}，已按默认值显示");
             }
-            let value = config_show_value(root, host.as_deref(), &(acp.status)());
+            let value = config_show_value(root, host.as_deref());
             let _ = writeln!(stdout, "{}", serde_json::to_string(&value).unwrap_or_else(|_| "{}".into()));
             let _ = writeln!(stderr, "已读取配置");
             0
         }
         Some("set-role") => run_config_set_role(root, args, stdout, stderr),
-        Some("set") => run_config_set(root, args, acp, stdout, stderr),
+        Some("set") => run_config_set(root, args, stdout, stderr),
         Some("set-default-mode") => run_config_set_default_mode(root, args, stdout, stderr),
         Some("set-review-mode") => run_config_set_review_mode(root, args, stdout, stderr),
         Some("set-count") => run_config_set_count(root, args, stdout, stderr),
@@ -1776,12 +1750,11 @@ fn jury_description(focus: &[Vec<String>]) -> Option<String> {
 
 /// `config show` 的 stdout JSON；窗口 `config_snapshot` 的 config 段同此
 /// 结构。roles 与 modes 按宽松读取（损坏按默认值 / 空配置显示）。
-pub(crate) fn config_show_value(root: &Path, host: Option<&str>, acp: &[AdapterReport]) -> Value {
+pub(crate) fn config_show_value(root: &Path, host: Option<&str>) -> Value {
     let (default_mode, modes) = modes_section(root, host);
     json!({
         "roles": crate::orchestration::roles_from(root),
         "dispatch": crate::engine::load_settings(root),
-        "acp": acp,
         "defaultMode": default_mode,
         "reviewMode": review_mode_id(root, host),
         "modes": modes,
@@ -1790,21 +1763,19 @@ pub(crate) fn config_show_value(root: &Path, host: Option<&str>, acp: &[AdapterR
 
 /// 窗口 `config_snapshot` 的实现体：`{ resources, config }`，两段分别同
 /// `aicross resources` 与 `aicross config show --host` 的 stdout 结构。窗口命令
-/// 直接调这里，不拉起子进程；acp 状态由调用方查好传入（生产用
-/// `acp_setup::adapter_status()`，它会拉起 where.exe，须在阻塞线程上跑）。
+/// 直接调这里，不拉起子进程。
 /// host 按命令行同一套规则解析（fix-50-r1）；host 为 null 且一份配置都
 /// 没有时返回资源与空配置，不报错（资源页在首次探测前就要能读到快照）；
 /// 多于一份配置且未给 host 时与命令行一致报错。
 pub(crate) fn config_snapshot_at(
     root: &Path,
     host: Option<&str>,
-    acp: &[AdapterReport],
 ) -> Result<Value, String> {
     let resolved = resolve_host_or_err(root, host).map_err(|(_, message)| message)?;
     let store = resources::get_resources_at(&store_file(root))?;
     Ok(json!({
         "resources": resources_value(&store),
-        "config": config_show_value(root, resolved.as_deref(), acp),
+        "config": config_show_value(root, resolved.as_deref()),
     }))
 }
 
@@ -3161,7 +3132,6 @@ fn clamp_setting_value(key: &str, number: f64) -> Value {
 fn run_config_set(
     root: &Path,
     args: &[String],
-    acp: &AcpOps,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
@@ -3209,17 +3179,14 @@ fn run_config_set(
     };
     let mut patch = Map::new();
     patch.insert(key, json_value);
-    let outcome = match config_set_at(root, patch, acp) {
+    let outcome = match config_set_at(root, patch) {
         Ok(outcome) => outcome,
         Err((code, message)) => {
             let _ = writeln!(stderr, "{message}");
             return code;
         }
     };
-    let stdout_value = match &outcome.acp {
-        Some(reports) => json!({ "dispatch": &outcome.dispatch, "acp": reports }),
-        None => serde_json::to_value(&outcome.dispatch).unwrap_or_else(|_| json!({})),
-    };
+    let stdout_value = serde_json::to_value(&outcome.dispatch).unwrap_or_else(|_| json!({}));
     let _ = writeln!(stdout, "{}", serde_json::to_string(&stdout_value).unwrap_or_else(|_| "{}".into()));
     match &outcome.note {
         Some(note) => {
@@ -3232,12 +3199,10 @@ fn run_config_set(
     outcome.exit
 }
 
-/// `config set` 与窗口 `dispatch_save` 的写入结果：写入后生效的设置、夹取或
-/// 取整的说明、开启 ACP 时的适配器安装报告。适配器有装不上时 exit 为 1，
-/// 设置本身已写入，不回滚。
+/// `config set` 与窗口 `dispatch_save` 的写入结果：写入后生效的设置与夹取或
+/// 取整的说明。
 pub(crate) struct ConfigSetOutcome {
     pub dispatch: crate::engine::EngineSettings,
-    pub acp: Option<Vec<AdapterReport>>,
     pub note: Option<String>,
     pub exit: i32,
 }
@@ -3247,7 +3212,6 @@ impl std::fmt::Debug for ConfigSetOutcome {
         f.debug_struct("ConfigSetOutcome")
             .field("exit", &self.exit)
             .field("note", &self.note)
-            .field("acp", &self.acp.as_ref().map(|reports| reports.len()))
             .finish_non_exhaustive()
     }
 }
@@ -3296,14 +3260,11 @@ fn normalize_setting_value(key: &str, value: Value) -> Result<(Value, Option<Str
 
 /// 写入派发设置（`aicross config set` 与窗口 `dispatch_save` 同一实现体，
 /// TASK-89 抽出）：patch 的键与 dispatch-settings.json 字段同名、值为 JSON
-/// 值；逐键规范化后与现有文件合并、整份原子写入。写入 acpEnabled 且结果为
-/// 开时当场安装 ACP 适配器（10-01 定案：装不上不回滚设置，说明带出）。
+/// 值；逐键规范化后与现有文件合并、整份原子写入。
 pub(crate) fn config_set_at(
     root: &Path,
     patch: Map<String, Value>,
-    acp: &AcpOps,
 ) -> Result<ConfigSetOutcome, (i32, String)> {
-    let installs_acp = patch.contains_key("acpEnabled");
     let changes_proxy = patch.contains_key("dispatchProxy");
     let mut notes: Vec<String> = Vec::new();
     let mut normalized = Map::new();
@@ -3334,28 +3295,8 @@ pub(crate) fn config_set_at(
         // 窗口进程里保存后当场生效：之后的探测、冒烟拉起的子进程按新设置走
         crate::startup_env::apply_dispatch_proxy(&dispatch.dispatch_proxy);
     }
-    if installs_acp && dispatch.acp_enabled {
-        let reports = (acp.install)();
-        let (note, exit) = acp_install_note(&reports);
-        return Ok(ConfigSetOutcome { dispatch, acp: Some(reports), note: Some(note), exit });
-    }
     let note = (!notes.is_empty()).then(|| notes.join("；"));
-    Ok(ConfigSetOutcome { dispatch, acp: None, note, exit: 0 })
-}
-
-/// 适配器安装结果的一句话说明与退出码（有家没装上时为 1）。
-pub(crate) fn acp_install_note(reports: &[AdapterReport]) -> (String, i32) {
-    let described = |report: &AdapterReport| {
-        let state = serde_json::to_value(report.state).ok();
-        format!("{} {}", report.agent, state.as_ref().and_then(Value::as_str).unwrap_or(""))
-    };
-    let failed = reports.iter().filter(|report| report.not_installed()).map(described).collect::<Vec<_>>();
-    if failed.is_empty() {
-        let states = reports.iter().map(described).collect::<Vec<_>>();
-        (format!("ACP 适配器：{}", states.join("，")), 0)
-    } else {
-        (format!("ACP 适配器未装上：{}；派发对这几家回退一次性 CLI", failed.join("，")), 1)
-    }
+    Ok(ConfigSetOutcome { dispatch, note, exit: 0 })
 }
 
 // ── TASK-44：recover 子命令 ────────────────────────────────────────
@@ -5060,81 +5001,27 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    fn run_config_acp(root: &Path, args: &[&str], acp: &AcpOps) -> (i32, String, String) {
+    fn run_config_cli(root: &Path, args: &[&str]) -> (i32, String, String) {
         let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let code = run_config(root, &args, acp, &mut stdout, &mut stderr);
+        let code = run_config(root, &args, &mut stdout, &mut stderr);
         (code, String::from_utf8(stdout).unwrap(), String::from_utf8(stderr).unwrap())
     }
 
-    fn fake_acp(reports: Vec<AdapterReport>) -> (AcpOps, std::rc::Rc<std::cell::Cell<u32>>) {
-        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-        let counter = calls.clone();
-        let installed = reports.clone();
-        let ops = AcpOps {
-            install: Box::new(move || {
-                counter.set(counter.get() + 1);
-                installed.clone()
-            }),
-            status: Box::new(move || reports.clone()),
-        };
-        (ops, calls)
-    }
-
-    fn report(agent: &'static str, state: acp_setup::AdapterState, reason: Option<&str>) -> AdapterReport {
-        AdapterReport { agent, state, reason: reason.map(str::to_string) }
-    }
-
+    /// 开启 ACP 只写设置，不装适配器，输出与其他键一样只有派发设置。
     #[test]
-    fn task45_config_set_acp_enabled_installs_and_reports() {
+    fn config_set_acp_enabled_only_writes_the_setting() {
         let root = fixture_root("acp-on");
-        let (ops, calls) = fake_acp(vec![
-            report("claude", acp_setup::AdapterState::Ready, None),
-            report("codex", acp_setup::AdapterState::Installed, None),
-        ]);
-        let (code, stdout, stderr) = run_config_acp(&root, &["aicross", "config", "set", "acpEnabled", "true"], &ops);
+        let (code, stdout, stderr) = run_config_cli(&root, &["aicross", "config", "set", "acpEnabled", "true"]);
         assert_eq!(code, 0, "{stderr}");
-        assert_eq!(calls.get(), 1);
+        let parsed: serde_json::Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
+        assert_eq!(parsed["acpEnabled"], true);
+        assert!(parsed.get("acp").is_none());
+        assert_eq!(stderr.trim(), "已写入派发设置");
+        let (_, stdout, _) = run_config_cli(&root, &["aicross", "config", "show"]);
         let parsed: serde_json::Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
         assert_eq!(parsed["dispatch"]["acpEnabled"], true);
-        assert_eq!(parsed["acp"][0], json!({"agent": "claude", "state": "已就绪"}));
-        assert_eq!(parsed["acp"][1]["state"], "刚装好");
-        assert_eq!(stderr.lines().count(), 1, "{stderr}");
-        assert!(stderr.contains("claude 已就绪") && stderr.contains("codex 刚装好"), "{stderr}");
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn task45_config_set_acp_enabled_failure_exits_1_and_keeps_setting() {
-        let root = fixture_root("acp-fail");
-        let (ops, calls) = fake_acp(vec![
-            report("claude", acp_setup::AdapterState::NoNpm, Some("未检测到 npm（Node.js）")),
-            report("codex", acp_setup::AdapterState::Failed, Some("npm error code ETIMEDOUT")),
-        ]);
-        let (code, stdout, stderr) = run_config_acp(&root, &["aicross", "config", "set", "acpEnabled", "true"], &ops);
-        assert_eq!(code, 1, "{stderr}");
-        assert_eq!(calls.get(), 1);
-        let parsed: serde_json::Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
-        assert_eq!(parsed["acp"][1]["state"], "安装失败");
-        assert_eq!(parsed["acp"][1]["reason"], "npm error code ETIMEDOUT");
-        assert!(stderr.contains("claude 没有 npm") && stderr.contains("codex 安装失败"), "{stderr}");
-        assert!(stderr.contains("回退一次性 CLI"), "{stderr}");
-        let saved: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(root.join("dispatch-settings.json")).unwrap()).unwrap();
-        assert_eq!(saved["acpEnabled"], true);
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn task45_config_set_acp_disabled_does_not_install() {
-        let root = fixture_root("acp-off");
-        let (ops, calls) = fake_acp(vec![report("claude", acp_setup::AdapterState::Ready, None)]);
-        let (code, stdout, stderr) = run_config_acp(&root, &["aicross", "config", "set", "acpEnabled", "false"], &ops);
-        assert_eq!(code, 0, "{stderr}");
-        assert_eq!(calls.get(), 0);
-        let parsed: serde_json::Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
-        assert_eq!(parsed["acpEnabled"], false);
         assert!(parsed.get("acp").is_none());
         let _ = fs::remove_dir_all(root);
     }
@@ -5149,9 +5036,7 @@ mod tests {
         patch.insert("concurrency".into(), json!(99));
         patch.insert("fixRoundLimit".into(), json!(2.8));
         patch.insert("redact".into(), json!(true));
-        let (ops, calls) = fake_acp(vec![]);
-        let outcome = config_set_at(&root, patch, &ops).unwrap();
-        assert_eq!(calls.get(), 0);
+        let outcome = config_set_at(&root, patch).unwrap();
         assert_eq!(outcome.exit, 0);
         assert_eq!(outcome.dispatch.concurrency, 3);
         assert_eq!(outcome.dispatch.fix_round_limit, 2);
@@ -5174,69 +5059,28 @@ mod tests {
     fn task89_config_set_at_rejects_unknown_key_and_wrong_type() {
         let root = fixture_root("set-at-bad");
         fs::write(root.join("dispatch-settings.json"), r#"{"timeoutSecs":90}"#).unwrap();
-        let (ops, _) = fake_acp(vec![]);
-
         let mut patch = Map::new();
         patch.insert("nope".into(), json!(1));
-        let (code, message) = config_set_at(&root, patch, &ops).unwrap_err();
+        let (code, message) = config_set_at(&root, patch).unwrap_err();
         assert_eq!((code, message.as_str()), (2, "未知键：nope"));
 
         let mut patch = Map::new();
         patch.insert("concurrency".into(), json!("2"));
-        assert_eq!(config_set_at(&root, patch, &ops).unwrap_err().0, 2);
+        assert_eq!(config_set_at(&root, patch).unwrap_err().0, 2);
 
         let mut patch = Map::new();
         patch.insert("redact".into(), json!("true"));
-        assert_eq!(config_set_at(&root, patch, &ops).unwrap_err().0, 2);
+        assert_eq!(config_set_at(&root, patch).unwrap_err().0, 2);
 
         // 前一个键合法、后一个键非法：整批不写入。
         let mut patch = Map::new();
         patch.insert("concurrency".into(), json!(2));
         patch.insert("bad".into(), json!(1));
-        assert!(config_set_at(&root, patch, &ops).is_err());
+        assert!(config_set_at(&root, patch).is_err());
         let saved: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(root.join("dispatch-settings.json")).unwrap()).unwrap();
         assert_eq!(saved["timeoutSecs"], 90);
         assert!(saved.get("concurrency").is_none(), "非法键连同前面的合法键都不写入");
-        let _ = fs::remove_dir_all(root);
-    }
-
-    /// TASK-89：开启 ACP 的分支：设置写入并带出适配器报告；装不上时 exit 1
-    /// 但设置保留。
-    #[test]
-    fn task89_config_set_at_acp_branch_reports_and_keeps_setting() {
-        let root = fixture_root("set-at-acp");
-        let (ops, calls) = fake_acp(vec![
-            report("claude", acp_setup::AdapterState::NoNpm, Some("未检测到 npm（Node.js）")),
-        ]);
-        let mut patch = Map::new();
-        patch.insert("acpEnabled".into(), json!(true));
-        patch.insert("concurrency".into(), json!(2));
-        let outcome = config_set_at(&root, patch, &ops).unwrap();
-        assert_eq!(calls.get(), 1);
-        assert_eq!(outcome.exit, 1);
-        assert!(outcome.dispatch.acp_enabled);
-        assert_eq!(outcome.dispatch.concurrency, 2);
-        let reports = outcome.acp.as_deref().unwrap();
-        assert_eq!(reports[0].state, acp_setup::AdapterState::NoNpm);
-        let note = outcome.note.as_deref().unwrap();
-        assert!(note.contains("claude 没有 npm") && note.contains("回退一次性 CLI"), "{note}");
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn task45_config_show_lists_acp_status_without_installing() {
-        let root = fixture_root("acp-show");
-        let (ops, calls) = fake_acp(vec![
-            report("claude", acp_setup::AdapterState::Ready, None),
-            report("codex", acp_setup::AdapterState::Missing, None),
-        ]);
-        let (code, stdout, stderr) = run_config_acp(&root, &["aicross", "config", "show"], &ops);
-        assert_eq!(code, 0, "{stderr}");
-        assert_eq!(calls.get(), 0);
-        let parsed: serde_json::Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
-        assert_eq!(parsed["acp"][0]["state"], "已就绪");
-        assert_eq!(parsed["acp"][1]["state"], "未安装");
         let _ = fs::remove_dir_all(root);
     }
 
@@ -5352,7 +5196,7 @@ mod tests {
         let root = fixture_root("t46-show");
         write_fixture_store(&root);
         write_modes(&root, "builtin-blind");
-        let (code, stdout, stderr) = run_config_acp(&root, &["aicross", "config", "show"], &AcpOps::production());
+        let (code, stdout, stderr) = run_config_cli(&root, &["aicross", "config", "show"]);
         assert_eq!(code, 0, "{stderr}");
         let parsed = parse_stdout(&stdout);
         assert_eq!(parsed["defaultMode"], "builtin-blind");
@@ -5386,8 +5230,7 @@ mod tests {
     #[test]
     fn task46_config_show_defaults_when_modes_missing() {
         let root = fixture_root("t46-show-empty");
-        let (ops, _) = fake_acp(vec![]);
-        let (code, stdout, _) = run_config_acp(&root, &["aicross", "config", "show"], &ops);
+        let (code, stdout, _) = run_config_cli(&root, &["aicross", "config", "show"]);
         assert_eq!(code, 0);
         let parsed = parse_stdout(&stdout);
         assert_eq!(parsed["defaultMode"], "builtin-economy");
@@ -5454,7 +5297,6 @@ mod tests {
     fn task57_config_show_focus_marks_jury_positions() {
         let root = fixture_root("t57-focus");
         write_fixture_store(&root);
-        let (ops, _) = fake_acp(vec![]);
         let focus_of = |stdout: &str, id: &str| -> Vec<String> {
             let parsed = parse_stdout(stdout);
             // config show 给 modes 数组；set-count 的输出直接就是该模式那一项。
@@ -5474,7 +5316,7 @@ mod tests {
                 .map(|node| node["focus"].as_str().unwrap().to_string())
                 .collect()
         };
-        let (code, stdout, stderr) = run_config_acp(&root, &["aicross", "config", "show"], &ops);
+        let (code, stdout, stderr) = run_config_cli(&root, &["aicross", "config", "show"]);
         assert_eq!(code, 0, "{stderr}");
         assert_eq!(focus_of(&stdout, "builtin-jury"), vec!["安全", "性能", "需求覆盖"]);
         assert_eq!(focus_of(&stdout, "builtin-shared"), vec![""]);
@@ -5484,10 +5326,9 @@ mod tests {
         );
         // 数量调到 2、1：focus 相应变短。
         for (count, expected) in [("2", vec!["安全", "性能"]), ("1", vec!["安全"])] {
-            let (code, stdout, stderr) = run_config_acp(
+            let (code, stdout, stderr) = run_config_cli(
                 &root,
                 &["aicross", "config", "set-count", "builtin-jury", count, "--host", "claude"],
-                &ops,
             );
             assert_eq!(code, 0, "{stderr}");
             assert_eq!(focus_of(&stdout, "builtin-jury"), expected, "count {count}");
@@ -5503,9 +5344,8 @@ mod tests {
     fn task59_config_set_focus_writes_and_shows() {
         let root = fixture_root("t59-set-focus");
         write_fixture_store(&root);
-        let (ops, _) = fake_acp(vec![]);
         let set_focus = |index: &str, focus: &str| {
-            run_config_acp(
+            run_config_cli(
                 &root,
                 &[
                     "aicross", "config", "set-focus",
@@ -5514,7 +5354,6 @@ mod tests {
                     "--index", index,
                     "--focus", focus,
                 ],
-                &ops,
             )
         };
         let focuses_of = |stdout: &str| -> Vec<String> {
@@ -5553,11 +5392,11 @@ mod tests {
             "多个模型分别从规范、性能、可靠性检查角度审查"
         );
         // config show 读到同一份。
-        let (code, stdout, stderr) = run_config_acp(&root, &["aicross", "config", "show"], &ops);
+        let (code, stdout, stderr) = run_config_cli(&root, &["aicross", "config", "show"]);
         assert_eq!(code, 0, "{stderr}");
         assert_eq!(focuses_of(&stdout), vec!["规范", "性能", "可靠性检查"]);
         // --focus "" 恢复该位置的默认。
-        let (code, stdout, stderr) = run_config_acp(
+        let (code, stdout, stderr) = run_config_cli(
             &root,
             &[
                 "aicross", "config", "set-focus",
@@ -5566,25 +5405,22 @@ mod tests {
                 "--index", "1",
                 "--focus", "",
             ],
-            &ops,
         );
         assert_eq!(code, 0, "{stderr}");
         assert_eq!(focuses_of(&stdout), vec!["安全", "性能", "可靠性检查"]);
         // 数量调到 2：第三位的视角项不删（显示不出），调回 3 后恢复。
-        let (code, stdout, stderr) = run_config_acp(
+        let (code, stdout, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-count", "builtin-jury", "2", "--host", "claude"],
-            &ops,
         );
         assert_eq!(code, 0, "{stderr}");
         assert_eq!(focuses_of(&stdout), vec!["安全", "性能"]);
         let (code, _, stderr) = set_focus("3", "规范");
         assert_eq!(code, 2);
         assert!(stderr.contains("位置序号超出范围"), "{stderr}");
-        let (code, stdout, stderr) = run_config_acp(
+        let (code, stdout, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-count", "builtin-jury", "3", "--host", "claude"],
-            &ops,
         );
         assert_eq!(code, 0, "{stderr}");
         assert_eq!(focuses_of(&stdout), vec!["安全", "性能", "可靠性检查"]);
@@ -5601,7 +5437,7 @@ mod tests {
         let run = |extra: &[&str]| {
             let mut args: Vec<&str> = vec!["aicross", "config", "set-focus", "--host", "claude"];
             args.extend_from_slice(extra);
-            run_config_acp(&root, &args, &AcpOps::production())
+            run_config_cli(&root, &args)
         };
         let too_long = "长".repeat(21);
         for (extra, expect) in [
@@ -5630,7 +5466,7 @@ mod tests {
         }
         // 失败不写盘：focus 仍是默认。
         let (code, stdout, stderr) =
-            run_config_acp(&root, &["aicross", "config", "show"], &AcpOps::production());
+            run_config_cli(&root, &["aicross", "config", "show"]);
         assert_eq!(code, 0, "{stderr}");
         let parsed = parse_stdout(&stdout);
         let jury = parsed["modes"]
@@ -5654,25 +5490,25 @@ mod tests {
     fn review_mode_follows_default_until_set_and_survives_default_changes() {
         let root = fixture_root("review-mode");
         write_fixture_store(&root);
-        let show = |root: &Path| parse_stdout(&run_config_acp(root, &["aicross", "config", "show", "--host", "claude"], &AcpOps::production()).1);
+        let show = |root: &Path| parse_stdout(&run_config_cli(root, &["aicross", "config", "show", "--host", "claude"]).1);
         // 没写过：默认模式是经济模式，审用盲审模式。
-        let (code, _, stderr) = run_config_acp(&root, &["aicross", "config", "set-default-mode", "economy", "--host", "claude"], &AcpOps::production());
+        let (code, _, stderr) = run_config_cli(&root, &["aicross", "config", "set-default-mode", "economy", "--host", "claude"]);
         assert_eq!(code, 0, "{stderr}");
         assert_eq!(show(&root)["reviewMode"], "builtin-blind");
         // 默认模式是评审模式时审跟着用它。
-        run_config_acp(&root, &["aicross", "config", "set-default-mode", "builtin-jury", "--host", "claude"], &AcpOps::production());
+        run_config_cli(&root, &["aicross", "config", "set-default-mode", "builtin-jury", "--host", "claude"]);
         assert_eq!(show(&root)["reviewMode"], "builtin-jury");
         // 单独设了审用的模式后，改默认模式不影响它。
-        let (code, stdout, stderr) = run_config_acp(&root, &["aicross", "config", "set-review-mode", "builtin-jury", "--host", "claude"], &AcpOps::production());
+        let (code, stdout, stderr) = run_config_cli(&root, &["aicross", "config", "set-review-mode", "builtin-jury", "--host", "claude"]);
         assert_eq!(code, 0, "{stderr}");
         assert!(stderr.contains("已写入审用的模式"), "{stderr}");
         assert_eq!(parse_stdout(&stdout)["reviewMode"], "builtin-jury");
-        run_config_acp(&root, &["aicross", "config", "set-default-mode", "builtin-arena", "--host", "claude"], &AcpOps::production());
+        run_config_cli(&root, &["aicross", "config", "set-default-mode", "builtin-arena", "--host", "claude"]);
         let shown = show(&root);
         assert_eq!(shown["defaultMode"], "builtin-arena");
         assert_eq!(shown["reviewMode"], "builtin-jury");
         // 未知模式退出 2，不写入。
-        let (code, _, stderr) = run_config_acp(&root, &["aicross", "config", "set-review-mode", "ghost", "--host", "claude"], &AcpOps::production());
+        let (code, _, stderr) = run_config_cli(&root, &["aicross", "config", "set-review-mode", "ghost", "--host", "claude"]);
         assert_eq!(code, 2);
         assert!(stderr.contains("模式不存在：ghost"), "{stderr}");
         assert_eq!(show(&root)["reviewMode"], "builtin-jury");
@@ -5685,22 +5521,22 @@ mod tests {
         write_fixture_store(&root);
         // 别名。
         let (code, stdout, stderr) =
-            run_config_acp(&root, &["aicross", "config", "set-default-mode", "blind", "--host", "claude"], &AcpOps::production());
+            run_config_cli(&root, &["aicross", "config", "set-default-mode", "blind", "--host", "claude"]);
         assert_eq!(code, 0, "{stderr}");
         let parsed = parse_stdout(&stdout);
         assert_eq!(parsed["defaultMode"], "builtin-blind");
         assert!(stderr.contains("已写入默认模式"), "{stderr}");
         // 写盘后 config show 读回一致。
-        let (_, stdout, _) = run_config_acp(&root, &["aicross", "config", "show"], &AcpOps::production());
+        let (_, stdout, _) = run_config_cli(&root, &["aicross", "config", "show"]);
         assert_eq!(parse_stdout(&stdout)["defaultMode"], "builtin-blind");
         // 预设 id。
         let (code, stdout, _) =
-            run_config_acp(&root, &["aicross", "config", "set-default-mode", "builtin-economy", "--host", "claude"], &AcpOps::production());
+            run_config_cli(&root, &["aicross", "config", "set-default-mode", "builtin-economy", "--host", "claude"]);
         assert_eq!(code, 0);
         assert_eq!(parse_stdout(&stdout)["defaultMode"], "builtin-economy");
         // 未知模式退出 2，stderr 列出可选 id 与名称。
         let (code, stdout, stderr) =
-            run_config_acp(&root, &["aicross", "config", "set-default-mode", "ghost", "--host", "claude"], &AcpOps::production());
+            run_config_cli(&root, &["aicross", "config", "set-default-mode", "ghost", "--host", "claude"]);
         assert_eq!(code, 2);
         assert!(stdout.is_empty());
         assert!(stderr.contains("模式不存在：ghost"), "{stderr}");
@@ -5713,7 +5549,7 @@ mod tests {
     fn task46_config_set_seat_writes_and_show_reads_back() {
         let root = fixture_root("t46-set-seat");
         write_fixture_store(&root);
-        let (code, stdout, stderr) = run_config_acp(
+        let (code, stdout, stderr) = run_config_cli(
             &root,
             &[
                 "aicross", "config", "set-seat", "blind", "1", "2", "--host", "claude",
@@ -5721,7 +5557,6 @@ mod tests {
                 "--tier", "高", "--thinking", "低",
                 "--fallback-agent", "claude", "--fallback-model", "sonnet",
             ],
-            &AcpOps::production(),
         );
         assert_eq!(code, 0, "{stderr}");
         let parsed = parse_stdout(&stdout);
@@ -5745,7 +5580,7 @@ mod tests {
         assert_eq!(parsed["stages"][0][2]["seat"], serde_json::Value::Null);
         assert!(stderr.contains("已写入模式人选"), "{stderr}");
         // config show 读回一致。
-        let (_, stdout, _) = run_config_acp(&root, &["aicross", "config", "show"], &AcpOps::production());
+        let (_, stdout, _) = run_config_cli(&root, &["aicross", "config", "show"]);
         let show = parse_stdout(&stdout);
         let blind = show["modes"].as_array().unwrap().iter().find(|mode| mode["id"] == "builtin-blind").unwrap();
         assert_eq!(blind["stages"][0][1], parsed["stages"][0][1]);
@@ -5791,14 +5626,14 @@ mod tests {
             ),
             (vec!["aicross", "config", "set-seat", "blind", "1", "1", "--host", "claude", "--agent", "pi", "--wat"], "不认识的参数"),
         ] {
-            let (code, stdout, stderr) = run_config_acp(&root, &args, &AcpOps::production());
+            let (code, stdout, stderr) = run_config_cli(&root, &args);
             assert_eq!(code, 2, "{args:?} → {stderr}");
             assert!(stdout.is_empty(), "{args:?} → {stdout}");
             assert!(stderr.contains(expect), "{args:?} → {stderr}");
         }
         // 缺 --agent / --model（有阶段位置但没有选项）。
         let (code, _, stderr) =
-            run_config_acp(&root, &["aicross", "config", "set-seat", "blind", "1", "1", "--host", "claude"], &AcpOps::production());
+            run_config_cli(&root, &["aicross", "config", "set-seat", "blind", "1", "1", "--host", "claude"]);
         assert_eq!(code, 2);
         assert!(stderr.contains("缺少 --agent"), "{stderr}");
         // 失败不写盘。
@@ -5818,14 +5653,14 @@ mod tests {
             vec!["aicross", "config", "set-default-mode", "blind", "--host", "claude"],
             vec!["aicross", "config", "clear-seat", "blind", "--host", "claude"],
         ] {
-            let (code, stdout, stderr) = run_config_acp(&root, &args, &AcpOps::production());
+            let (code, stdout, stderr) = run_config_cli(&root, &args);
             assert_eq!(code, 1, "{args:?} → {stderr}");
             assert!(stdout.is_empty(), "{args:?} → {stdout}");
             assert!(stderr.contains("modes.json 无法解析"), "{args:?} → {stderr}");
             assert_eq!(fs::read_to_string(root.join("modes.json")).unwrap(), before);
         }
         // 展示同样严格读取：modes.json 损坏时退出 1，stderr 写明路径与原因。
-        let (code, stdout, stderr) = run_config_acp(&root, &["aicross", "config", "show"], &AcpOps::production());
+        let (code, stdout, stderr) = run_config_cli(&root, &["aicross", "config", "show"]);
         assert_eq!(code, 1, "{stderr}");
         assert!(stdout.is_empty(), "{stdout}");
         assert!(stderr.contains(&root.join("modes.json").display().to_string()), "{stderr}");
@@ -5838,19 +5673,18 @@ mod tests {
         let root = fixture_root("t46-clear");
         write_fixture_store(&root);
         for index in ["1", "3"] {
-            let (code, _, stderr) = run_config_acp(
+            let (code, _, stderr) = run_config_cli(
                 &root,
                 &[
                     "aicross", "config", "set-seat", "blind", "1", index,
                     "--host", "claude", "--agent", "pi", "--model", "glm-4.7", "--provider", "zai",
                 ],
-                &AcpOps::production(),
             );
             assert_eq!(code, 0, "{stderr}");
         }
         // 只清一个位置（置 null）。
         let (code, stdout, stderr) =
-            run_config_acp(&root, &["aicross", "config", "clear-seat", "blind", "1", "1", "--host", "claude"], &AcpOps::production());
+            run_config_cli(&root, &["aicross", "config", "clear-seat", "blind", "1", "1", "--host", "claude"]);
         assert_eq!(code, 0, "{stderr}");
         let parsed = parse_stdout(&stdout);
         assert_eq!(parsed["stages"][0][0]["seat"], serde_json::Value::Null);
@@ -5858,7 +5692,7 @@ mod tests {
         assert_eq!(parsed["stages"][0][2]["seat"]["agent"], "pi", "其它位置不动");
         // 清掉该模式全部人选（删 seats 键）。
         let (code, stdout, stderr) =
-            run_config_acp(&root, &["aicross", "config", "clear-seat", "blind", "--host", "claude"], &AcpOps::production());
+            run_config_cli(&root, &["aicross", "config", "clear-seat", "blind", "--host", "claude"]);
         assert_eq!(code, 0, "{stderr}");
         let parsed = parse_stdout(&stdout);
         for node in parsed["stages"][0].as_array().unwrap() {
@@ -5868,7 +5702,7 @@ mod tests {
         let saved = fs::read_to_string(root.join("modes.json")).unwrap();
         assert!(!saved.contains("builtin-blind\": ["), "seats 键应删掉：{saved}");
         // 清空后再清一次仍然成功（幂等）。
-        let (code, _, _) = run_config_acp(&root, &["aicross", "config", "clear-seat", "blind", "--host", "claude"], &AcpOps::production());
+        let (code, _, _) = run_config_cli(&root, &["aicross", "config", "clear-seat", "blind", "--host", "claude"]);
         assert_eq!(code, 0);
         let _ = fs::remove_dir_all(root);
     }
@@ -5934,21 +5768,18 @@ mod tests {
             ]}"#,
         )
         .unwrap();
-        let acp = AcpOps::production();
         for role in ["planning", "execution"] {
-            let (code, _, stderr) = run_config_acp(
+            let (code, _, stderr) = run_config_cli(
                 &root,
                 &["aicross", "config", "set-role", role, "--agent", "agy", "--model", "gemini-3.8-flash-low"],
-                &acp,
             );
             assert_eq!(code, 2, "{role}: {stderr}");
             assert!(stderr.contains("纯文本盲审") && stderr.contains(role), "{stderr}");
         }
         assert!(!root.join("roles.json").exists(), "拒绝时不写盘");
-        let (code, _, stderr) = run_config_acp(
+        let (code, _, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-role", "acceptance", "--agent", "agy", "--model", "gemini-3.8-flash-low"],
-            &acp,
         );
         assert_eq!(code, 0, "{stderr}");
         // 旧 roles.json 里留下的非法执行角色默认：不补位（fix-fullcheck A5），
@@ -5962,7 +5793,7 @@ mod tests {
             thinking: "中".into(),
         };
         crate::orchestration::save_roles_in(&root, &roles).unwrap();
-        let show = config_show_value(&root, Some("claude"), &[]);
+        let show = config_show_value(&root, Some("claude"));
         let shared = show["modes"]
             .as_array()
             .unwrap()
@@ -5996,10 +5827,9 @@ mod tests {
             ]}"#,
         )
         .unwrap();
-        let (code, _, stderr) = run_config_acp(
+        let (code, _, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-role", "acceptance", "--agent", "agy", "--model", "gemini-3.8-flash-low"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 0, "{stderr}");
         let recommended =
@@ -6011,7 +5841,7 @@ mod tests {
             "{notes:?}"
         );
         // 保存后的 config show：验收位未指定，附原因。
-        let show = config_show_value(&root, Some("claude"), &[]);
+        let show = config_show_value(&root, Some("claude"));
         let economy = show["modes"]
             .as_array()
             .unwrap()
@@ -6114,10 +5944,10 @@ mod tests {
         let root = fixture_root("t46-window");
         write_fixture_store(&root);
         // config_snapshot：{ resources, config }，config 段同 config show。
-        let snapshot = config_snapshot_at(&root, Some("claude"), &[]).unwrap();
+        let snapshot = config_snapshot_at(&root, Some("claude")).unwrap();
         assert!(snapshot["resources"]["agents"].as_array().is_some());
-        let (_, cli_stdout, _) = run_config_acp(&root, &["aicross", "config", "show"], &AcpOps::production());
-        let config = config_show_value(&root, Some("claude"), &[]);
+        let (_, cli_stdout, _) = run_config_cli(&root, &["aicross", "config", "show"]);
+        let config = config_show_value(&root, Some("claude"));
         assert_eq!(snapshot["config"]["defaultMode"], parse_stdout(&cli_stdout)["defaultMode"]);
         assert_eq!(config["modes"], parse_stdout(&cli_stdout)["modes"]);
         // config_set_seat：返回值同 set-seat 的 stdout（手选 origin 为 manual）。
@@ -6153,13 +5983,8 @@ mod tests {
         let root = fixture_root("t46-r1-window-cli");
         write_fixture_store(&root);
         // config_snapshot 的 config 段对 config show 整个 JSON。
-        let reports = vec![
-            report("claude", acp_setup::AdapterState::Ready, None),
-            report("codex", acp_setup::AdapterState::NoCli, None),
-        ];
-        let (acp, _) = fake_acp(reports.clone());
-        let snapshot = config_snapshot_at(&root, Some("claude"), &reports).unwrap();
-        let (code, cli_stdout, stderr) = run_config_acp(&root, &["aicross", "config", "show"], &acp);
+        let snapshot = config_snapshot_at(&root, Some("claude")).unwrap();
+        let (code, cli_stdout, stderr) = run_config_cli(&root, &["aicross", "config", "show"]);
         assert_eq!(code, 0, "{stderr}");
         assert_eq!(snapshot["config"], parse_stdout(&cli_stdout));
         // config_set_seat 对 set-seat。
@@ -6177,7 +6002,7 @@ mod tests {
             ..SeatChoice::default()
         };
         let window_value = config_set_seat_at(&root, "claude", "blind", 1, 2, seat).unwrap();
-        let (code, cli_stdout, stderr) = run_config_acp(
+        let (code, cli_stdout, stderr) = run_config_cli(
             &root,
             &[
                 "aicross", "config", "set-seat", "blind", "1", "2",
@@ -6186,20 +6011,19 @@ mod tests {
                 "--tier", "高", "--thinking", "低",
                 "--fallback-agent", "claude", "--fallback-model", "sonnet",
             ],
-            &AcpOps::production(),
         );
         assert_eq!(code, 0, "{stderr}");
         assert_eq!(window_value, parse_stdout(&cli_stdout));
         // config_clear_seat 对 clear-seat（单个位置）。
         let window_value = config_clear_seat_at(&root, "claude", "blind", Some(1), Some(2)).unwrap();
         let (code, cli_stdout, stderr) =
-            run_config_acp(&root, &["aicross", "config", "clear-seat", "blind", "1", "2", "--host", "claude"], &AcpOps::production());
+            run_config_cli(&root, &["aicross", "config", "clear-seat", "blind", "1", "2", "--host", "claude"]);
         assert_eq!(code, 0, "{stderr}");
         assert_eq!(window_value, parse_stdout(&cli_stdout));
         // config_set_default_mode 对 set-default-mode。
         let window_value = config_set_default_mode_at(&root, "claude", "blind").unwrap();
         let (code, cli_stdout, stderr) =
-            run_config_acp(&root, &["aicross", "config", "set-default-mode", "blind", "--host", "claude"], &AcpOps::production());
+            run_config_cli(&root, &["aicross", "config", "set-default-mode", "blind", "--host", "claude"]);
         assert_eq!(code, 0, "{stderr}");
         assert_eq!(window_value, parse_stdout(&cli_stdout));
         let _ = fs::remove_dir_all(root);
@@ -6304,10 +6128,9 @@ mod tests {
         write_fixture_store(&root);
         fs::write(root.join("modes.json"), [0xff, 0xfe, b'{']).unwrap();
         let before = fs::read(root.join("modes.json")).unwrap();
-        let (code, stdout, stderr) = run_config_acp(
+        let (code, stdout, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-seat", "blind", "1", "1", "--host", "claude", "--agent", "pi", "--model", "glm-4.7", "--provider", "zai"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 1, "{stderr}");
         assert!(stdout.is_empty());
@@ -6316,10 +6139,9 @@ mod tests {
 
         fs::write(root.join("roles.json"), [0xff, 0xfe, b'{']).unwrap();
         let before = fs::read(root.join("roles.json")).unwrap();
-        let (code, stdout, stderr) = run_config_acp(
+        let (code, stdout, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-role", "execution", "--agent", "pi", "--model", "glm-4.7", "--provider", "zai"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 1, "{stderr}");
         assert!(stdout.is_empty());
@@ -6335,10 +6157,9 @@ mod tests {
         let root = fixture_root("t46-r1-pad");
         write_fixture_store(&root);
         // 经济模式三个阶段（1 / 1 / 2 个位置），写第 2 阶段第 1 位置。
-        let (code, _, stderr) = run_config_acp(
+        let (code, _, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-seat", "economy", "2", "1", "--host", "claude", "--agent", "pi", "--model", "glm-4.7", "--provider", "zai"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 0, "{stderr}");
         let saved: serde_json::Value =
@@ -6367,10 +6188,9 @@ mod tests {
             ),
         )
         .unwrap();
-        let (code, _, stderr) = run_config_acp(
+        let (code, _, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-seat", "economy", "1", "1", "--host", "claude", "--agent", "pi", "--model", "glm-4.7", "--provider", "zai"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 0, "{stderr}");
         let saved: serde_json::Value =
@@ -6398,7 +6218,7 @@ mod tests {
             r#"{"version":2,"hosts":{"claude":{"vendorOverride":"","defaultMode":"","counts":{"builtin-arena":2},"seats":{"builtin-arena":[[null,null,null]]}}}}"#,
         )
         .unwrap();
-        let (code, stdout, stderr) = run_config_acp(&root, &["aicross", "config", "show", "--host", "claude"], &AcpOps::production());
+        let (code, stdout, stderr) = run_config_cli(&root, &["aicross", "config", "show", "--host", "claude"]);
         assert_eq!(code, 0, "{stderr}");
         let parsed = parse_stdout(&stdout);
         let find = |id: &str| {
@@ -6444,13 +6264,12 @@ mod tests {
         let root = fixture_root("t56-set-count");
         write_fixture_store(&root);
         let set_seat = |index: &str| {
-            run_config_acp(
+            run_config_cli(
                 &root,
                 &[
                     "aicross", "config", "set-seat", "builtin-arena", "1", index,
                     "--host", "claude", "--agent", "pi", "--model", "glm-4.7", "--provider", "zai",
                 ],
-                &AcpOps::production(),
             )
         };
         for index in ["1", "2", "3"] {
@@ -6458,10 +6277,9 @@ mod tests {
             assert_eq!(code, 0, "{index} → {stderr}");
         }
         // 减到 2：第三个位置的人选一并去掉。
-        let (code, stdout, stderr) = run_config_acp(
+        let (code, stdout, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-count", "builtin-arena", "2", "--host", "claude"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 0, "{stderr}");
         assert!(stderr.contains("已写入位置数量"), "{stderr}");
@@ -6476,10 +6294,9 @@ mod tests {
         assert_eq!(row[0]["model"], "glm-4.7");
         assert_eq!(row[1]["model"], "glm-4.7");
         // 加到 4：新位置为空位。
-        let (code, stdout, _) = run_config_acp(
+        let (code, stdout, _) = run_config_cli(
             &root,
             &["aicross", "config", "set-count", "builtin-arena", "4", "--host", "claude"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 0);
         let entry = parse_stdout(&stdout);
@@ -6520,7 +6337,7 @@ mod tests {
             (vec!["aicross", "config", "set-count", "blind", "x", "--host", "claude"], "数量必须"),
             (vec!["aicross", "config", "set-count", "ghost", "2", "--host", "claude"], "模式不存在：ghost"),
         ] {
-            let (code, stdout, stderr) = run_config_acp(&root, &args, &AcpOps::production());
+            let (code, stdout, stderr) = run_config_cli(&root, &args);
             assert_eq!(code, 2, "{args:?} → {stderr}");
             assert!(stderr.contains(expect), "{args:?} → {stderr}");
             assert!(stdout.is_empty(), "{args:?} → {stdout}");
@@ -6543,23 +6360,20 @@ mod tests {
             r#"{"version":2,"hosts":{"claude":{"vendorOverride":"","defaultMode":"","counts":{"builtin-arena":2}}}}"#,
         )
         .unwrap();
-        let (code, _, stderr) = run_config_acp(
+        let (code, _, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-seat", "builtin-arena", "1", "3", "--host", "claude", "--agent", "pi", "--model", "glm-4.7", "--provider", "zai"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 2, "{stderr}");
         assert!(stderr.contains("位置超出范围"), "{stderr}");
-        let (code, _, stderr) = run_config_acp(
+        let (code, _, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-count", "builtin-arena", "4", "--host", "claude"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 0, "{stderr}");
-        let (code, stdout, stderr) = run_config_acp(
+        let (code, stdout, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-seat", "builtin-arena", "1", "4", "--host", "claude", "--agent", "pi", "--model", "glm-4.7", "--provider", "zai"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 0, "{stderr}");
         let entry = parse_stdout(&stdout);
@@ -6575,10 +6389,9 @@ mod tests {
         let root = fixture_root("t56-trim");
         write_fixture_store(&root);
         // 先把盲审加到 4 路，再给 4 个位置各填不同模型（验收 + 三路验证）。
-        let (code, _, stderr) = run_config_acp(
+        let (code, _, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-count", "builtin-blind", "4", "--host", "claude"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 0, "{stderr}");
         let seats = [
@@ -6606,19 +6419,17 @@ mod tests {
                 args.push("--provider".into());
                 args.push(provider.to_string());
             }
-            let (code, _, stderr) = run_config_acp(
+            let (code, _, stderr) = run_config_cli(
                 &root,
                 &args.iter().map(String::as_str).collect::<Vec<_>>(),
-                &AcpOps::production(),
             );
             assert_eq!(code, 0, "{agent}/{model} → {stderr}");
         }
         // 盲审减到 1：验收（第 1 位）人选保留，验证位只剩一路，带的是
         // 第 2 位的人选（从末尾裁，前面的人选留在原位），第 3、4 位裁掉。
-        let (code, stdout, stderr) = run_config_acp(
+        let (code, stdout, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-count", "builtin-blind", "1", "--host", "claude"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 0, "{stderr}");
         let entry = parse_stdout(&stdout);
@@ -6636,22 +6447,19 @@ mod tests {
         assert_eq!(row[1]["model"], "glm-5.3");
         // 经济：第 3 阶段验证位填人（阶段 3 位置 2），减到 0 只剩验收，
         // 再加回 2：位置恢复、人选为空，验收不变。
-        let (code, _, stderr) = run_config_acp(
+        let (code, _, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-seat", "builtin-economy", "3", "2", "--host", "claude", "--agent", "kimi", "--model", "k2"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 0, "{stderr}");
-        let (code, _, stderr) = run_config_acp(
+        let (code, _, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-count", "builtin-economy", "0", "--host", "claude"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 0, "{stderr}");
-        let (code, stdout, stderr) = run_config_acp(
+        let (code, stdout, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "show", "--host", "claude"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 0, "{stderr}");
         let economy = parse_stdout(&stdout)["modes"]
@@ -6664,10 +6472,9 @@ mod tests {
         let stage = economy["stages"][2].as_array().unwrap();
         assert_eq!(stage.len(), 1, "验证减到 0 只剩验收");
         assert_eq!(stage[0]["role"], "验收");
-        let (code, stdout, stderr) = run_config_acp(
+        let (code, stdout, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-count", "builtin-economy", "2", "--host", "claude"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 0, "{stderr}");
         let stage = parse_stdout(&stdout)["stages"][2].as_array().unwrap().to_vec();
@@ -6695,7 +6502,7 @@ mod tests {
                 "aicross", "config", "clear-seat", "builtin-arena", "1", "1", "--host", "claude",
             ],
         ] {
-            let (code, stdout, stderr) = run_config_acp(&root, &args, &AcpOps::production());
+            let (code, stdout, stderr) = run_config_cli(&root, &args);
             assert_eq!(code, 1, "{args:?} → {stderr}");
             assert!(stderr.contains("modes.json"), "{args:?} → {stderr}");
             assert!(stdout.is_empty(), "{args:?} → {stdout}");
@@ -6948,10 +6755,9 @@ mod tests {
         let root = fixture_root("t48-set-role");
         write_fixture_store(&root);
         mark_missing(&root, "pi", "zai", "glm-5.3");
-        let (code, stdout, stderr) = run_config_acp(
+        let (code, stdout, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-role", "execution", "--agent", "pi", "--model", "glm-5.3", "--provider", "zai"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 2, "{stderr}");
         assert!(stdout.is_empty());
@@ -6970,22 +6776,20 @@ mod tests {
         let root = fixture_root("t48-set-seat");
         write_fixture_store(&root);
         mark_missing(&root, "pi", "zai", "glm-5.3");
-        let (code, _, stderr) = run_config_acp(
+        let (code, _, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-seat", "blind", "1", "1", "--host", "claude", "--agent", "pi", "--model", "glm-5.3", "--provider", "zai"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 2, "{stderr}");
         assert!(stderr.contains(resources::NOT_DETECTED_NOTE), "{stderr}");
         // 备选未发现：同样拒绝，原因指向备选。
-        let (code, _, stderr) = run_config_acp(
+        let (code, _, stderr) = run_config_cli(
             &root,
             &[
                 "aicross", "config", "set-seat", "blind", "1", "1", "--host", "claude",
                 "--agent", "pi", "--model", "glm-4.7", "--provider", "zai",
                 "--fallback-agent", "pi", "--fallback-model", "glm-5.3", "--fallback-provider", "zai",
             ],
-            &AcpOps::production(),
         );
         assert_eq!(code, 2, "{stderr}");
         assert!(stderr.contains(resources::NOT_DETECTED_NOTE), "{stderr}");
@@ -7013,7 +6817,7 @@ mod tests {
             ]}]}]}"#,
         )
         .unwrap();
-        let (code, stdout, stderr) = run_config_acp(&root, &["aicross", "config", "show"], &AcpOps::production());
+        let (code, stdout, stderr) = run_config_cli(&root, &["aicross", "config", "show"]);
         assert_eq!(code, 0, "{stderr}");
         let parsed = parse_stdout(&stdout);
         let preset = parsed["modes"]
@@ -7075,26 +6879,23 @@ mod tests {
         let root = fixture_root("t50-host-rules");
         write_fixture_store(&root);
         // 零配置：写命令要 --host。
-        let (code, _, stderr) = run_config_acp(
+        let (code, _, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-default-mode", "blind"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 2, "{stderr}");
         assert!(stderr.contains("需要 --host，可选：claude、pi"), "{stderr}");
         // 零配置：给了非法 host 退出 2。
-        let (code, _, stderr) = run_config_acp(
+        let (code, _, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-default-mode", "blind", "--host", "kimi"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 2, "{stderr}");
         assert!(stderr.contains("未知 host：kimi"), "{stderr}");
         // 单一配置：不给 --host 就用它；写盘后 modes.json 只有一份配置。
-        let (code, _, stderr) = run_config_acp(
+        let (code, _, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-default-mode", "blind", "--host", "claude"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 0, "{stderr}");
         let saved: serde_json::Value =
@@ -7106,23 +6907,21 @@ mod tests {
             r#"{"version":2,"hosts":{"claude":{"vendorOverride":"","defaultMode":"","seats":{}},"pi":{"vendorOverride":"","defaultMode":"","seats":{}}}}"#,
         )
         .unwrap();
-        let (code, _, stderr) = run_config_acp(
+        let (code, _, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-default-mode", "blind"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 2, "{stderr}");
         assert!(stderr.contains("需要 --host，可选：claude、pi"), "{stderr}");
         // 多于一个配置：给了 --host 照常。
-        let (code, stdout, stderr) = run_config_acp(
+        let (code, stdout, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-default-mode", "blind", "--host", "pi"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 0, "{stderr}");
         assert_eq!(parse_stdout(&stdout)["defaultMode"], "builtin-blind");
         // 读命令同理：show 不给 --host 且配置多于一个 → 退出 2。
-        let (code, _, stderr) = run_config_acp(&root, &["aicross", "config", "show"], &AcpOps::production());
+        let (code, _, stderr) = run_config_cli(&root, &["aicross", "config", "show"]);
         assert_eq!(code, 2, "{stderr}");
         assert!(stderr.contains("需要 --host"), "{stderr}");
         let _ = fs::remove_dir_all(root);
@@ -7139,10 +6938,9 @@ mod tests {
             r#"{"version":2,"hosts":{"claude":{"vendorOverride":"","defaultMode":"builtin-blind","seats":{}},"pi":{"vendorOverride":"","defaultMode":"","seats":{}}}}"#,
         )
         .unwrap();
-        let (code, stdout, stderr) = run_config_acp(
+        let (code, stdout, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "show", "--host", "claude"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 0, "{stderr}");
         let parsed = parse_stdout(&stdout);
@@ -7151,14 +6949,13 @@ mod tests {
         // modes 段与实现体同构（acp 段依本机适配器实况，不比）。
         assert_eq!(
             parsed["modes"],
-            config_show_value(&root, Some("claude"), &[])["modes"],
+            config_show_value(&root, Some("claude"))["modes"],
             "show --host 与 config_show_value 的 modes 同构"
         );
         // 选项与未知参数混合仍报参数错。
-        let (code, _, stderr) = run_config_acp(
+        let (code, _, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "show", "--host", "claude", "extra"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 2, "{stderr}");
         assert!(stderr.contains("不认识的参数"), "{stderr}");
@@ -7226,17 +7023,16 @@ mod tests {
         )
         .unwrap();
         // 写命令：不给 --host，自动用 claude。
-        let (code, _, stderr) = run_config_acp(
+        let (code, _, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-default-mode", "blind"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 0, "{stderr}");
         let saved: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(root.join("modes.json")).unwrap()).unwrap();
         assert_eq!(saved["hosts"]["claude"]["defaultMode"], "builtin-blind");
         // show：不给 --host，同样自动推定。
-        let (code, stdout, stderr) = run_config_acp(&root, &["aicross", "config", "show"], &AcpOps::production());
+        let (code, stdout, stderr) = run_config_cli(&root, &["aicross", "config", "show"]);
         assert_eq!(code, 0, "{stderr}");
         assert_eq!(parse_stdout(&stdout)["defaultMode"], "builtin-blind");
         // 推定出的主 agent 已不在检测列表：不再自动用，退出 2；文案点明
@@ -7246,10 +7042,9 @@ mod tests {
             r#"{"version":2,"hosts":{"kimi":{"vendorOverride":"","defaultMode":"","seats":{}}}}"#,
         )
         .unwrap();
-        let (code, _, stderr) = run_config_acp(
+        let (code, _, stderr) = run_config_cli(
             &root,
             &["aicross", "config", "set-default-mode", "blind"],
-            &AcpOps::production(),
         );
         assert_eq!(code, 2, "{stderr}");
         assert!(
@@ -7651,7 +7446,6 @@ mod tests {
             home,
             None,
             &args,
-            &AcpOps::production(),
             &mut stdout,
             &mut stderr,
         );
@@ -7835,9 +7629,8 @@ mod tests {
             ]}"#,
         )
         .unwrap();
-        let acp = AcpOps::production();
         for role in ["planning", "execution", "acceptance"] {
-            let (code, _, stderr) = run_config_acp(
+            let (code, _, stderr) = run_config_cli(
                 &root,
                 &[
                     "aicross",
@@ -7849,7 +7642,6 @@ mod tests {
                     "--model",
                     "gemini-4-carbon-medium",
                 ],
-                &acp,
             );
             assert_eq!(code, 0, "{role}: {stderr}");
         }
@@ -7925,7 +7717,7 @@ mod tests {
 
         // 缺失 modes.json 仍合法退出 0（按默认/空配置处理）。
         fs::remove_file(root.join("modes.json")).unwrap();
-        let (code, stdout, stderr) = run_config_acp(&root, &["aicross", "config", "show", "--host", "claude"], &AcpOps::production());
+        let (code, stdout, stderr) = run_config_cli(&root, &["aicross", "config", "show", "--host", "claude"]);
         assert_eq!(code, 0, "{stderr}");
         assert_eq!(parse_stdout(&stdout)["defaultMode"], "builtin-economy");
         let _ = fs::remove_dir_all(root);

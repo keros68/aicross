@@ -74,11 +74,9 @@ ln -s /Applications/aicross.app/Contents/MacOS/aicross /usr/local/bin/aicross
 派发代理：aicross 拉起的各家命令行（含探测与冒烟）联网用的代理，在设置对话框「派发代理」或 `aicross config set dispatchProxy <值>` 设置。「跟随环境变量」（默认，值为空）沿用用户自己的环境变量；「跟随系统代理」（`system`）每次启动时读 Windows 系统代理，开着就用它，关着就直连，其他系统不支持；「指定地址」填 `http://主机:端口`（只写 `主机:端口` 时补 `http://`，也认 https、socks5）。只改 aicross 进程自己的环境，不改系统设置，也不影响直接使用的各家工具；窗口里保存后当场生效。默认模式下，claude 盲审会把 `~/.claude/settings.json` 的 `env` 里的代理与证书变量（`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY`、`NODE_EXTRA_CA_CERTS`、`SSL_CERT_FILE`）带给这一个子进程，其余内容不读。skill 的 `dispatch.py` 读同一项设置。
 
 ACP 默认关闭，派发走各家 CLI 自带的续聊。要用 ACP 时执行
-`aicross config set acpEnabled true`，或在窗口设置对话框打开 ACP：kimi 与 Antigravity（`agy`）走各自原生内置的 ACP 接口，无需额外安装适配器；写入设置后当场
-安装 claude、codex 的 ACP 适配器并输出每家结果；对话框里可以看到各适配器状态。安装需要 npm 与
-对应的 CLI；装不上的，命令退出 1 并说明原因，派发对它们回退一次性 CLI。
-目前走 ACP 的只有 kimi、agy 与 ACP 登记的工具；claude、codex 的派发仍走各自的命令行，适配器暂未用于派发。
-`aicross config show` 的 `acp` 一项显示各家适配器是否就绪。
+`aicross config set acpEnabled true`，或在窗口设置对话框打开 ACP：kimi 与 Antigravity（`agy`）
+走各自原生内置的 ACP 接口，不需要另装东西。claude、codex 的派发仍走各自的命令行。ACP 登记的
+工具不看这个开关，总是走 ACP。
 
 ## 崩溃后核对
 

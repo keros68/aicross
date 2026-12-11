@@ -106,7 +106,7 @@ export const SETTINGS_SECTIONS: ReadonlyArray<{ title: string; advanced?: boolea
       { kind: 'bool', key: 'writeProjectDispatch', label: '协作记录写进项目目录', hint: '不勾时只写 aicross 的数据目录' },
       { kind: 'text', key: 'validationCommand', label: '验证命令', hint: '可写执行位置跑完后在项目里运行的命令；留空不验证' },
       { kind: 'proxy', key: 'dispatchProxy', label: '派发代理', hint: '各家命令行联网用的代理；只作用于派发，不改系统设置。跟随系统代理仅支持 Windows' },
-      { kind: 'bool', key: 'acpEnabled', label: 'ACP 续聊', hint: '开启后保存时联网安装适配器；装不上的派发回退一次性 CLI' },
+      { kind: 'bool', key: 'acpEnabled', label: 'ACP 续聊', hint: '开启后 kimi、agy 的派发走 ACP；claude、codex 仍走各自的命令行' },
     ],
   },
   {
@@ -211,17 +211,6 @@ export function settingsPatch(draft: SettingsDraft, settings: DispatchSettings):
 /** 草稿里有改动的键数（补丁为 null 时视为不可保存）。 */
 export function changedCount(patch: SettingsPatch | null): number {
   return patch === null ? 0 : Object.keys(patch).length;
-}
-
-// ── ACP 适配器状态 ─────────────────────────────────────
-
-/** 只列 claude、codex 的适配器，kimi、agy 不出现，补一句免得读成「ACP 只有这两家」。 */
-export const ACP_SCOPE_NOTE = 'kimi、agy 自带 ACP；claude、codex 的派发目前仍走各自的命令行。';
-
-/** 适配器状态一行：如「适配器：claude 已就绪，codex 未安装。」加适用范围；空清单为空串。 */
-export function acpStatusText(reports: { agent: string; state: string }[] | null | undefined): string {
-  const parts = (reports ?? []).map((report) => `${report.agent} ${report.state}`);
-  return parts.length === 0 ? '' : `适配器：${parts.join('，')}。${ACP_SCOPE_NOTE}`;
 }
 
 // ── 单位换算（超时按分钟展示） ───────────────────────
