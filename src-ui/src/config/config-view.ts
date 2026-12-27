@@ -57,6 +57,15 @@ export interface SeatOption {
   disabled: boolean;
   /** 所属 agent 未实测（TASK-62）；下拉分组名后标「未实测」。 */
   untested?: boolean;
+  /** 实际模型，与 model 不同时才有（claude 的 opus → claude-opus-5-6）。 */
+  resolved?: string;
+  /** 下拉里代替 model 显示的名字（合并思考档位后的型号）。 */
+  label?: string;
+}
+
+/** 选项显示的模型名：别名后带上实际模型。 */
+export function optionLabel(option: Pick<SeatOption, 'model' | 'resolved' | 'label'>): string {
+  return option.label ?? (option.resolved ? `${option.model} · ${option.resolved}` : option.model);
 }
 
 /** 选人时能选的状态（引擎状态词）：下拉可选项与「可用模型」统计都按这一组。
@@ -92,6 +101,7 @@ export function seatOptions(resources: ResourcesOutput | null | undefined): Seat
         state: stateLabel(model.state),
         disabled: !isSelectableState(model.state),
         untested: isUntested(agent),
+        resolved: resolvedModelText(model),
       });
     }
   }

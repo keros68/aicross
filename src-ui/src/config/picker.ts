@@ -2,7 +2,7 @@
 // agent / provider 分组、键盘上下移动（跳过禁用项、首尾循环）。组件在
 // ModelPicker.tsx，测试落在这层。
 
-import type { SeatOption } from './config-view';
+import { optionLabel, type SeatOption } from './config-view';
 
 export interface PickerGroup {
   key: string;
@@ -20,7 +20,7 @@ export function filterOptions(options: SeatOption[], query: string): SeatOption[
   const terms = query.trim().toLowerCase().split(/\s+/).filter((term) => term !== '');
   if (terms.length === 0) return options;
   return options.filter((option) => {
-    const haystack = [option.agent, option.provider ?? '', option.model, option.state].join(' ').toLowerCase();
+    const haystack = [option.agent, option.provider ?? '', optionLabel(option), option.state].join(' ').toLowerCase();
     return terms.every((term) => haystack.includes(term));
   });
 }

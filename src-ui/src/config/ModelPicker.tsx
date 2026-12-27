@@ -4,7 +4,7 @@
 // 键盘上下选、回车确定、Esc、点外部、外部滚动与窗口缩放关闭。
 
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import type { SeatOption } from './config-view';
+import { optionLabel, type SeatOption } from './config-view';
 import {
   closesOnViewportChange,
   filterOptions,
@@ -165,12 +165,14 @@ export function ModelPicker({
           className={`picker-trigger${alert ? ' alert' : ''}${empty && !alert ? ' empty' : ''}`}
           aria-haspopup="listbox"
           aria-expanded={shown}
+          title={current ? `${current.agent}/${optionLabel(current)}` : undefined}
           disabled={disabled}
           onClick={toggle}
         >
           {current && <AgentIcon agent={current.agent} size={16} />}
           <span className="picker-trigger-text">
-            {current ? `${current.agent}/${current.model}` : placeholder}
+            {/* 宽度有限：有实际模型时只显示它，别名见悬停说明。 */}
+            {current ? `${current.agent}/${current.resolved || optionLabel(current)}` : placeholder}
           </span>
           {badge}
           <Icon name="chevron-down" size={14} />
@@ -228,7 +230,7 @@ export function ModelPicker({
                       onClick={() => choose(option.key, option.disabled)}
                     >
                       <AgentIcon agent={option.agent} size={16} />
-                      <span className="picker-item-name">{option.model}</span>
+                      <span className="picker-item-name">{optionLabel(option)}</span>
                       <span className="picker-item-state">{optionStateText(option.state)}</span>
                       {option.key === value && <Icon name="check" size={14} />}
                     </button>

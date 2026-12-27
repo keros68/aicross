@@ -13,6 +13,7 @@ import {
   type SeatOption,
 } from './config-view';
 import { ModelPicker } from './ModelPicker';
+import { levelChoices, mergeLevels } from './model-level';
 import { seatRoleText } from './newuser-view';
 import { FOCUS_CUSTOM, FOCUS_MAX, focusChoices, focusError, focusIndex } from './focus-view';
 
@@ -148,7 +149,14 @@ export function SeatRow({
   };
 
   const disabled = saving || locked || presetFixed;
-  const personOptions = optionsWithCurrent(options, draft.personKey);
+  const allPersonOptions = optionsWithCurrent(options, draft.personKey);
+  const personOptions = mergeLevels(allPersonOptions, draft.personKey, draft.thinking || (node.presetThinking ?? ''));
+  // 型号自带思考档位时，「思考」选的是同型号的哪一档；预设的思考强度对这类型号不起作用，不列「预设」。
+  const levels = levelChoices(allPersonOptions, draft.personKey);
+  const savePerson = (key: string) => {
+    const level = levelChoices(allPersonOptions, key).find((item) => item.key === key);
+    save({ ...draft, personKey: key, thinking: level?.thinking ?? draft.thinking });
+  };
   const fallbackOptions = optionsWithCurrent(options, draft.fallbackKey);
 
   return (
@@ -186,9 +194,18 @@ export function SeatRow({
           )}
           extra={node.seat !== null ? { key: CLEAR_KEY, label: '清除人选' } : null}
           disabled={disabled}
-          onSelect={(key) => (key === CLEAR_KEY ? clear() : save({ ...draft, personKey: key }))}
+          onSelect={(key) => (key === CLEAR_KEY ? clear() : savePerson(key))}
         />
-        <select
+        {levels.length > 0 ? <select
+          className="pill-select seat-row-thinking"
+          aria-label="思考"
+          title="思考"
+          value={draft.personKey}
+          disabled={disabled}
+          onChange={(event) => savePerson(event.target.value)}
+        >
+          {levels.map((level) => <option key={level.key} value={level.key}>{`思考 · ${level.label}`}</option>)}
+        </select> : <select
           className="pill-select seat-row-thinking"
           aria-label="思考"
           title="思考"
@@ -202,7 +219,7 @@ export function SeatRow({
           {THINKING_OPTIONS.map((option) => (
             <option key={option.value} value={option.value}>{option.value === '' ? '思考 · 预设' : `思考 · ${option.label}`}</option>
           ))}
-        </select>
+        </select>}
         {!compact && <ModelPicker
           value={draft.fallbackKey}
           options={fallbackOptions}
