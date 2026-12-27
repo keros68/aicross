@@ -1235,6 +1235,26 @@ def independence(pick, author_vendor, no_author=False):
     return "独立" if not reasons else "非独立：" + "、".join(reasons)
 
 
+DEFAULT_TIMEOUT = 480
+# agy 的 Gemini Carbon 高档实测单次 14–25 分钟（2026-11-24），与 aicross 引擎的每路时限取同一个值
+AGY_TIMEOUT = 1800
+
+
+def route_timeout(args, pick):
+    """这一路最长等多少秒：命令里写了 --timeout 就用它，否则按通道取默认值。"""
+    if args.timeout:
+        return args.timeout
+    return AGY_TIMEOUT if "agy" in pick["channel"].split(":") else DEFAULT_TIMEOUT
+
+
+def wait_hint(args, picked):
+    """告诉宿主 --go 那次命令要留多长时间；多路同时跑，按最长的一路算。"""
+    minutes = -(-max(route_timeout(args, p) for p in picked) // 60)
+    if minutes < 10:
+        return "命令超时设到 10 分钟"
+    return f"最长等 {minutes} 分钟：放后台运行；只能前台时把命令超时设到 {minutes + 2} 分钟"
+
+
 def cmd_review(args):
     data = inventory.load_manifest()
     project = Path(args.project) if args.project else guess_project(args.file)
@@ -1264,7 +1284,7 @@ def cmd_review(args):
             if p["smoke"] != "未冒烟" and "先冒烟" not in p["smoke"]:
                 continue
             print(f"  注意：{p['id']} {p['smoke']}，这次派发就是它的第一次实测。")
-        print(f"\n尚未发送。要发就原命令加 --go（命令超时设到 10 分钟）；记录写进 {project / '.aicross' / 'runs'}。"
+        print(f"\n尚未发送。要发就原命令加 --go（{wait_hint(args, picked)}）；记录写进 {project / '.aicross' / 'runs'}。"
               "这是审查，对方只收到固定模板加材料；派活用 dispatch.py run。")
         return
 
@@ -1282,7 +1302,7 @@ def cmd_review(args):
     def one(pick):
         workdir = run_dir / pick["id"]  # 每路一个空目录：读不到项目里的指令文件与历史输出
         workdir.mkdir()
-        out = call(pick, prompt, str(workdir), args.timeout, args.thinking, str(prompt_file),
+        out = call(pick, prompt, str(workdir), route_timeout(args, pick), args.thinking, str(prompt_file),
                    project=project, run_id=stamp)
         trace = write_trace(project, stamp, pick, out, prompt, materials, redacted, workdir, "验证")
         out["trace"] = trace.relative_to(project).as_posix()  # 相对项目目录，汇总里直接引用
@@ -1449,7 +1469,7 @@ def cmd_run(args):
             print("  注意：外发前会脱敏 " + "、".join(f"{k} {v} 处" for k, v in hits.items()) + "；这是兜底，不保证抓全。")
         for note in notes:
             print("  注意：" + note)
-        print(f"\n尚未发送。要发就原命令加 --go（命令超时设到 10 分钟）；记录写进 {project / '.aicross' / 'runs'}。")
+        print(f"\n尚未发送。要发就原命令加 --go（{wait_hint(args, [pick])}）；记录写进 {project / '.aicross' / 'runs'}。")
         print(how)
         return
 
@@ -1462,7 +1482,7 @@ def cmd_run(args):
     write_utf8(prompt_file, prompt)
     if read_dir:  # 只读模式：在用户指定的目录里跑，工具收窄到只读
         workdir = read_dir
-    out = call(pick, prompt, str(workdir), args.timeout, args.thinking, str(prompt_file),
+    out = call(pick, prompt, str(workdir), route_timeout(args, pick), args.thinking, str(prompt_file),
                blind=False, tools=bool(read_dir), project=project, run_id=stamp)
     trace = write_trace(project, stamp, pick, out, prompt, materials, redacted, workdir, "执行", blind=False)
     out["trace"] = trace.relative_to(project).as_posix()
@@ -1740,7 +1760,7 @@ def main():
     r.add_argument("--thinking", choices=["off", "low", "mid", "high", "xhigh"], default="high",
                    help="推理强度，对 codex、pi 与提供思考档的 ACP 通道生效；默认 high")
     r.add_argument("--project", help="记录写进哪个项目目录的 .aicross/runs/（默认当前目录）")
-    r.add_argument("--timeout", type=int, default=480, help="每路最长等多少秒")
+    r.add_argument("--timeout", type=int, help=f"每路最长等多少秒；默认 {DEFAULT_TIMEOUT}，agy {AGY_TIMEOUT}")
     r.add_argument("--json", action="store_true", help="结果按 JSON 输出")
     r.add_argument("--full", action="store_true", help="各路回答整篇显示；默认只显示「会出错」一节，其余在记录里")
     r.add_argument("--go", action="store_true", help="真的发送；不带它只出方案")
@@ -1759,7 +1779,7 @@ def main():
     x.add_argument("--thinking", choices=["off", "low", "mid", "high", "xhigh"], default="low",
                    help="推理强度，对 codex、pi 与提供思考档的 ACP 通道生效；默认 low，链式或多步任务用 mid 以上")
     x.add_argument("--project", help="记录写进哪个项目目录的 .aicross/runs/（默认当前目录）")
-    x.add_argument("--timeout", type=int, default=480)
+    x.add_argument("--timeout", type=int, help=f"最长等多少秒；默认 {DEFAULT_TIMEOUT}，agy {AGY_TIMEOUT}")
     x.add_argument("--json", action="store_true", help="结果按 JSON 输出")
     x.add_argument("--go", action="store_true", help="真的发送；不带它只出方案")
     s = sub.add_parser("smoke", help="给条目冒烟并记进 manifest")

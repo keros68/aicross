@@ -187,6 +187,7 @@ cat in.ndjson | "$AGY" --model gemini-3.8-flash-high --print-timeout 5m \
 ```
 
 - **默认档与推荐过滤**：模型清单包含 `gemini-4-carbon-{low,medium,high}`、`gemini-3.8-flash-*`、`claude-*-5-5-*`、`gpt-oss-120b-medium` 等；引擎一键推荐在验收 / 验证位置不选 agy 的 `-high`、`-xhigh` 模型（`1.5.6` 历史上 `-high` 易触发输出 token 上限或空退失败）。
+- **耗时**：`gemini-4-carbon-high` 实测单次 14–25 分钟（2026-11-24，三次成功）。`dispatch.py` 对 agy 每路默认等 1800 秒（其他通道 480 秒），`--timeout` 可改；宿主要放后台运行，前台命令的时长上限（Claude Code 为 10 分钟）会先把它结束。
 - **无头模式分版本能力**：
   - `1.3.1`（`< 1.5.0`）：无头模式下连读文件都会被自动拒绝，只能当纯文本盲审者，材料全部内联进 prompt（上限 200 KB）并加「不要使用任何工具」，盲目录超过 200 KB 或需要读 `project/` 时拒发。
   - `1.5.6` / `1.5.8`（`>= 1.5.0`，2026-11-13、11-14 实测）：无头模式已放行只读工具（`read_file`/`view_file`/`list_dir`/`grep_search`/`find_by_name`，实测约 314 KB / 2281 行文件可自动分 3 页读完）。但落在 `trustedWorkspaces` 里时默认可写盘，用户全局设置里放行过的命令也会执行，且 `--settings` 不会从 `init.tools` 工具表隐藏工具：必须经 `--settings <临时文件路径>`（放在运行/临时目录下、不进工作目录）传 `permissions.deny: ["write_file(*)", "command(*)", "mcp(*)"]`。规则写成「类别(目标)」，只写类别名（如 `write_file`）不生效。命中禁止规则的工具向模型返回 `Permission denied`，本轮继续；需要授权而没有规则覆盖的工具会让整轮以 `jetski: no output produced` 中止，所以只读/带文件盲位置的提示里仍写明只用只读文件工具、禁止命令与写入。这样可跑盲目录（>200 KB 时由 `REQUEST.md` 转交）、`project/` 只读副本及 `--read-dir` 只读目录；传 `permissions.allow: ["write_file(D:/path/)"]`（正斜杠目录前缀、末尾加 `/`）并以 `command(*)`、`mcp(*)` 禁止命令时可跑单写者位置（提示词写明不能执行命令），仍不支持需要跑命令的 `worktree` 位置。

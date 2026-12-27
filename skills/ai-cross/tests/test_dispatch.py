@@ -1,5 +1,6 @@
 # dispatch.py 单元测试。纯标准库,各通道的输出用真机抓到的形状伪造,不跑任何 CLI、不发网络请求。
 # 跑法: python -m unittest discover -s tests  (在 skill 目录下)
+import argparse
 import json
 import os
 import sys
@@ -675,6 +676,22 @@ class TestRedactAndGuards(DBase):
         self.assertEqual(code, 2)
         self.assertEqual(self.calls, [])
         self.assertIn("不再往下派发", err)
+
+
+class TestRouteTimeout(unittest.TestCase):
+    AGY, PI = {"channel": "agy"}, {"channel": "pi:zai"}
+
+    def test_agy_waits_longer_and_explicit_timeout_wins(self):
+        args = argparse.Namespace(timeout=None)
+        self.assertEqual(dispatch.route_timeout(args, self.AGY), 1800)
+        self.assertEqual(dispatch.route_timeout(args, {"channel": "acp:agy"}), 1800)
+        self.assertEqual(dispatch.route_timeout(args, self.PI), 480)
+        self.assertEqual(dispatch.route_timeout(argparse.Namespace(timeout=60), self.AGY), 60)
+
+    def test_hint_follows_the_slowest_route(self):
+        args = argparse.Namespace(timeout=None)
+        self.assertEqual(dispatch.wait_hint(args, [self.PI]), "命令超时设到 10 分钟")
+        self.assertIn("最长等 30 分钟：放后台运行", dispatch.wait_hint(args, [self.PI, self.AGY]))
 
 
 class TestRun(DBase):
