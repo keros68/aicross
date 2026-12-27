@@ -637,7 +637,7 @@ fn build_invocation_spec_with_blind_files(
                 "--output-format".into(),
                 "json".into(),
                 "--effort".into(),
-                claude_effort(thinking).into(),
+                claude_effort(thinking, crate::resources::claude_supports_xhigh(model)).into(),
             ];
             if blind {
                 // 盲审和冒烟在一次性空目录里跑，不留会话，免得每次在 Claude 的项目列表里多一个目录
@@ -837,8 +837,10 @@ pub(crate) fn normalize_agent(agent: &str) -> &str {
     }
 }
 
-fn claude_effort(thinking: &str) -> &'static str {
+/// 模型不支持 xhigh（旧型号、第三方端点或查不到）时「超高」按 high 传。
+fn claude_effort(thinking: &str, supports_xhigh: bool) -> &'static str {
     match thinking.strip_prefix("已调整为：").unwrap_or(thinking) {
+        "超高" | "xhigh" if supports_xhigh => "xhigh",
         "高" | "超高" | "high" | "xhigh" | "max" => "high",
         "中" | "medium" => "medium",
         _ => "low",
@@ -2068,7 +2070,9 @@ mod tests {
         assert_eq!(codex_effort("高"), "high");
         assert_eq!(codex_effort("超高"), "xhigh");
         assert_eq!(codex_effort("已调整为：xhigh"), "xhigh");
-        assert_eq!(claude_effort("超高"), "high");
+        assert_eq!(claude_effort("超高", false), "high");
+        assert_eq!(claude_effort("超高", true), "xhigh");
+        assert_eq!(claude_effort("高", true), "high");
         assert_eq!(pi_thinking("超高"), "xhigh");
     }
 

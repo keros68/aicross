@@ -441,8 +441,8 @@ pub const RESOLVED_SOURCE_IDENTITY: &str = "identity";
 /// 模型目录都拿不到时用；写表日期见 `CLAUDE_STATIC_TABLE_DATE`。
 const CLAUDE_ALIAS_IDS: [(&str, &str); 4] = [
     ("fable", "claude-fable-5-2"),
-    ("opus", "claude-opus-5-5"),
-    ("sonnet", "claude-sonnet-5-5"),
+    ("opus", "claude-opus-5-6"),
+    ("sonnet", "claude-sonnet-5-6"),
     ("haiku", "claude-haiku-5-5"),
 ];
 
@@ -459,6 +459,8 @@ const CLAUDE_ALIAS_IDS: [(&str, &str); 4] = [
 struct ClaudeAliasMap {
     env: HashMap<String, String>,
     catalog: HashMap<String, String>,
+    /// 模型目录里写明支持 xhigh 思考档的真身。
+    xhigh: HashSet<String>,
 }
 
 impl ClaudeAliasMap {
@@ -480,11 +482,10 @@ impl ClaudeAliasMap {
                 env.insert(alias.to_string(), value);
             }
         }
-        let catalog = home_file(&[".claude", "cache", "model-catalog"])
-            .ok()
-            .map(|dir| claude_alias_targets_in(&dir))
-            .unwrap_or_default();
-        Self { env, catalog }
+        let dir = home_file(&[".claude", "cache", "model-catalog"]).ok();
+        let catalog = dir.as_deref().map(claude_alias_targets_in).unwrap_or_default();
+        let xhigh = dir.as_deref().map(claude_xhigh_models_in).unwrap_or_default();
+        Self { env, catalog, xhigh }
     }
 
     #[cfg(test)]
@@ -505,6 +506,13 @@ impl ClaudeAliasMap {
             .iter()
             .find(|(known, _)| *known == alias)
             .map(|(_, real)| ((*real).to_string(), false))
+    }
+
+    /// 官方端点下、且模型目录写明支持时才算支持；查不到按不支持。
+    fn supports_xhigh(&self, model: &str) -> bool {
+        let real = self.lookup(model).map_or_else(|| model.trim().to_string(), |(real, _)| real);
+        let real = real.split('[').next().unwrap_or_default(); // `[1m]` 之类的后缀
+        !claude_third_party_endpoint() && self.xhigh.contains(real)
     }
 
     /// 模型目录里出现、但 `--help` 没举例的别名（如 haiku），探测时补进预设。
@@ -572,6 +580,43 @@ fn parse_claude_model_catalog(contents: &str) -> Option<(u64, HashMap<String, St
         })
         .collect();
     (!map.is_empty()).then_some((fetched_at, map))
+}
+
+/// 各份模型目录里 `thinking.effort_options` 含 xhigh 的模型。
+#[cfg_attr(test, allow(dead_code))]
+fn claude_xhigh_models_in(dir: &Path) -> HashSet<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return HashSet::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+        .flat_map(|contents| parse_claude_xhigh_models(&contents))
+        .collect()
+}
+
+fn parse_claude_xhigh_models(contents: &str) -> Vec<String> {
+    let value: Value = serde_json::from_str(contents).unwrap_or_default();
+    let has_xhigh = |model: &&Value| {
+        model
+            .pointer("/thinking/effort_options")
+            .and_then(Value::as_array)
+            .is_some_and(|options| options.iter().any(|option| option["id"] == "xhigh"))
+    };
+    value
+        .pointer("/catalog/config/models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(has_xhigh)
+        .filter_map(|model| model["id"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// `claude --effort xhigh` 能不能用在这个模型（别名或完整型号）上。
+pub(crate) fn claude_supports_xhigh(model: &str) -> bool {
+    ClaudeAliasMap::load().supports_xhigh(model)
 }
 
 /// 别名的真身与是否权威。只有 claude 有别名；其余 agent 的 `id` 本身就是真实 ID。
@@ -1819,7 +1864,7 @@ fn parse_pi_list_models(listed: &str) -> Vec<(String, String)> {
 /// 别名举例。抓不到时的兜底表（写表日期见 CLAUDE_STATIC_TABLE_DATE）。
 /// `haiku` 一直不在 `--help` 的举例里但确实可用，所以无论走哪条路都补上。
 const CLAUDE_FALLBACK_ALIASES: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
-const CLAUDE_STATIC_TABLE_DATE: &str = "2026-11-18";
+const CLAUDE_STATIC_TABLE_DATE: &str = "2026-12-27";
 
 fn claude_presets(binary: Option<&PathBuf>) -> Vec<ResourceModel> {
     let (aliases, source) = claude_aliases(binary);
@@ -4636,6 +4681,34 @@ model = "kimi-for-coding"
     }
 
     #[test]
+    fn claude_xhigh_needs_catalog_support_and_official_endpoint() {
+        let models = parse_claude_xhigh_models(
+            r#"{"catalog":{"config":{"models":[
+            {"id":"claude-opus-9","thinking":{"type":"effort","effort_options":[{"id":"high"},{"id":"xhigh"}]}},
+            {"id":"claude-opus-4-6","thinking":{"type":"effort","effort_options":[{"id":"high"},{"id":"max"}]}},
+            {"id":"claude-haiku-4-5","thinking":{"type":"none"}},{"id":"claude-bare"}]}}}"#,
+        );
+        assert_eq!(models, ["claude-opus-9"]);
+        assert!(parse_claude_xhigh_models("not json").is_empty());
+
+        let mut map = ClaudeAliasMap {
+            catalog: HashMap::from([("opus".to_string(), "claude-opus-9".to_string())]),
+            xhigh: models.into_iter().collect(),
+            ..ClaudeAliasMap::default()
+        };
+        set_claude_third_party(false);
+        assert!(map.supports_xhigh("opus"));
+        assert!(map.supports_xhigh("claude-opus-9[1m]"));
+        assert!(!map.supports_xhigh("claude-opus-4-6"));
+        assert!(!map.supports_xhigh("unknown"));
+        set_claude_third_party(true);
+        assert!(!map.supports_xhigh("opus"), "第三方端点不按官方目录传 xhigh");
+        set_claude_third_party(false);
+        map.env.insert("opus".into(), "glm-5".into());
+        assert!(!map.supports_xhigh("opus"));
+    }
+
+    #[test]
     fn claude_alias_sources_follow_priority_and_override_stale_identity() {
         let map = ClaudeAliasMap {
             env: HashMap::from([("sonnet".to_string(), "my-sonnet".to_string())]),
@@ -4644,6 +4717,7 @@ model = "kimi-for-coding"
                 ("sonnet".to_string(), "claude-sonnet-9".to_string()),
                 ("nova".to_string(), "claude-nova-1".to_string()),
             ]),
+            xhigh: HashSet::new(),
         };
         set_claude_third_party(false);
         assert_eq!(resolve_alias_with(&map, "claude", "sonnet"), ("my-sonnet".to_string(), true));
@@ -4690,11 +4764,11 @@ model = "kimi-for-coding"
     #[test]
     fn task09b_claude_aliases_resolve_to_known_model_ids() {
         assert_eq!(resolved_id_for("claude", "fable"), "claude-fable-5-2");
-        assert_eq!(resolved_id_for("claude", "opus"), "claude-opus-5-5");
-        assert_eq!(resolved_id_for("claude", "sonnet"), "claude-sonnet-5-5");
+        assert_eq!(resolved_id_for("claude", "opus"), "claude-opus-5-6");
+        assert_eq!(resolved_id_for("claude", "sonnet"), "claude-sonnet-5-6");
         assert_eq!(resolved_id_for("claude", "haiku"), "claude-haiku-5-5");
         // 大小写与空白不敏感（手工添加的 agent 会写成 `Claude`）
-        assert_eq!(resolved_id_for("Claude", " Sonnet "), "claude-sonnet-5-5");
+        assert_eq!(resolved_id_for("Claude", " Sonnet "), "claude-sonnet-5-6");
         // 非别名：claude 下的完整 ID 与别家的模型都原样返回
         assert_eq!(resolved_id_for("claude", "claude-opus-5-5"), "claude-opus-5-5");
         assert_eq!(resolved_id_for("pi", "opus"), "opus");
@@ -4730,7 +4804,7 @@ model = "kimi-for-coding"
         assert_eq!(fable.resolved_source, RESOLVED_SOURCE_ALIAS_TABLE);
         // 没有来源标记的旧值算静态值：按当前别名表重算，修表能传播到旧库
         let opus = model("claude", "", "opus");
-        assert_eq!(opus.resolved_id, "claude-opus-5-5");
+        assert_eq!(opus.resolved_id, "claude-opus-5-6");
         assert_eq!(opus.resolved_source, RESOLVED_SOURCE_ALIAS_TABLE);
         // 标了 identity 的实测真身一个字节不动
         let sonnet = model("claude", "", "sonnet");
@@ -4850,7 +4924,7 @@ model = "kimi-for-coding"
         ensure_resolved_id(&mut store);
 
         let opus = find_model(&store, "claude", "", "opus").unwrap();
-        assert_eq!(opus.resolved_id, "claude-opus-5-5", "静态值该被当前别名表覆盖");
+        assert_eq!(opus.resolved_id, "claude-opus-5-6", "静态值该被当前别名表覆盖");
         let sonnet = find_model(&store, "claude", "", "sonnet").unwrap();
         assert_eq!(
             sonnet.resolved_id, "claude-sonnet-5-20260901",
