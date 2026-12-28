@@ -1688,34 +1688,6 @@ fn role_prompt(role: &str, write: &str, prompt: &str, upstream: bool) -> String 
     }
 }
 
-/// 附给每个模型节点的已定事项上限（字节）；超出截断并注明。
-const DECIDED_LIMIT: usize = 8 * 1024;
-
-/// 项目 `.aicross/decided.md` 作为用户约束的一节；文件不存在或为空时空串。
-/// 盲审位置也附：这是用户的决定，不是执行方的推理。
-pub(crate) fn decided_section(project: &Path) -> String {
-    let Ok(text) = fs::read_to_string(crate::project_dir::decided_path(project)) else {
-        return String::new();
-    };
-    let text = text.trim();
-    if text.is_empty() {
-        return String::new();
-    }
-    let body = if text.len() > DECIDED_LIMIT {
-        let mut end = DECIDED_LIMIT;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}
-（已定事项超过 8KB，后面的部分没有附上）", &text[..end])
-    } else {
-        text.to_string()
-    };
-    format!("## 用户已定事项（来自 .aicross/decided.md，作为约束）
-
-{body}")
-}
-
 /// TS `buildNodeRequest` + `runConsoleDispatch` 的 buildRequest：模型查找只按
 /// provider 精确匹配（vendor / billing_source / tier 兜底用）；备选 vendor 仍是
 /// 两段式（先 provider 精确再退 agent+id）；每个节点的 stage 取各自 graph_stage，
@@ -1734,7 +1706,6 @@ fn build_request(
         .map(|id| graph_stage(graph, id))
         .min()
         .unwrap_or(1);
-    let decided = decided_section(Path::new(project));
     let nodes = ids
         .iter()
         .filter_map(|id| {
@@ -1751,12 +1722,6 @@ fn build_request(
                 &context,
                 has_upstream_product(graph, id),
             );
-            if !decided.is_empty() {
-                prompt.push_str("
-
-");
-                prompt.push_str(&decided);
-            }
             if target.write != "只读" && !prompt.contains(NO_EXTERNAL_ACTIONS) {
                 prompt.push_str("\n\n");
                 prompt.push_str(NO_EXTERNAL_ACTIONS);

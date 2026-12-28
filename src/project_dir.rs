@@ -275,7 +275,7 @@ pub(crate) fn migrate_legacy(project: &Path) -> Result<(), String> {
 
 pub(crate) const KIND_DECIDED: &str = "已定";
 pub(crate) const KIND_REJECTED: &str = "不做";
-const DECIDED_HEADER: &str = "# 已定事项\n\n由 ai-cross 在你同意后写入，可直接编辑。派发时作为约束附给各方。\n\n## 已定\n\n## 不做\n";
+const DECIDED_HEADER: &str = "# 已定事项\n\n由 ai-cross 在你同意后写入，可直接编辑。需要提供给模型时，显式添加为材料或写入任务。\n\n## 已定\n\n## 不做\n";
 const ENTRY_LIMIT: usize = 200;
 
 fn clean_line(value: &str, what: &str) -> Result<String, String> {

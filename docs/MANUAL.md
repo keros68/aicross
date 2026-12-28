@@ -251,7 +251,7 @@ aicross 在项目里只建一个目录 `.aicross/`：
   Markdown 记录，头部 YAML 记着模型真身、用量、耗时、可见性；`STATE.md` 记未
   跑完的那一轮；`裁决.md` 记用户的裁决；`.snapshots/` 是派发前快照。
 - `decided.md`：已定事项，分「已定」「不做」两节。由 skill 在你同意后写入，
-  也可以直接编辑；派发时附给各方，审查者不再反复报你否掉过的事。
+  也可以直接编辑。项目决定保留在本地。执行任务需要的约束可在授权范围内作为材料明确提供。
 
 `.aicross/.gitignore` 只忽略 `runs/`，`decided.md` 照常进版本库。不想把派发记录
 写进项目，用 `aicross config set writeProjectDispatch false` 改写到

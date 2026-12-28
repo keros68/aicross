@@ -3426,18 +3426,41 @@ fn apply_results_records_vendor_and_independence() {
 }
 
 #[test]
-fn decided_items_are_attached_to_every_node_prompt() {
-    let project = temp("decided-prompt");
-    assert_eq!(decided_section(&project), "");
-    crate::project_dir::add_decided(&project, "不做", "不处理 IE", "只用 Chrome", "2026-11-02").unwrap();
-    let section = decided_section(&project);
-    assert!(section.starts_with("## 用户已定事项"));
-    assert!(section.contains("不处理 IE"));
-    let big = "x".repeat(9 * 1024);
-    fs::write(crate::project_dir::decided_path(&project), &big).unwrap();
-    let section = decided_section(&project);
-    assert!(section.contains("超过 8KB"));
-    assert!(section.len() < 9 * 1024);
+fn node_requests_use_only_explicit_project_materials() {
+    let project = temp("explicit-project-materials");
+    crate::project_dir::add_decided(&project, "不做", "private-decision-marker", "只用 Chrome", "2026-11-02").unwrap();
+    let decided_path = crate::project_dir::decided_path(&project).to_string_lossy().into_owned();
+    let mut graph = Graph { root: "m".into(), ..Graph::default() };
+    graph.nodes.insert("m".into(), GraphNode {
+        id: "m".into(),
+        kind: "material".into(),
+        user: Message { text: "explicit-request-marker".into(), ..Message::default() },
+        ..GraphNode::default()
+    });
+    for (visibility, role, write) in [
+        ("盲", "验收", "只读"),
+        ("共享", "执行", "单写者"),
+        ("指定上游", "出方案", "只读"),
+    ] {
+        let mut node = turn("r", &["m"], role, "2026-11-02T00:00:01Z");
+        let target = node.target.as_mut().unwrap();
+        target.visibility = visibility.into();
+        target.write = write.into();
+        target.upstreams = Some(vec!["m".into()]);
+        graph.nodes.insert("r".into(), node);
+        let request = build_request("run-explicit", &project.to_string_lossy(), &EngineSettings::default(), &graph, &["r".into()], &[], "explicit-request-marker");
+        let node = &request.nodes[0];
+        assert!(node.prompt.contains("explicit-request-marker"), "{visibility}");
+        assert!(!node.prompt.contains("private-decision-marker"), "{visibility}");
+        assert!(!node.prompt.contains(&decided_path), "{visibility}");
+        assert!(node.materials.is_empty(), "{visibility}");
+
+        graph.nodes.get_mut("m").unwrap().user.attachments = vec![decided_path.clone()];
+        let request = build_request("run-explicit", &project.to_string_lossy(), &EngineSettings::default(), &graph, &["r".into()], &[], "explicit-request-marker");
+        assert_eq!(request.nodes[0].materials, vec![decided_path.clone()], "{visibility}");
+        graph.nodes.get_mut("m").unwrap().user.attachments.clear();
+    }
+    fs::remove_dir_all(project).unwrap();
 }
 
 #[test]

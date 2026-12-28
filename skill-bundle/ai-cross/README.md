@@ -27,7 +27,7 @@
 
 ## 环境要求
 
-- 宿主：能跑 shell、能加载 `SKILL.md` 的 agent。内部 subagent 分层（scout/worker/heavy/advisor）仅 Claude Code 支持，其他宿主只走外部通道。
+- 宿主须能运行 shell 和加载 `SKILL.md`。内部分工依宿主实际提供的代理及权限执行。
 - 交叉验证需要至少两家厂商的模型。只有一家时仍可分层派发，同厂商复查记为"复核"。
 - 凭据：各 CLI 的 OAuth 登录、用户级环境变量中的 API key，或已配置的 [cc-switch](https://github.com/farion1231/cc-switch)。只用 Claude Code 内部 subagent 时无需额外凭据。
 
@@ -37,7 +37,7 @@
 
 **默认人选**：未指定时由脚本选择。审查者避开被审产出的厂商，订阅内模型优先于按次计费；宿主底层模型不确定时，改由两家外部厂商互审。用户说"以后审查都先用某家"即修改默认值。
 
-**路由与分层**：按 `references/rules.md` 的路由表，由任务类型决定档位和推理强度；哪个模型算低、中、高档由用户在 manifest 中标注。每次派发前先输出一行路由决策（派给谁、档位、thinking、发什么材料）。需要精确数值时要求模型写代码执行，再由编排者独立核验。
+**分工与验证**：按任务选择模型和推理强度。外派前说明接收方、材料及必要警示。关键数值由编排者独立核验。
 
 **盲审**：`references/dispatch.py review` 一条命令完成跨厂商盲审：每家在空目录中运行，只收到固定模板和原始材料，结果存档并核对应答模型。不带 `--go` 只列出发送计划，加 `--go` 才发送。`dispatch.py run` 把任务派给默认执行者，被派方只返回文字；加 `--read-dir <项目目录>` 可只读访问该目录。
 
@@ -45,7 +45,7 @@
 
 **通道**：命令模板见 `references/channels.md`，包括 `codex exec`、Kimi Code CLI、`claude -p` 接 Anthropic 兼容端点（GLM / Kimi coding plan）、`cc_switch.py exec`、裸 API 与 aichat。gemini、qoder、codebuddy 的独立 CLI 已下线（2026-07 核实），不再作为派发通道；Qoder 仍可作宿主。模型 ID 在派发前从本地读取，不写死。
 
-**存档**：项目里只有一个目录 `.aicross/`。每次外部派发存为 `.aicross/runs/<派发>/<日期时间>-<通道>-<模型>-<角色>.md`，含任务全文、模型和原始输出，`runs/` 不随代码提交；多轮闭环进度写入 `.aicross/runs/STATE.md`，中断后可续。用户定过的事与不做的事记在 `.aicross/decided.md`（随代码提交），派发时附给各方，同一件事不再反复报。
+**存档**：项目里只有一个目录 `.aicross/`。每次外部派发存为 `.aicross/runs/<派发>/<日期时间>-<通道>-<模型>-<角色>.md`，含任务全文、模型和原始输出，`runs/` 不随代码提交；多轮闭环进度写入 `.aicross/runs/STATE.md`，中断后可续。用户定过的事与不做的事记在 `.aicross/decided.md`（随代码提交），供本地查阅。需要向执行者说明的约束须明确指定，盲审不附项目决定。
 
 **防错**：第三方 Anthropic 兼容端点可能把不认识的模型名静默换成默认模型，`references/verify_model.py` 核对响应中的 `model` 字段。同一通道连续失败 2 次切换备选；外派时设 `AI_CROSS_PEER=1`，被派方不再向下派发。
 

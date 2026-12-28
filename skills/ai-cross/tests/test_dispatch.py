@@ -130,6 +130,8 @@ class TestReview(DBase):
         self.assertEqual(cmd[cmd.index("--thinking") + 1], "high")
         self.assertIn("发现两处问题", out)
         self.assertIn("本次派发小结", out)
+        self.assertNotIn("照这个格式", out)
+        self.assertNotIn("要你拍板", out)
         trace = self.traces()[0].read_text(encoding="utf-8")
         for needle in ('schema: "aicross-dispatch/2"', 'visibility: "盲"', 'isolation: "完整"', 'status: "ok"',
                        "tokens_in: 508", "## 任务全文", "def average", "## 原始输出", "发现两处问题"):
@@ -704,6 +706,27 @@ class TestRun(DBase):
         with self.fake(outputs or {}):
             return self.call(dispatch.cmd_run, **args)
 
+    def test_task_and_plan_only_send_explicit_materials(self):
+        (self.project / ".aicross").mkdir()
+        decided = self.project / ".aicross" / "decided.md"
+        content = "# 已定事项\n\n- 使用独有项目约束 EXPLICIT-ONLY\n"
+        decided.write_text(content, encoding="utf-8")
+        for kind in ("task", "plan"):
+            for explicit in (False, True):
+                with self.subTest(kind=kind, explicit=explicit):
+                    files = [str(decided)] if explicit else None
+                    code, preview, err = self.run_task(kind=kind, entry="pi-zai-coding-cn.zhipu", file=files)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(".aicross/decided.md" in preview, explicit)
+                    self.calls.clear()
+                    code, _, err = self.run_task(
+                        {"--provider": (0, pi_out(model="glm-5.3" if kind == "plan" else "glm-5.3-flash"), "")},
+                        kind=kind, entry="pi-zai-coding-cn.zhipu", file=files, go=True)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual("EXPLICIT-ONLY" in self.calls[0][2], explicit)
+                    self.assertEqual(decided.read_text(encoding="utf-8"), content)
+                    self.calls.clear()
+
     def test_named_model_is_sent_and_manifest_is_unchanged(self):
         before = inventory.manifest_path().read_bytes()
         with mock.patch.object(Path, "home", return_value=self.home):
@@ -761,6 +784,8 @@ class TestRun(DBase):
         self.assertIn("这一轮只出方案", stdin)
         self.assertIn("## 要用户拍板", stdin)
         self.assertIn("- 对照：", out)
+        self.assertNotIn("照这个格式", out)
+        self.assertNotIn("<它的方案", out)
         self.assertIn("- 出方案：", out)
 
     def test_named_executor_and_claude_not_restricted(self):
@@ -844,23 +869,34 @@ class TestSmoke(DBase):
 
 
 class TestProjectFolder(DBase):
-    def test_decided_items_are_attached_to_review_prompt(self):
+    def test_review_only_sends_explicit_materials(self):
         (self.project / ".aicross").mkdir()
-        (self.project / ".aicross" / "decided.md").write_text(
-            "# 已定事项\n\n## 不做\n\n- 2026-11-02 不处理 IE（只用 Chrome）\n", encoding="utf-8")
-        self.review({"--provider": (0, pi_out(), "")}, go=True)
-        trace = self.traces()[0].read_text(encoding="utf-8")
-        self.assertIn("## 用户已定事项", trace)
-        self.assertIn("不处理 IE", trace)
+        decided = self.project / ".aicross" / "decided.md"
+        content = "# 已定事项\n\n- 2026-11-02 不处理 IE（只用 Chrome）\n"
+        decided.write_text(content, encoding="utf-8")
+        code, _, err = self.review({"--provider": (0, pi_out(), "")}, go=True)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("不处理 IE", self.calls[0][2])
+        self.assertNotIn("不处理 IE", self.traces()[0].read_text(encoding="utf-8"))
+        self.assertEqual(decided.read_text(encoding="utf-8"), content)
 
-    def test_decided_items_are_redacted_before_sending(self):
+    def test_explicit_decided_file_is_listed_and_redacted(self):
         (self.project / ".aicross").mkdir()
-        (self.project / ".aicross" / "decided.md").write_text(
-            '# 已定事项\n\n## 不做\n\n- 不轮换 password = "hunter2hunter2"\n', encoding="utf-8")
-        self.review({"--provider": (0, pi_out(), "")}, go=True)
-        trace = self.traces()[0].read_text(encoding="utf-8")
-        self.assertIn("## 用户已定事项", trace)
-        self.assertNotIn("hunter2hunter2", trace)
+        decided = self.project / ".aicross" / "decided.md"
+        decided.write_text(
+            '# 已定事项\n\n- 不轮换 password = "hunter2hunter2"\n', encoding="utf-8")
+        files = [str(self.material), str(decided)]
+        code, preview, err = self.review(file=files)
+        self.assertEqual(code, 0, err)
+        self.assertIn(".aicross/decided.md", preview)
+        self.assertEqual(self.calls, [])
+        code, _, err = self.review({"--provider": (0, pi_out(), "")}, file=files, go=True)
+        self.assertEqual(code, 0, err)
+        prompt = self.calls[0][2]
+        self.assertIn("===== 文件：.aicross/decided.md =====", prompt)
+        self.assertIn("不轮换 password", prompt)
+        self.assertNotIn("hunter2hunter2", prompt)
+        self.assertNotIn("hunter2hunter2", self.traces()[0].read_text(encoding="utf-8"))
 
     def test_reviewer_count_below_one_is_refused(self):
         with self.assertRaises(SystemExit):

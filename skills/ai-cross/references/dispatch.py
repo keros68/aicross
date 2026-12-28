@@ -151,29 +151,12 @@ def read_materials(files, text_file=None, base=None):
     return "\n\n".join(parts), names
 
 
-DECIDED_LIMIT = 8 * 1024  # 附给各方的已定事项上限（字节），与 aicross 引擎一致
-
-
-def decided_section(project):
-    """项目 .aicross/decided.md（用户定过的事与不做的事）作为约束的一节；没有就空串。"""
-    path = Path(project) / ".aicross" / "decided.md" if project else None
-    if not path or not path.is_file():
-        return ""
-    text = path.read_text(encoding="utf-8", errors="replace").strip()
-    if not text:
-        return ""
-    raw = text.encode("utf-8")
-    if len(raw) > DECIDED_LIMIT:
-        text = raw[:DECIDED_LIMIT].decode("utf-8", errors="ignore") + "\n（已定事项超过 8KB，后面的部分没有附上）"
-    return f"\n\n## 用户已定事项（来自 .aicross/decided.md，作为约束）\n\n{text}\n"
-
-
 def build_prompt(kind, files, text_file, base=None):
-    """冻结模板 + 原始材料原文 + 已定事项。返回 (prompt, 材料名列表, 脱敏命中)。"""
+    """冻结模板 + 显式提供的原始材料。返回 (prompt, 材料名列表, 脱敏命中)。"""
     material, names = read_materials(files, text_file, base)
     if not material.strip():
         inventory.fail("没有材料：用 --file 或 --text-file 给出要审的原始材料。")
-    body, hits = redact(f"{material}\n{decided_section(base)}")  # 已定事项也是外发内容，一并脱敏
+    body, hits = redact(material)
     return f"{TEMPLATES[ENGINE_KINDS.get(kind, kind)]}{TWO_CLASS}{NUMERICAL_REVIEW}{HONEST}{NO_TOOLS}\n\n{body}", names, hits
 
 
@@ -1377,10 +1360,7 @@ def print_review(picked, results, alerts, full=False):
         print(f"各路都没有结果，已记下，下次选人时排到后面。记录 {folder}。把上面的原因告诉用户；"
               "原命令再跑一次会改选排在前面的其他条目，也可以用 --entry 点名。")
         return
-    print("本次派发小结（照这个格式给用户；尖括号处由你核实后填，没有内容的行删掉）：\n")
-    print("- 要你拍板（各路「会出错」里你核实过的，至多 5 件；没有就写「无」）：")
-    print("  1. <问题> ｜ 哪几路提到 ｜ 我的建议：改／不改，理由 <…>")
-    print("- 未验证：<你没能独立核验的项>")
+    print("本次派发小结")
     print("- 审查：" + "、".join(brief(p, r, r["independence"]) for p, r in zip(picked, results))
           + (f" ｜ 另有 {hidden} 路的建议没有展开" if hidden else "") + f" ｜ 记录 {folder}")
     if len(good) < len(results):
@@ -1399,10 +1379,9 @@ def cmd_run(args):
         inventory.fail(f"任务文本是空的：{args.task_file}")
     label_base = args.project or args.read_dir or os.getcwd()
     context, materials = read_materials(args.file, base=label_base)
-    decided = decided_section(args.project or args.read_dir or os.getcwd())
     plan = getattr(args, "kind", "task") == "plan"
     prompt, hits = redact(task.strip() + (f"\n\n{context}" if context else "") + (f"\n\n{PLAN_FORMAT}" if plan else "")
-                          + f"\n\n{HONEST}\n" + decided)
+                          + f"\n\n{HONEST}\n")
     redacted = sum(hits.values())
 
     default = data["roles"].get("executor")
@@ -1510,12 +1489,9 @@ def cmd_run(args):
         print(answer[:ANSWER_CAP])
         if len(answer) > ANSWER_CAP:
             print("……（已截断，其余在全文里）")
-    print("\n本次派发小结（照这个格式给用户；尖括号处由你核验后填，没有内容的行删掉）：\n")
+    print("\n本次派发小结")
     if plan:
-        print("- 对照：<它的方案与你自己那份的不同处，各自的理由；它的依据你核对过哪些>")
-    else:
-        print("- 结论：<产出是否满足任务；你做了哪些核验>")
-    print("- 未验证：<你没能独立核验的项>")
+        print("- 对照：核实方案依据，说明影响选择的差异。")
     print(f"- {'出方案' if plan else '执行'}：{brief(pick, out, '已交回')} ｜ 记录 {out['trace']}")
     for note in notes:
         print("注意：" + note)
