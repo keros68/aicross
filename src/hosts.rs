@@ -44,7 +44,7 @@ pub(crate) const EXTRA_HOSTS: &[ExtraHost] = &[
         vendor: Some(("Google", "Gemini CLI 只用 Google 的模型")) },
     ExtraHost { id: "agy", name: "Antigravity", commands: &["agy", "antigravity"],
         markers: &[".gemini/antigravity", ".gemini/antigravity-cli"],
-        skills_dir: ".gemini/antigravity/skills", invoke: "用 ai-cross", vendor: None },
+        skills_dir: ".gemini/config/skills", invoke: "/ai-cross", vendor: None },
     ExtraHost { id: "hermes", name: "Hermes Agent", commands: &["hermes"], markers: &[".hermes"],
         skills_dir: ".hermes/skills", invoke: "/ai-cross", vendor: None },
     // ZCode 读 ~/.agents/skills，不读 ~/.zcode/skills（skillmanager 08-16 本机实测）。
@@ -221,6 +221,8 @@ pub(crate) fn detected_host_ids(store: &ResourceStore) -> Vec<String> {
                 store.agents.iter().any(|agent| agent.id == *id && agent.detected)
             } else {
                 store.extra_hosts.iter().any(|host| host == id)
+                    || (*id == "agy"
+                        && store.agents.iter().any(|agent| agent.id == "agy" && agent.detected))
             }
         })
         .map(str::to_string)
@@ -296,6 +298,7 @@ pub(crate) fn infer_vendor(
         "codex" => infer_codex(home),
         "kimi" => infer_kimi(home),
         "pi" => infer_pi(home, store),
+        "agy" => infer_agy(home, store),
         other => match extra_host(other).and_then(|host| host.vendor) {
             Some((vendor, basis)) => (vendor.to_string(), VENDOR_SOURCE_INFERRED.to_string(), basis.to_string()),
             None => (
@@ -408,6 +411,128 @@ fn infer_pi(home: &Path, store: &ResourceStore) -> (String, String, String) {
             format!("{basis} 不在资源库"),
         ),
     }
+}
+
+/// agy：保守读取 `~/.gemini/antigravity-cli/settings.json` 的 `model`。
+/// 未设定、Orchestrator（规划与子代理可混用多厂商模型）或 `customModelsConfig`
+/// 里的自定义模型一律返回「未知」，不冒充单一厂商独立盲审；仅显式内置单一厂商
+/// 模型返回 Google 或 Anthropic（模式页 `vendorOverride` 仍可覆盖）。
+fn infer_agy(home: &Path, store: &ResourceStore) -> (String, String, String) {
+    let settings_path = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("settings.json");
+    let parsed: Option<serde_json::Value> = std::fs::read_to_string(&settings_path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok());
+    let model = parsed
+        .as_ref()
+        .and_then(|v| v.get("model"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if model.is_empty() {
+        return (
+            "未知".to_string(),
+            VENDOR_SOURCE_UNKNOWN.to_string(),
+            "agy 未设默认模型".to_string(),
+        );
+    }
+    let lowered = model.to_ascii_lowercase();
+    if lowered.contains("orchestrator") {
+        return (
+            "未知".to_string(),
+            VENDOR_SOURCE_UNKNOWN.to_string(),
+            format!("agy 默认模型 {model} · 可混用多厂商模型"),
+        );
+    }
+    if parsed
+        .as_ref()
+        .is_some_and(|root| agy_model_is_custom(root, model))
+    {
+        return (
+            "未知".to_string(),
+            VENDOR_SOURCE_UNKNOWN.to_string(),
+            format!("agy 自定义模型 {model} · 请在模式页设定"),
+        );
+    }
+    let basis = format!("agy 默认模型 {model}");
+    let base = strip_agy_effort_suffix(&lowered);
+    if let Some(agent) = store.agents.iter().find(|agent| agent.id == "agy") {
+        if let Some(found) = agent.models.iter().find(|m| {
+            m.id.eq_ignore_ascii_case(model)
+                || m.id.eq_ignore_ascii_case(base)
+                || (!m.resolved_id.is_empty() && m.resolved_id.eq_ignore_ascii_case(model))
+        }) {
+            if !resources::is_missing_from_detection(found) && is_known_vendor(&found.vendor) {
+                return (
+                    normalize_vendor(&found.vendor),
+                    VENDOR_SOURCE_INFERRED.to_string(),
+                    basis,
+                );
+            }
+        }
+    }
+    if lowered.contains("gemini")
+        || matches!(base, "neon" | "carbon" | "helium" | "hydrogen" | "argon")
+    {
+        return (
+            "Google".to_string(),
+            VENDOR_SOURCE_INFERRED.to_string(),
+            basis,
+        );
+    }
+    if lowered.contains("claude") || matches!(base, "opus" | "sonnet" | "haiku") {
+        return (
+            "Anthropic".to_string(),
+            VENDOR_SOURCE_INFERRED.to_string(),
+            basis,
+        );
+    }
+    (
+        "未知".to_string(),
+        VENDOR_SOURCE_UNKNOWN.to_string(),
+        format!("{basis} · 厂商未识别"),
+    )
+}
+
+fn strip_agy_effort_suffix(lowered: &str) -> &str {
+    for suffix in ["-xhigh", "-high", "-medium", "-low", "-max"] {
+        if let Some(base) = lowered.strip_suffix(suffix) {
+            if !base.is_empty() {
+                return base;
+            }
+        }
+    }
+    lowered
+}
+
+/// 仅核对 `customModelsConfig` 里的模型名或 id 是否命中，不读取密钥字段。
+fn agy_model_is_custom(root: &serde_json::Value, model: &str) -> bool {
+    let Some(custom) = root.get("customModelsConfig") else {
+        return false;
+    };
+    match custom {
+        serde_json::Value::Object(map) => {
+            map.keys().any(|k| k.eq_ignore_ascii_case(model))
+                || map.values().any(|entry| agy_custom_entry_matches(entry, model))
+        }
+        serde_json::Value::Array(items) => {
+            items.iter().any(|entry| agy_custom_entry_matches(entry, model))
+        }
+        _ => false,
+    }
+}
+
+fn agy_custom_entry_matches(entry: &serde_json::Value, model: &str) -> bool {
+    ["id", "model", "name", "alias", "displayName"]
+        .into_iter()
+        .any(|key| {
+            entry
+                .get(key)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case(model))
+        })
 }
 
 /// 端点匹配的公共收尾：解析出 URL 的主机名，按规则表（小写比对）给厂商
@@ -943,6 +1068,47 @@ mod tests {
         assert_eq!(hosts[1].name, "Gemini CLI");
         assert_eq!(hosts[1].vendor, "Google");
         assert_eq!(hosts[2].vendor, VENDOR_SOURCE_UNKNOWN);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn agy_vendor_inference_is_conservative_for_empty_orchestrator_and_custom_models() {
+        let home = crate::paths::test_temp_dir().join(format!("agy-vendor-{}", uuid::Uuid::new_v4()));
+        let settings_dir = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&settings_dir).unwrap();
+        let settings = settings_dir.join("settings.json");
+
+        // ResourceStore 里只有 agents["agy"].detected = true（无 extraHosts）也计入已探测宿主。
+        let mut store = store_with(&["claude"]);
+        store.agents.push(crate::resources::ResourceAgent {
+            id: "agy".into(),
+            name: "Antigravity CLI".into(),
+            detected: true,
+            ..Default::default()
+        });
+        assert_eq!(detected_host_ids(&store), vec!["claude", "agy"]);
+
+        // 未设默认模型 -> 未知。
+        assert_eq!(infer_vendor("agy", &home, &store, None).0, "未知");
+
+        // Orchestrator 可混用多厂商 -> 未知。
+        std::fs::write(&settings, r#"{"model":"Orchestrator (Neon)"}"#).unwrap();
+        assert_eq!(infer_vendor("agy", &home, &store, None).0, "未知");
+
+        // customModelsConfig 里的自定义模型即使名字带 claude 也返回未知。
+        std::fs::write(
+            &settings,
+            r#"{"model":"my-claude-proxy","customModelsConfig":[{"id":"my-claude-proxy","name":"Claude Proxy"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(infer_vendor("agy", &home, &store, None).0, "未知");
+
+        // 显式内置单一厂商模型 -> Google / Anthropic。
+        std::fs::write(&settings, r#"{"model":"gemini-4-neon-high"}"#).unwrap();
+        assert_eq!(infer_vendor("agy", &home, &store, None).0, "Google");
+        std::fs::write(&settings, r#"{"model":"claude-opus-4-6"}"#).unwrap();
+        assert_eq!(infer_vendor("agy", &home, &store, None).0, "Anthropic");
+
         let _ = std::fs::remove_dir_all(home);
     }
 }

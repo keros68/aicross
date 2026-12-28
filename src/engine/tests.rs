@@ -3426,8 +3426,9 @@ fn apply_results_records_vendor_and_independence() {
 }
 
 #[test]
-fn node_requests_use_only_explicit_project_materials() {
+fn node_requests_scope_decided_items_by_visibility_and_policy() {
     let project = temp("explicit-project-materials");
+    assert_eq!(decided_section(&project), "");
     crate::project_dir::add_decided(&project, "不做", "private-decision-marker", "只用 Chrome", "2026-11-02").unwrap();
     let decided_path = crate::project_dir::decided_path(&project).to_string_lossy().into_owned();
     let mut graph = Graph { root: "m".into(), ..Graph::default() };
@@ -3437,8 +3438,26 @@ fn node_requests_use_only_explicit_project_materials() {
         user: Message { text: "explicit-request-marker".into(), ..Message::default() },
         ..GraphNode::default()
     });
+
+    // 1) 无上游执行产物的独立盲审（盲审模式第 1 阶段的验收/验证）：默认不附 decided.md；--with-decided 才附
+    for role in ["验收", "验证"] {
+        let mut node = turn("r", &["m"], role, "2026-11-02T00:00:01Z");
+        let target = node.target.as_mut().unwrap();
+        target.visibility = "盲".into();
+        target.write = "只读".into();
+        graph.nodes.insert("r".into(), node);
+
+        let default_req = build_request("run-blind", &project.to_string_lossy(), &EngineSettings::default(), &graph, &["r".into()], &[], "explicit-request-marker");
+        assert!(!default_req.nodes[0].prompt.contains("private-decision-marker"), "{role} default blind");
+        assert!(default_req.nodes[0].materials.is_empty());
+
+        let with_settings = EngineSettings { decided_mode: "all".into(), ..EngineSettings::default() };
+        let with_req = build_request("run-blind-with", &project.to_string_lossy(), &with_settings, &graph, &["r".into()], &[], "explicit-request-marker");
+        assert!(with_req.nodes[0].prompt.contains("private-decision-marker"), "{role} --with-decided");
+    }
+
+    // 2) 非盲执行/出方案位置：默认附 decided.md；--no-decided 不附；显式作为附件传入时不重复内联
     for (visibility, role, write) in [
-        ("盲", "验收", "只读"),
         ("共享", "执行", "单写者"),
         ("指定上游", "出方案", "只读"),
     ] {
@@ -3448,18 +3467,42 @@ fn node_requests_use_only_explicit_project_materials() {
         target.write = write.into();
         target.upstreams = Some(vec!["m".into()]);
         graph.nodes.insert("r".into(), node);
-        let request = build_request("run-explicit", &project.to_string_lossy(), &EngineSettings::default(), &graph, &["r".into()], &[], "explicit-request-marker");
-        let node = &request.nodes[0];
-        assert!(node.prompt.contains("explicit-request-marker"), "{visibility}");
-        assert!(!node.prompt.contains("private-decision-marker"), "{visibility}");
-        assert!(!node.prompt.contains(&decided_path), "{visibility}");
-        assert!(node.materials.is_empty(), "{visibility}");
+
+        let default_req = build_request("run-exec", &project.to_string_lossy(), &EngineSettings::default(), &graph, &["r".into()], &[], "explicit-request-marker");
+        assert!(default_req.nodes[0].prompt.contains("private-decision-marker"), "{visibility} default");
+
+        let off_settings = EngineSettings { decided_mode: "none".into(), ..EngineSettings::default() };
+        let off_req = build_request("run-exec-off", &project.to_string_lossy(), &off_settings, &graph, &["r".into()], &[], "explicit-request-marker");
+        assert!(!off_req.nodes[0].prompt.contains("private-decision-marker"), "{visibility} --no-decided");
 
         graph.nodes.get_mut("m").unwrap().user.attachments = vec![decided_path.clone()];
-        let request = build_request("run-explicit", &project.to_string_lossy(), &EngineSettings::default(), &graph, &["r".into()], &[], "explicit-request-marker");
-        assert_eq!(request.nodes[0].materials, vec![decided_path.clone()], "{visibility}");
+        let attached_req = build_request("run-attached", &project.to_string_lossy(), &EngineSettings::default(), &graph, &["r".into()], &[], "explicit-request-marker");
+        assert_eq!(attached_req.nodes[0].materials, vec![decided_path.clone()]);
+        assert!(!attached_req.nodes[0].prompt.contains("## 用户已定事项"), "已在附件中时不重复拼进 prompt");
         graph.nodes.get_mut("m").unwrap().user.attachments.clear();
     }
+
+    // 3) 经济模式第 3 阶段：有上游执行产物时，「验收」默认附上受约束核对，独立盲「验证」默认仍不附
+    let mut exec_done = turn("exec", &["m"], "执行", "2026-11-02T00:00:01Z");
+    exec_done.reply = Some(Reply { status: "done".into(), text: "已修改".into(), ..Reply::default() });
+    graph.nodes.insert("exec".into(), exec_done);
+    let mut accept = turn("acc", &["exec"], "验收", "2026-11-02T00:00:02Z");
+    accept.target.as_mut().unwrap().visibility = "盲".into();
+    graph.nodes.insert("acc".into(), accept);
+    let mut verify = turn("ver", &["exec"], "验证", "2026-11-02T00:00:02Z");
+    verify.target.as_mut().unwrap().visibility = "盲".into();
+    graph.nodes.insert("ver".into(), verify);
+
+    let stage3 = build_request("run-s3", &project.to_string_lossy(), &EngineSettings::default(), &graph, &["acc".into(), "ver".into()], &[], "explicit-request-marker");
+    assert!(stage3.nodes[0].prompt.contains("private-decision-marker"), "有上游执行产物的验收位默认附已定事项");
+    assert!(!stage3.nodes[1].prompt.contains("private-decision-marker"), "独立盲验证位默认不附已定事项");
+
+    // 4) 超过 8KB 截断保护
+    fs::write(crate::project_dir::decided_path(&project), "x".repeat(9 * 1024)).unwrap();
+    let truncated = decided_section(&project);
+    assert!(truncated.contains("超过 8KB"));
+    assert!(truncated.len() < 9 * 1024);
+
     fs::remove_dir_all(project).unwrap();
 }
 

@@ -172,10 +172,9 @@ agent 装在 PATH 以外的目录时探测不到，本机模型页写明「没�
 
 ### 主 agent
 
-Claude Code、Codex、Kimi Code、pi agent 之外，OpenCode、Gemini CLI、Antigravity、
+Claude Code、Codex、Kimi Code、pi agent 与 Antigravity 支持全局与项目级 skill 安装及自定义斜杠命令（Antigravity 全局写在 `~/.gemini/config/skills`，项目级写在 `<项目>/.agents/skills`，调用写法 `/ai-cross`，斜杠命令写在 `~/.gemini/config/skills/<命令名>/SKILL.md`；厂商按 `~/.gemini/antigravity-cli/settings.json` 里的单一厂商内置模型保守推断，未设定、Orchestrator 或自定义模型按「未知」处理，可在模式页设定）。此外，OpenCode、Gemini CLI、
 Hermes Agent、ZCode、CodeBuddy、WorkBuddy、Qoder、Qoder CN 也可当主 agent：「探测」时
-按配置目录或命令是否存在发现，记在资源库的 `extraHosts`。它们只是说话的地方，派发
-仍由本机模型页里的 agent 承担；skill 只装全局，没有短命令，示例输入用「用 ai-cross …」
+按配置目录或命令是否存在发现，记在资源库的 `extraHosts`。它们只装全局 skill，没有短命令，示例输入用「用 ai-cross …」
 （Hermes、Qoder 用 `/ai-cross`）。除 Gemini CLI（Google）外，这些软件能换用不同厂商的
 模型，厂商在模式页设定后推荐才能避开同厂商。
 
@@ -183,7 +182,7 @@ Hermes Agent、ZCode、CodeBuddy、WorkBuddy、Qoder、Qoder CN 也可当主 age
 |---|---|
 | OpenCode | `~/.config/opencode/skills` |
 | Gemini CLI | `~/.gemini/skills` |
-| Antigravity | `~/.gemini/antigravity/skills` |
+| Antigravity | 全局 `~/.gemini/config/skills`（兼容扫描 `~/.agents/skills` 与旧版 `~/.gemini/antigravity/skills`）；项目 `.agents/skills` |
 | Hermes Agent | `~/.hermes/skills` |
 | ZCode | `~/.agents/skills` |
 | CodeBuddy | `~/.codebuddy/skills` |
@@ -251,7 +250,8 @@ aicross 在项目里只建一个目录 `.aicross/`：
   Markdown 记录，头部 YAML 记着模型真身、用量、耗时、可见性；`STATE.md` 记未
   跑完的那一轮；`裁决.md` 记用户的裁决；`.snapshots/` 是派发前快照。
 - `decided.md`：已定事项，分「已定」「不做」两节。由 skill 在你同意后写入，
-  也可以直接编辑。项目决定保留在本地。执行任务需要的约束可在授权范围内作为材料明确提供。
+  也可以直接编辑。独立盲审（盲审模式、评审模式与独立验证位置）默认不附已定事项；
+  出方案、执行位置与核对上游执行产物的验收位置默认附上（上限 8 KB，派发响应的说明会写明字节数，可用 `--no-decided` 跳过，或用 `--with-decided` 显式附上）。
 
 `.aicross/.gitignore` 只忽略 `runs/`，`decided.md` 照常进版本库。不想把派发记录
 写进项目，用 `aicross config set writeProjectDispatch false` 改写到

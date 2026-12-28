@@ -194,7 +194,6 @@ pub(crate) fn is_acp_registry(id: &str) -> bool {
 
 pub(crate) const UNTESTED_BLIND_ONLY: &str = "未实测通道只接盲（只读、看不到项目）位置";
 pub(crate) const AGY_BLIND_ONLY_REASON: &str = "Antigravity 无头模式下工具全被拒，只能做纯文本盲审";
-pub(crate) const AGY_NO_WORKTREE_REASON: &str = "Antigravity 无头模式不能执行命令，不支持 worktree 位置";
 
 pub(crate) const SUPPORTED_AGENTS: &[SupportedAgent] = &[
     SupportedAgent {
@@ -395,9 +394,9 @@ pub(crate) fn is_text_only(id: &str) -> bool {
     is_text_only_for(id, None)
 }
 
-/// 位置硬规则（TASK-61 / TASK-74）：
+/// 位置硬规则（TASK-61 / TASK-74 / TASK-105）：
 /// - `< 1.5.0` 的 agy 与未实测四家：只接盲位置；
-/// - `>= 1.5.0` 的 agy：支持盲 / 只读 / 单写者位置，不支持需要跑命令的 `worktree` 位置。
+/// - `>= 1.5.0` 的 agy：支持盲 / 只读 / 单写者 / worktree 位置（仅文件修改，不跑命令，验证由引擎跑）。
 pub(crate) fn seat_violation_for(
     agent: &str,
     visibility: &str,
@@ -414,10 +413,10 @@ pub(crate) fn seat_violation_for(
         if !agy_at_least_1_5(agy_version) {
             return (visibility != "盲").then_some(AGY_BLIND_ONLY_REASON);
         }
-        return if visibility == "盲" || matches!(write, "" | "只读" | "单写者") {
+        return if visibility == "盲" || matches!(write, "" | "只读" | "单写者" | "worktree") {
             None
         } else {
-            Some(AGY_NO_WORKTREE_REASON)
+            Some(AGY_BLIND_ONLY_REASON)
         };
     }
     (visibility != "盲").then_some(entry.blind_only).flatten()
@@ -732,10 +731,8 @@ mod tests {
         assert!(seat_violation_for("agy", "共享", "只读", Some("1.3.1")).is_some());
         assert!(seat_violation_for("agy", "共享", "只读", Some("1.5.6")).is_none());
         assert!(seat_violation_for("agy", "共享", "单写者", Some("1.5.6")).is_none());
-        assert_eq!(
-            seat_violation_for("agy", "共享", "worktree", Some("1.5.6")),
-            Some(AGY_NO_WORKTREE_REASON)
-        );
+        assert!(seat_violation_for("agy", "共享", "worktree", Some("1.5.6")).is_none());
+        assert!(seat_violation_for("agy", "共享", "worktree", Some("1.3.1")).is_some());
         assert!(position_violation_for("agy", "验收", "盲", "只读", Some("1.3.1")).is_some());
         assert!(position_violation_for("agy", "验收", "盲", "只读", Some("1.5.6")).is_none());
     }

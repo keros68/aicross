@@ -229,12 +229,18 @@ fn read_paths(host: &str, home: &Path, project: Option<&Path>) -> Vec<(String, P
                 }
             }
         }
+        "agy" => {
+            push(&mut paths, "global", home.join(".gemini").join("config").join("skills").join("ai-cross"));
+            push(&mut paths, "global", home.join(".agents").join("skills").join("ai-cross"));
+            // 旧版 Antigravity Desktop 的位置，只扫描识别，不写入。
+            push(&mut paths, "global", home.join(".gemini").join("antigravity").join("skills").join("ai-cross"));
+            if let Some(dir) = project {
+                push(&mut paths, "project", dir.join(".agents").join("skills").join("ai-cross"));
+                push(&mut paths, "project", dir.join(".agent").join("skills").join("ai-cross"));
+            }
+        }
         other if crate::hosts::extra_host(other).is_some() => {
             push(&mut paths, "global", extra_skill_path(other, home));
-            if other == "agy" {
-                push(&mut paths, "global", home.join(".gemini").join("config").join("skills").join("ai-cross"));
-                push(&mut paths, "global", home.join(".agents").join("skills").join("ai-cross"));
-            }
         }
         _ => {
             push(&mut paths, "global", home.join(".pi").join("agent").join("skills").join("ai-cross"));
@@ -259,10 +265,17 @@ fn kimi_extra_skill_dirs(home: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// 我们安装时写入的位置：claude 写 `.claude/skills/ai-cross`；codex、
-/// kimi、pi 写 `.agents/skills/ai-cross`（全局在家目录下，项目在项目
-/// 目录下）。拼路径逐段 join，Windows 上输出不混用正反斜杠（走查 #11）。
+/// 我们安装时写入的位置：claude 写 `.claude/skills/ai-cross`；agy 全局写
+/// `.gemini/config/skills/ai-cross`、项目写 `.agents/skills/ai-cross`；
+/// codex、kimi、pi 写 `.agents/skills/ai-cross`。拼路径逐段 join，
+/// Windows 上输出不混用正反斜杠（走查 #11）。
 fn install_path(host: &str, home: &Path, project: Option<&Path>) -> PathBuf {
+    if host == "agy" {
+        return match project {
+            Some(dir) => dir.join(".agents").join("skills").join("ai-cross"),
+            None => extra_skill_path("agy", home),
+        };
+    }
     if crate::hosts::extra_host(host).is_some() {
         return extra_skill_path(host, home);
     }
@@ -743,7 +756,17 @@ pub(crate) fn install_at(
         write_bundle(&real_target, &staging).map(|()| notes)
     });
     drop(lock);
-    let notes = outcome.map_err(|message| (1, message))?;
+    let mut notes = outcome.map_err(|message| (message, ()).0).map_err(|message| (1, message))?;
+    // agy 2.1.8 及以前全局写在 ~/.gemini/antigravity/skills/ai-cross；新装到位后，
+    // 若旧位置是我们自己装的（带标记且非链接），顺带清掉，避免留下无法从界面卸载的重复项。
+    if host == "agy" && project.is_none() {
+        let legacy = home.join(".gemini").join("antigravity").join("skills").join("ai-cross");
+        if inspect_location(&legacy, "", true).kind == KIND_OURS {
+            if std::fs::remove_dir_all(&legacy).is_ok() {
+                notes.push(format!("已清理旧版安装位置：{}", legacy.display()));
+            }
+        }
+    }
     Ok(write_result(host, home, project.as_deref(), notes))
 }
 
@@ -852,7 +875,7 @@ fn validate_target(
     }
     match scope {
         "global" => Ok(None),
-        "project" if crate::hosts::extra_host(host).is_some() => {
+        "project" if host != "agy" && crate::hosts::extra_host(host).is_some() => {
             Err((2, format!("{host} 只支持全局安装")))
         }
         "project" => {
@@ -1894,8 +1917,8 @@ mod tests {
     }
 
     #[test]
-    fn agy_recognizes_external_skill_locations_as_read_only() {
-        for directory in [".gemini/config/skills/ai-cross", ".agents/skills/ai-cross"] {
+    fn agy_installs_to_gemini_config_and_project_agents_skills() {
+        for directory in [".agents/skills/ai-cross", ".gemini/antigravity/skills/ai-cross"] {
             let home = temp_home("agy-read-only");
             let external = home.join(directory);
             write_fake_skill(&external, "1.0.0");
@@ -1904,11 +1927,32 @@ mod tests {
             assert!(status.locations.iter().any(|location| Path::new(&location.path) == external
                 && location.kind == KIND_EXTERNAL && location.read_by_this_host && !location.write_target));
             install_at(&home, "agy", "global", None).unwrap();
-            assert!(home.join(".gemini/antigravity/skills/ai-cross").join(MARKER_FILE).is_file());
+            assert!(home.join(".gemini/config/skills/ai-cross").join(MARKER_FILE).is_file());
             assert_eq!(std::fs::read(external.join("SKILL.md")).unwrap(), before);
             assert!(!external.join(MARKER_FILE).exists());
             std::fs::remove_dir_all(home).unwrap();
         }
+
+        // 旧版 aicross 装在 ~/.gemini/antigravity/skills/ai-cross（带标记）时，
+        // 重新安装到全局会迁移到 ~/.gemini/config/skills/ai-cross 并清掉旧目录；项目级写入 .agents/skills。
+        let home = temp_home("agy-migrate-and-project");
+        let legacy_ours = home.join(".gemini/antigravity/skills/ai-cross");
+        write_fake_skill(&legacy_ours, "2.1.8");
+        std::fs::write(legacy_ours.join(MARKER_FILE), "2.1.8").unwrap();
+        install_at(&home, "agy", "global", None).unwrap();
+        assert!(home.join(".gemini/config/skills/ai-cross").join(MARKER_FILE).is_file());
+        assert!(!legacy_ours.exists());
+
+        let project = home.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        write_fake_skill(&project.join(".agent/skills/ai-cross"), "1.0.0");
+        let status = host_status("agy", &home, Some(&project));
+        assert!(status.locations.iter().any(|loc| loc.scope == "project"
+            && ends_with_path(&loc.path, ".agent/skills/ai-cross")
+            && !loc.write_target));
+        install_at(&home, "agy", "project", Some(&project)).unwrap();
+        assert!(project.join(".agents/skills/ai-cross").join(MARKER_FILE).is_file());
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -1917,11 +1961,11 @@ mod tests {
         let value = install_at(&home, "hermes", "global", None).unwrap();
         assert!(home.join(".hermes/skills/ai-cross/SKILL.md").is_file(), "{value}");
         install_at(&home, "agy", "global", None).unwrap();
-        assert!(home.join(".gemini/antigravity/skills/ai-cross/SKILL.md").is_file());
+        assert!(home.join(".gemini/config/skills/ai-cross/SKILL.md").is_file());
         // ZCode 读 ~/.agents/skills。
         let status = host_status("zcode", &home, None);
         assert!(ends_with_path(&status.locations[0].path, ".agents/skills/ai-cross"));
-        // 扩展主 agent 只支持全局安装。
+        // agy 以外的扩展主 agent 只支持全局安装。
         let project = home.join("project");
         std::fs::create_dir_all(&project).unwrap();
         assert_eq!(install_at(&home, "hermes", "project", Some(&project)).unwrap_err().0, 2);

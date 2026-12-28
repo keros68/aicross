@@ -94,6 +94,8 @@ fn subcommand_usage(sub: &str) -> &'static str {
             "  --accept-file <文件>   附带验收条件全文\n",
             "  --kind <任务类型>      记录任务类型\n",
             "  --read-only-task       标明本次为只读任务\n",
+            "  --with-decided         本次所有位置均附带项目 .aicross/decided.md（含盲审受约束复核）\n",
+            "  --no-decided           本次所有位置均不附带项目 .aicross/decided.md\n",
             "  --help, -h             显示此用法\n",
         ),
         "status" => concat!(
@@ -3595,6 +3597,22 @@ fn build_request(args: &[String]) -> Result<CliRequest, String> {
             }
             if args.iter().any(|arg| arg == "--read-only-task") {
                 body["read_only_task"] = Value::Bool(true);
+            }
+            for flag in ["--with-decided", "--no-decided"] {
+                let prefix = format!("{flag}=");
+                if let Some(bad) = args.iter().find(|arg| arg.starts_with(&prefix)) {
+                    return Err(format!("{flag} 不接受参数值：{bad}"));
+                }
+            }
+            let with_decided = args.iter().any(|arg| arg == "--with-decided");
+            let no_decided = args.iter().any(|arg| arg == "--no-decided");
+            if with_decided && no_decided {
+                return Err("--with-decided 与 --no-decided 不能同时使用".into());
+            }
+            if with_decided {
+                body["decided_mode"] = Value::String("all".into());
+            } else if no_decided {
+                body["decided_mode"] = Value::String("none".into());
             }
             Ok(CliRequest {
                 body: Some(body),
@@ -7667,9 +7685,8 @@ mod tests {
             r#"{"version":1,"presets":[{"id":"custom-wt","name":"自定义工作树","builtin":false,"stages":[{"nodes":[{"role":"执行","thinking":"中","visibility":"共享","write":"worktree"}]}]}]}"#,
         )
         .unwrap();
-        let (code, message) = config_set_seat_at(&root, "claude", "custom-wt", 1, 1, agy("gemini-4-carbon-low")).unwrap_err();
-        assert_eq!(code, 2);
-        assert!(message.contains("不能执行命令") && message.contains("worktree"), "{message}");
+        let wt = config_set_seat_at(&root, "claude", "custom-wt", 1, 1, agy("gemini-4-carbon-low")).unwrap();
+        assert_eq!(wt["stages"][0][0]["seat"]["agent"], "agy");
         let _ = fs::remove_dir_all(root);
     }
 

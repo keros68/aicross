@@ -95,6 +95,11 @@ pub struct EngineSettings {
     /// TASK-74：派发时由 skill 标明这是只读任务，执行无文件改动也不按 `no_changes` 停。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only_task: bool,
+    /// 项目 `.aicross/decided.md` 附加策略（运行时字段，不写进设置文件）：
+    /// 空串为默认（执行/出方案与有上游执行产物的验收位附上，独立盲审不附），
+    /// `"all"` 为 `--with-decided`（全部位置附上），`"none"` 为 `--no-decided`（全部不附）。
+    #[serde(skip)]
+    pub decided_mode: String,
 }
 
 impl Default for EngineSettings {
@@ -118,6 +123,7 @@ impl Default for EngineSettings {
             dispatch_proxy: String::new(),
             host_vendor: String::new(),
             read_only_task: false,
+            decided_mode: String::new(),
         }
     }
 }
@@ -179,6 +185,7 @@ pub(crate) fn settings_from_value(map: &serde_json::Map<String, Value>) -> Engin
         dispatch_proxy: crate::startup_env::normalize_dispatch_proxy(&string("dispatchProxy")).unwrap_or_default(),
         host_vendor: String::new(),
         read_only_task: false,
+        decided_mode: String::new(),
     }
 }
 
@@ -276,6 +283,9 @@ pub struct EngineRun {
     /// TASK-74：明确只读任务（命令行 `--read-only-task`），执行无改动时不记 `no_changes`。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only_task: bool,
+    /// `.aicross/decided.md` 附加策略：空串默认、`"all"` 显式全附、`"none"` 显式不附。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub decided_mode: String,
     pub updated_at: String,
 }
 
@@ -1688,6 +1698,75 @@ fn role_prompt(role: &str, write: &str, prompt: &str, upstream: bool) -> String 
     }
 }
 
+/// 附给模型节点的已定事项上限（字节）；超出截断并注明。
+const DECIDED_LIMIT: usize = 8 * 1024;
+
+/// 读取非空 `.aicross/decided.md` 的原始有效字节数（trim 后），供派发前透明提示使用。
+pub(crate) fn decided_trimmed_bytes(project: &Path) -> Option<usize> {
+    let text = fs::read_to_string(crate::project_dir::decided_path(project)).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then_some(trimmed.len())
+}
+
+/// 项目 `.aicross/decided.md` 作为用户约束的一节；文件不存在或为空时空串。
+pub(crate) fn decided_section(project: &Path) -> String {
+    let Ok(text) = fs::read_to_string(crate::project_dir::decided_path(project)) else {
+        return String::new();
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    let body = if text.len() > DECIDED_LIMIT {
+        let mut end = DECIDED_LIMIT;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}\n（已定事项超过 8KB，后面的部分没有附上）", &text[..end])
+    } else {
+        text.to_string()
+    };
+    format!("## 用户已定事项（来自 .aicross/decided.md，作为约束）\n\n{body}")
+}
+
+/// 节点是否应附上 `.aicross/decided.md`：
+/// - `"none"`（`--no-decided`）：一律不附；
+/// - `"all"`（`--with-decided`）：全部节点附上（用于受约束复核）；
+/// - 默认（空串）：非盲位置（出方案、执行、拆分等）与有上游执行产物的「验收」位置附上，
+///   无上游执行产物的独立盲审（盲审模式、评审模式）及独立盲「验证」位置不附，避免作者既有决定干扰独立视角。
+pub(crate) fn node_receives_decided(
+    graph: &Graph,
+    node_id: &str,
+    target: &Target,
+    decided_mode: &str,
+) -> bool {
+    match decided_mode {
+        "none" => false,
+        "all" => true,
+        _ => {
+            target.visibility != "盲"
+                || (target.role == "验收" && has_upstream_product(graph, node_id))
+        }
+    }
+}
+
+fn materials_already_include_decided(project: &Path, materials: &[String]) -> bool {
+    let decided = crate::project_dir::decided_path(project);
+    let decided_canon = fs::canonicalize(&decided).ok();
+    let norm = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
+    let target_norm = norm(&decided);
+    materials.iter().any(|item| {
+        let path = Path::new(item);
+        if let (Some(dc), Ok(ic)) = (&decided_canon, fs::canonicalize(path)) {
+            if dc == &ic {
+                return true;
+            }
+        }
+        let item_norm = norm(path);
+        item_norm == target_norm || item_norm.ends_with("/.aicross/decided.md") || item_norm == ".aicross/decided.md"
+    })
+}
+
 /// TS `buildNodeRequest` + `runConsoleDispatch` 的 buildRequest：模型查找只按
 /// provider 精确匹配（vendor / billing_source / tier 兜底用）；备选 vendor 仍是
 /// 两段式（先 provider 精确再退 agent+id）；每个节点的 stage 取各自 graph_stage，
@@ -1706,6 +1785,12 @@ fn build_request(
         .map(|id| graph_stage(graph, id))
         .min()
         .unwrap_or(1);
+    let project_path = Path::new(project);
+    let decided = if settings.decided_mode == "none" {
+        String::new()
+    } else {
+        decided_section(project_path)
+    };
     let nodes = ids
         .iter()
         .filter_map(|id| {
@@ -1722,6 +1807,13 @@ fn build_request(
                 &context,
                 has_upstream_product(graph, id),
             );
+            if !decided.is_empty()
+                && node_receives_decided(graph, id, target, &settings.decided_mode)
+                && !materials_already_include_decided(project_path, &materials)
+            {
+                prompt.push_str("\n\n");
+                prompt.push_str(&decided);
+            }
             if target.write != "只读" && !prompt.contains(NO_EXTERNAL_ACTIONS) {
                 prompt.push_str("\n\n");
                 prompt.push_str(NO_EXTERNAL_ACTIONS);
@@ -1734,7 +1826,7 @@ fn build_request(
             // 命令；盲位置先附「不要使用任何工具」（dispatch 遇到 >200 KB 或
             // 只读副本时会摘掉改走 read_file）；非盲只读位置不附。
             if crate::channels::normalize_agent(&target.agent) == "agy" {
-                if target.write == "单写者" {
+                if matches!(target.write.as_str(), "单写者" | "worktree") {
                     prompt.push('\n');
                     prompt.push_str(crate::channels::AGY_SINGLE_WRITER_NOTE);
                 } else if target.visibility == "盲" {
@@ -3776,6 +3868,9 @@ pub(crate) struct DispatchInput {
     /// TASK-74：明确只读任务（命令行 `--read-only-task`），执行无改动时不记 `no_changes`。
     #[serde(default)]
     pub read_only_task: bool,
+    /// `.aicross/decided.md` 附加策略：空串默认、`"all"`（`--with-decided`）、`"none"`（`--no-decided`）。
+    #[serde(default)]
+    pub decided_mode: String,
 }
 
 #[derive(Debug)]
@@ -3901,7 +3996,7 @@ fn start_dispatch_with(
         git_dirty_count: &mut git_dirty_count,
     };
     let plan = plan_dispatch(&mut plan_input, &mut ids, &mut clock);
-    let (mut graph, created, original, notes) = match plan {
+    let (mut graph, created, original, mut notes) = match plan {
         Plan::Rejected { reason, graph_id } => return reject(reason, graph_id),
         Plan::Ready {
             graph,
@@ -3910,6 +4005,26 @@ fn start_dispatch_with(
             notes,
         } => (graph, created, original, notes),
     };
+    if let Some(bytes) = decided_trimmed_bytes(Path::new(&input.project)) {
+        let attaches_any = match input.decided_mode.as_str() {
+            "none" => false,
+            "all" => true,
+            _ => graph.nodes.values().any(|n| {
+                n.kind == "turn"
+                    && n.target
+                        .as_ref()
+                        .is_some_and(|t| node_receives_decided(&graph, &n.id, t, ""))
+            }),
+        };
+        if attaches_any {
+            let note = if input.decided_mode == "all" {
+                format!("已按 --with-decided 附项目已定事项 .aicross/decided.md（{bytes} 字节）")
+            } else {
+                format!("已附项目已定事项 .aicross/decided.md（{bytes} 字节，可用 --no-decided 跳过）")
+            };
+            notes.push(note);
+        }
+    }
     graph.updated_at = now();
     orchestration::save_graph_in(root, &graph).map_err(StartError::Unavailable)?;
     let run = EngineRun {
@@ -3928,6 +4043,7 @@ fn start_dispatch_with(
         host: host.unwrap_or_default(),
         task_kind: input.task_kind.clone(),
         read_only_task: input.read_only_task,
+        decided_mode: input.decided_mode,
         ..EngineRun::default()
     };
     // R1-6：spawn 前写一次（pid 为 0），之后父进程不再整写 run 文件。
@@ -3996,6 +4112,15 @@ fn spawn_detached_for_host(
 /// 所以把本进程的完整环境（已去掉宿主注入的临时代理）原样传过去。
 #[cfg(windows)]
 fn spawn_via_wmi(exe: &Path, args: &[String]) -> Result<u32, String> {
+    spawn_via_wmi_with_show(exe, args, 0)
+}
+
+#[cfg(windows)]
+pub(crate) fn spawn_via_wmi_with_show(
+    exe: &Path,
+    args: &[String],
+    show_window: u16,
+) -> Result<u32, String> {
     use std::os::windows::process::CommandExt;
     let command_line = std::iter::once(format!("\"{}\"", exe.display()))
         .chain(args.iter().map(|a| format!("\"{a}\"")))
@@ -4003,14 +4128,19 @@ fn spawn_via_wmi(exe: &Path, args: &[String]) -> Result<u32, String> {
         .join(" ");
     let env: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
     let cwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
-    let data = serde_json::json!({ "cmd": command_line, "env": env, "cwd": cwd });
+    let data = serde_json::json!({
+        "cmd": command_line,
+        "env": env,
+        "cwd": cwd,
+        "show": show_window,
+    });
     let dir = std::env::temp_dir();
     let tag = format!("aicross-wmi-{}-{}", std::process::id(), now().replace([':', '.'], "-"));
     let data_path = dir.join(format!("{tag}.json"));
     let script_path = dir.join(format!("{tag}.ps1"));
     let script = r#"$ErrorActionPreference = 'Stop'
 $data = Get-Content -Raw -Encoding UTF8 -LiteralPath $args[0] | ConvertFrom-Json
-$props = @{ EnvironmentVariables = [string[]]$data.env; ShowWindow = [uint16]0 }
+$props = @{ EnvironmentVariables = [string[]]$data.env; ShowWindow = [uint16]$data.show }
 $si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property $props
 $call = @{ CommandLine = $data.cmd; ProcessStartupInformation = $si }
 if ($data.cwd) { $call.CurrentDirectory = $data.cwd }
@@ -4289,6 +4419,7 @@ fn run_background_with(
     let mut settings = load_settings(root);
     settings.host_vendor = host_vendor_of(root, &run.host);
     settings.read_only_task = run.read_only_task;
+    settings.decided_mode = run.decided_mode.clone();
     let resources = orchestration::dispatchable_from(root);
     if let Some(error) = resources.error {
         run.status = "failed".into();

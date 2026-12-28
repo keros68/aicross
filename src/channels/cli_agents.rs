@@ -138,7 +138,7 @@ pub(super) fn spec_with_agy(
     model: &str,
     thinking: &str,
     blind: bool,
-    write: &str,
+    _write: &str,
     prompt: &str,
     timeout: Duration,
     agy_mode: AgyToolMode,
@@ -147,9 +147,6 @@ pub(super) fn spec_with_agy(
     if agent == "agy" {
         if agy_settings.is_none() && !blind {
             return Err(crate::agent_catalog::AGY_BLIND_ONLY_REASON.to_string());
-        }
-        if !blind && write == "worktree" {
-            return Err(crate::agent_catalog::AGY_NO_WORKTREE_REASON.to_string());
         }
     } else if !blind {
         let reason = crate::agent_catalog::blind_only_reason(agent)
@@ -852,7 +849,7 @@ mod tests {
         assert!(sw_input.contains(AGY_SINGLE_WRITER_NOTE));
         assert!(!sw_input.contains(AGY_NO_TOOLS));
 
-        let worktree_err = spec_with_agy(
+        let built_wt = spec_with_agy(
             "agy",
             "gemini-4-carbon-low",
             "中",
@@ -863,8 +860,8 @@ mod tests {
             AgyToolMode::SingleWriter,
             Some(settings),
         )
-        .unwrap_err();
-        assert_eq!(worktree_err, crate::agent_catalog::AGY_NO_WORKTREE_REASON);
+        .unwrap();
+        assert!(built_wt.input.unwrap().contains(AGY_SINGLE_WRITER_NOTE));
 
         let long_reason = "x".repeat(350);
         let mut proc = process(

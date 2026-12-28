@@ -307,7 +307,7 @@ aicross 改做「编排配置器」：窗口里定编排，宿主里执行。参
 
 | agent | 命令 | 无头 | 选模型 | 模型清单 | 只读 / 隔离 | 备注 |
 |---|---|---|---|---|---|---|
-| Antigravity | `agy` | 材料走 stdin 一行 NDJSON（`--input-format stream-json`），或原生 `agy acp --stdio` | `--model` / ACP `configOptions` | `agy models`（本机实测：Gemini、Claude 都有） | 1.5.0 起无头用 `--settings` 禁止写与命令；ACP 用 `--cli_dir_name` 隔离配置并按次审批 | 依据 Google Antigravity 附加服务条款调用未修改官方运行时（支持无头 CLI 与 ACP）；不碰凭据、不传 `--dangerously-skip-permissions` |
+| Antigravity | `agy` | 材料走 stdin 一行 NDJSON（`--input-format stream-json`），或原生 `agy acp --stdio` | `--model` / ACP `configOptions` | `agy models`（本机实测：Gemini、Claude 都有） | 1.5.0 起支持盲 / 只读 / 单写者 / worktree 位置；盲位置 ACP 按槽位传 `--gemini-dir` 与 `--include-default-customizations=false` 并校验 `cwd` 路径边界（隔离记「完整」），无头回退用 `--settings` 禁止写与命令（记「部分」） | 依据 Google Antigravity 附加服务条款调用未修改官方运行时；作主 agent 时支持全局/项目 skill 与 `/ax-*` 斜杠命令；不碰凭据、不传 `--dangerously-skip-permissions` |
 | Cursor | `cursor-agent` | `-p` | `--model` | `cursor-agent models` | 待核实 | 有 `auto` 路由档 |
 | WorkBuddy / CodeBuddy | `codebuddy` | `-p` | `--model` | 未找到列模型的命令 | `--permission-mode plan` | 两者同一命令 |
 | GitHub Copilot | `copilot` | `-p` | `--model` | 待核实 | 无只读档，靠 `--deny-tool` 与空目录 | |

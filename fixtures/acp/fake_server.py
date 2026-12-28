@@ -43,9 +43,10 @@ for line in sys.stdin:
         sessions += 1
         result = {"sessionId": f"fake-session-{sessions}"}
         if agy_config:
+            thought_opts = [{"value": "low"}, {"value": "medium"}, {"value": "high"}, {"value": "max" if "--max-option" in sys.argv else "xhigh"}]
             result["configOptions"] = [
                 {"id": "model", "category": "model", "currentValue": "gemini-4-neon", "options": [{"value": "gemini-4-neon"}, {"value": "gemini-4-hydrogen"}, {"value": "gemini-pro-orchestrator-neon"}, {"value": "claude-opus-5-5"}]},
-                {"id": "thought_level", "category": "thought_level", "currentValue": "high", "options": [{"value": "low"}, {"value": "medium"}, {"value": "high"}, {"value": "xhigh"}]},
+                {"id": "thought_level", "category": "thought_level", "currentValue": "high", "options": thought_opts},
                 {"id": "mode", "category": "mode", "currentValue": "default", "options": [{"value": "default"}, {"value": "accept-edits"}, {"value": "auto"}, {"value": "plan"}]},
             ]
         elif codex_config:
@@ -67,9 +68,10 @@ for line in sys.stdin:
         sid = request["params"]["sessionId"]
         result = {"sessionId": sid}
         if agy_config:
+            thought_opts = [{"value": "low"}, {"value": "medium"}, {"value": "high"}, {"value": "max" if "--max-option" in sys.argv else "xhigh"}]
             result["configOptions"] = [
                 {"id": "model", "category": "model", "currentValue": "gemini-4-neon", "options": [{"value": "gemini-4-neon"}, {"value": "gemini-4-hydrogen"}, {"value": "gemini-pro-orchestrator-neon"}, {"value": "claude-opus-5-5"}]},
-                {"id": "thought_level", "category": "thought_level", "currentValue": "high", "options": [{"value": "low"}, {"value": "medium"}, {"value": "high"}, {"value": "xhigh"}]},
+                {"id": "thought_level", "category": "thought_level", "currentValue": "high", "options": thought_opts},
                 {"id": "mode", "category": "mode", "currentValue": "default", "options": [{"value": "default"}, {"value": "accept-edits"}, {"value": "auto"}, {"value": "plan"}]},
             ]
         print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}), flush=True)
@@ -83,6 +85,9 @@ for line in sys.stdin:
                 # --report-model=<值>：设完模型后在配置项里报告这个当前模型（核对真身用）
                 result["configOptions"] = [{"id": "model", "category": "model", "currentValue": report_model,
                                             "options": [{"value": "fake-model"}, {"value": "other-model"}]}]
+            elif agy_config and request["params"]["configId"] == "model":
+                result["configOptions"] = [{"id": "model", "category": "model", "currentValue": config["model"],
+                                            "options": [{"value": "gemini-4-neon"}, {"value": "gemini-4-hydrogen"}, {"value": "gemini-pro-orchestrator-neon"}, {"value": "claude-opus-5-5"}]}]
             print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}), flush=True)
     elif method == "session/set_model":
         model = request["params"]["modelId"]
@@ -106,11 +111,14 @@ for line in sys.stdin:
             print(json.dumps({"jsonrpc": "2.0", "id": 700 + turn, "method": "session/request_permission", "params": {"sessionId": "other", "toolCall": {"kind": "execute", "title": "Late bash"}, "options": [{"optionId": "once", "kind": "allow_once"}, {"optionId": "no", "kind": "reject_once"}]}}), flush=True)
             late = json.loads(sys.stdin.readline())
             other_choice = ":other-" + late.get("result", {}).get("outcome", {}).get("optionId", "none")
-        kind = "read" if prompt == "read" else ("edit" if prompt == "edit" else "execute")
+        kind = "read" if prompt.startswith("read") else ("edit" if prompt.startswith("edit") else "execute")
         title = "Read misleading title" if kind == "execute" else ("Edit file" if kind == "edit" else "Read file")
         if repeat_tool_calls:
             title = "Read file"
         tool_call = {"kind": kind} if untitled_tool_call else {"kind": kind, "title": title}
+        if agy_config and kind in ("read", "edit") and not prompt.endswith("-no-path"):
+            rel_path = "../outside/secret.txt" if prompt.endswith("-outside") else "notes.txt"
+            tool_call["locations"] = [{"path": rel_path}]
         print(json.dumps({"jsonrpc": "2.0", "id": 900 + turn, "method": "session/request_permission", "params": {"sessionId": sid, "toolCall": tool_call, "options": [{"optionId": "always", "kind": "allow_always"}, {"optionId": "once", "kind": "allow_once"}, {"optionId": "no", "kind": "reject_once"}]}}), flush=True)
         permission = json.loads(sys.stdin.readline())
         choice = permission.get("result", {}).get("outcome", {}).get("optionId", "none")

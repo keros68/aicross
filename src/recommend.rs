@@ -2341,8 +2341,8 @@ mod tests {
         assert_eq!(seat_desc(economy_verify[2][1].as_ref().unwrap()), "agy//gemini-4-carbon-medium");
 
         let wt_picks = &pick_of(&picks, "custom-wt").seats;
-        // worktree 阶段：agy >= 1.5.0 也不填，但下一阶段盲验收仍可填（且跳过 -high/-xhigh）
-        assert!(wt_picks[0].iter().all(Option::is_none), "{:?}", wt_picks[0]);
+        // worktree 阶段：agy >= 1.5.0 允许只改文件、不跑命令的 worktree 执行位，偏好中低档
+        assert_eq!(seat_desc(wt_picks[0][0].as_ref().unwrap()), "agy//gemini-4-carbon-medium");
         assert_eq!(seat_desc(wt_picks[1][0].as_ref().unwrap()), "agy//gemini-4-carbon-medium");
     }
 }

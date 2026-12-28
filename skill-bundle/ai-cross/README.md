@@ -45,7 +45,7 @@
 
 **通道**：命令模板见 `references/channels.md`，包括 `codex exec`、Kimi Code CLI、`claude -p` 接 Anthropic 兼容端点（GLM / Kimi coding plan）、`cc_switch.py exec`、裸 API 与 aichat。gemini、qoder、codebuddy 的独立 CLI 已下线（2026-07 核实），不再作为派发通道；Qoder 仍可作宿主。模型 ID 在派发前从本地读取，不写死。
 
-**存档**：项目里只有一个目录 `.aicross/`。每次外部派发存为 `.aicross/runs/<派发>/<日期时间>-<通道>-<模型>-<角色>.md`，含任务全文、模型和原始输出，`runs/` 不随代码提交；多轮闭环进度写入 `.aicross/runs/STATE.md`，中断后可续。用户定过的事与不做的事记在 `.aicross/decided.md`（随代码提交），供本地查阅。需要向执行者说明的约束须明确指定，盲审不附项目决定。
+**存档**：项目里只有一个目录 `.aicross/`。每次外部派发存为 `.aicross/runs/<派发>/<日期时间>-<通道>-<模型>-<角色>.md`，含任务全文、模型和原始输出，`runs/` 不随代码提交；多轮闭环进度写入 `.aicross/runs/STATE.md`，中断后可续。用户定过的事与不做的事记在 `.aicross/decided.md`（随代码提交）：独立盲审与独立出方案默认不附，普通执行及核对上游执行产物的验收默认附上并在预览与说明里列明（可用 `--no-decided` 跳过或 `--with-decided` 显式附上）。
 
 **防错**：第三方 Anthropic 兼容端点可能把不认识的模型名静默换成默认模型，`references/verify_model.py` 核对响应中的 `model` 字段。同一通道连续失败 2 次切换备选；外派时设 `AI_CROSS_PEER=1`，被派方不再向下派发。
 

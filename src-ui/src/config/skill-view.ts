@@ -36,10 +36,17 @@ function normalizePath(path: string): string {
 }
 
 /** 是否是我们安装时写入的位置：以 skill_status 的 writeTarget 为准；旧版引擎没有
- *  这个字段时退回按路径判断（claude 写 .claude/skills，其余写 .agents/skills）。 */
-export function isWriteTarget(host: string, location: Pick<SkillLocation, 'path' | 'writeTarget'>): boolean {
+ *  这个字段时退回按路径判断（claude 写 .claude/skills，agy 全局写 .gemini/config/skills，其余写 .agents/skills）。 */
+export function isWriteTarget(
+  host: string,
+  location: Pick<SkillLocation, 'path' | 'writeTarget'> & { scope?: SkillScope },
+): boolean {
   if (typeof location.writeTarget === 'boolean') return location.writeTarget;
-  const dir = host === 'claude' ? '/.claude/skills/' : '/.agents/skills/';
+  const dir = host === 'claude'
+    ? '/.claude/skills/'
+    : host === 'agy' && location.scope !== 'project'
+      ? '/.gemini/config/skills/'
+      : '/.agents/skills/';
   return normalizePath(location.path).includes(dir);
 }
 
@@ -165,7 +172,7 @@ export function autoUpdateHosts(status: SkillStatus | null | undefined): string[
     .map((host) => host.host);
 }
 
-/** 只有 Claude Code、Codex、Kimi Code、pi agent 支持装到项目目录；其余主 agent 只装全局。 */
+/** Claude Code、Codex、Kimi Code、pi agent 与 Antigravity 支持装到项目目录；其余主 agent 只装全局。 */
 export function supportsProjectInstall(host: string): boolean {
-  return ['claude', 'codex', 'kimi', 'pi'].includes(host);
+  return ['claude', 'codex', 'kimi', 'pi', 'agy'].includes(host);
 }

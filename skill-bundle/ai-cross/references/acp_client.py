@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 PROTOCOL_VERSION = 1
 CLIENT_CAPS = {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}
@@ -25,7 +26,9 @@ THINK_VALUES = {
     "mid": ("medium", "mid", "high"),
     "high": ("high",),
     "xhigh": ("xhigh", "max", "high"),
+    "max": ("max", "xhigh", "high"),
 }
+EFFORT_SUFFIXES = ("xhigh", "medium", "high", "low", "max")
 
 
 class AcpError(Exception):
@@ -86,17 +89,88 @@ def models_of(result):
     return ids, legacy.get("currentModelId")
 
 
+def _strip_effort_suffix(name):
+    lowered = (name or "").strip().lower()
+    for suffix in EFFORT_SUFFIXES:
+        if lowered.endswith("-" + suffix) and len(lowered) > len(suffix) + 1:
+            return lowered[:-(len(suffix) + 1)], suffix
+    return lowered, None
+
+
 def same_model(a, b):
-    """kimi-code/k3.1-pro 与 k3.1-pro 视为同一个：去掉 provider 前缀与大小写再比。"""
+    """kimi-code/k3.1-pro 与 k3.1-pro、gemini-4-hydrogen-low 与 gemini-4-hydrogen 视为同一个。"""
     norm = lambda s: (s or "").strip().lower().rsplit("/", 1)[-1]  # noqa: E731
-    return bool(a) and bool(b) and norm(a) == norm(b)
+    if not a or not b:
+        return False
+    na, nb = norm(a), norm(b)
+    return na == nb or _strip_effort_suffix(na)[0] == _strip_effort_suffix(nb)[0]
+
+
+def _extract_tool_paths(call):
+    paths = []
+    def add(val):
+        if isinstance(val, str) and val.strip():
+            paths.append(val.strip())
+    for loc in call.get("locations") or []:
+        if isinstance(loc, dict):
+            add(loc.get("path") or loc.get("Path"))
+    for key in ("args", "rawInput"):
+        obj = call.get(key)
+        if not isinstance(obj, dict):
+            continue
+        for field in ("Path", "path", "file_path", "filePath", "DirectoryPath", "directory_path",
+                      "SearchPath", "search_path", "TargetFile", "target_file"):
+            add(obj.get(field))
+        for list_field in ("paths", "Paths"):
+            for item in obj.get(list_field) or []:
+                add(item)
+        for edits_field in ("edits", "Edits"):
+            for item in obj.get(edits_field) or []:
+                if isinstance(item, dict):
+                    add(item.get("path") or item.get("Path"))
+    return paths
+
+
+def _is_within_cwd(candidate, cwd):
+    try:
+        root = Path(cwd).resolve(strict=True)
+        raw = Path(candidate)
+        target = raw if raw.is_absolute() else (root / raw)
+        # 逐级解析已存在前缀（含软链接与 Windows junction），防悬空链接与 .. 越界
+        acc = Path(target.anchor) if target.anchor else root
+        parts = target.parts[1:] if target.anchor else target.parts
+        for part in parts:
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if os.path.lexists(acc):
+                    acc = acc.resolve(strict=True)
+                parent = acc.parent
+                if parent == acc:
+                    return False
+                acc = parent
+            else:
+                acc = acc / part
+                if os.path.lexists(acc):
+                    acc = acc.resolve(strict=True)
+        norm_root = os.path.normcase(str(root))
+        norm_acc = os.path.normcase(str(acc))
+        return norm_acc == norm_root or norm_acc.startswith(norm_root + os.sep)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _paths_within_cwd(call, cwd):
+    paths = _extract_tool_paths(call)
+    return bool(paths) and all(_is_within_cwd(p, cwd) for p in paths)
 
 
 class Session:
     """一个 ACP 子进程。用 with 打开，退出时结束进程树。"""
 
-    def __init__(self, cmd, cwd, env=None, log=None):
+    def __init__(self, cmd, cwd, env=None, log=None, allow_read_in_cwd=False):
         self.cmd, self.cwd, self.env, self.log = cmd, cwd, env, log
+        self.allow_read_in_cwd = allow_read_in_cwd
         self.proc = None
         self.inbox = queue.Queue()
         self.stderr = []
@@ -182,11 +256,18 @@ class Session:
         if method == "session/request_permission":
             call = params.get("toolCall") or {}
             title = call.get("title") or call.get("kind") or "未命名操作"
+            kind = (call.get("kind") or "").strip().lower()
+            options = params.get("options") or []
+            if self.allow_read_in_cwd and kind in ("read", "search", "list") and _paths_within_cwd(call, self.cwd):
+                allow = next((o for o in options if isinstance(o, dict) and o.get("kind") == "allow_once"), None)
+                if allow:
+                    self._note(f"[放行只读] {title}")
+                    self._send({"id": message["id"], "result": {"outcome": {"outcome": "selected", "optionId": allow["optionId"]}}})
+                    return
             self.denied.append(title)
             self._note(f"[已拒绝] {title}")
-            options = params.get("options") or []
-            reject = next((o for kind in ("reject_once", "reject_always") for o in options
-                           if isinstance(o, dict) and o.get("kind") == kind), None)
+            reject = next((o for rk in ("reject_once", "reject_always") for o in options
+                           if isinstance(o, dict) and o.get("kind") == rk), None)
             outcome = {"outcome": "selected", "optionId": reject["optionId"]} if reject else {"outcome": "cancelled"}
             self._send({"id": message["id"], "result": {"outcome": outcome}})
             return
@@ -263,7 +344,7 @@ def list_models(cmd, cwd, timeout=25, env=None):
     return models, current
 
 
-def prompt_once(cmd, cwd, prompt, timeout, model=None, thinking=None, env=None):
+def prompt_once(cmd, cwd, prompt, timeout, model=None, thinking=None, env=None, allow_read_in_cwd=False):
     """开一个会话、设模型与思考档、发一次提示词。不抛异常：出错时 error 非空，error_kind 为 error / timeout / auth。
 
     返回 dict：answer、model、thinking、denied（被拒的权限请求）、tools、usage、log、stop、error、error_kind。
@@ -273,18 +354,21 @@ def prompt_once(cmd, cwd, prompt, timeout, model=None, thinking=None, env=None):
     out = {"answer": "", "model": "", "thinking": None, "denied": [], "tools": 0, "usage": {}, "log": log,
            "stop": "", "stderr": "", "error": "", "error_kind": ""}
     try:
-        _prompt(cmd, cwd, prompt, time.monotonic() + timeout, model, thinking, env, out)
+        _prompt(cmd, cwd, prompt, time.monotonic() + timeout, model, thinking, env, out, allow_read_in_cwd)
     except AcpError as e:
         out["error"], out["error_kind"] = str(e), e.kind
     return out
 
 
-def _prompt(cmd, cwd, prompt, deadline, model, thinking, env, out):
-    with Session(cmd, cwd, env, out["log"]) as s:
+def _prompt(cmd, cwd, prompt, deadline, model, thinking, env, out, allow_read_in_cwd=False):
+    with Session(cmd, cwd, env, out["log"], allow_read_in_cwd=allow_read_in_cwd) as s:
         try:
             opened = s.open(deadline)
             options = _config_options(opened)
             models, current = models_of(opened)
+            _, suffix_thinking = _strip_effort_suffix(model)
+            if suffix_thinking:
+                thinking = "mid" if suffix_thinking == "medium" else suffix_thinking
             if model and not same_model(model, current):
                 match = next((m for m in models if m == model), None) or next((m for m in models if same_model(m, model)), None)
                 if not match:

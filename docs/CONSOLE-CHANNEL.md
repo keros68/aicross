@@ -102,7 +102,7 @@ worktree 时取该 worktree；多路上游各附一份，`project-2/` 起递增�
 先摘掉引擎拼在提示词末尾的那一段，定下最终外发文本（续接会话时发的当前消息、
 盲审材料说明与 diff、agy 的内联材料之后）再在最末尾追加一次，文本已以它结尾
 时不再追加；ACP 与一次性 CLI 两条通道都一样。用户原文、diff、内联源码里引用
-的同样文字不改动。Kimi 一次性通道超过 24,000 个 UTF-16 码元时不再裁剪，改为把全文写入任务文件（盲位置写盲目录 `KIMI_TASK.md`，共享与单写者写 `.aicross/runs/<派发>/`），命令行 `-p` 只传一句单行短指路句（先读该文件再完成任务）；未超过时照常直接传全文，收尾句留在原文末尾。Kimi `--output-format stream-json` 或 ACP 未返回用量字段时，派发记录的 `tokens_in`/`tokens_out`/`cache_read` 记为 `未报告`。agy 的节点在材料已全内联的盲位置且未读文件时，在这句之后追加 `不要使用任何工具，直接用文字回答。`；版本 1.5.0 起落在需用工具读文件的盲 / 只读位置时追加 `只用只读文件工具（read_file、view_file、list_dir、find_by_name、grep_search），不能执行命令或修改文件。`，落在单写者位置时改为追加 `不能执行命令，改完文件后直接汇报，验证由引擎跑。`（因 `--settings` 只在调用时拒绝、不会从工具表隐藏被禁工具，提示里一并写明边界）。盲位置的 claude 通道按盲目录里是否仍有未内联文件分流：全部材料已内联进提示词时传 `--tools ""`，存在 `ACCEPT.md`、大于 30 KB 或二进制附件、未内联 diff / `changed/` / `project/` 等文件时改传只读工具 `--tools Read,Grep,Glob`，其余限制参数（`--restricted --no-session-persistence`）不变。
+的同样文字不改动。Kimi 一次性通道超过 24,000 个 UTF-16 码元时不再裁剪，改为把全文写入任务文件（盲位置写盲目录 `KIMI_TASK.md`，共享与单写者写 `.aicross/runs/<派发>/`），命令行 `-p` 只传一句单行短指路句（先读该文件再完成任务）；未超过时照常直接传全文，收尾句留在原文末尾。Kimi `--output-format stream-json` 或 ACP 未返回用量字段时，派发记录的 `tokens_in`/`tokens_out`/`cache_read` 记为 `未报告`。agy 的节点在材料已全内联的盲位置且未读文件时，在这句之后追加 `不要使用任何工具，直接用文字回答。`；版本 1.5.0 起落在需用工具读文件的盲 / 只读位置时追加 `只用只读文件工具（read_file、view_file、list_dir、find_by_name、grep_search），不能执行命令或修改文件。`，落在单写者或 `worktree` 位置时改为追加 `不能执行命令，改完文件后直接汇报，验证由引擎跑。`（因 `--settings` 只在调用时拒绝、不会从工具表隐藏被禁工具，提示里一并写明边界）。盲位置的 claude 通道按盲目录里是否仍有未内联文件分流：全部材料已内联进提示词时传 `--tools ""`，存在 `ACCEPT.md`、大于 30 KB 或二进制附件、未内联 diff / `changed/` / `project/` 等文件时改传只读工具 `--tools Read,Grep,Glob`，其余限制参数（`--restricted --no-session-persistence`）不变。
 
 审查位的模板看有没有上游产物（直接父节点里有模型节点）：有时验收位用验收
 模板，审查位附两条固定关注点（契约变没变、回退修复后测试红不红）；没有时
@@ -119,7 +119,7 @@ cursor、codebuddy、copilot、qoder 与 1.5.0 以下的 agy 只接盲位置：�
 1.5.0 以下的 agy 读不了文件：盲目录里的材料（REQUEST.md、diff.patch、changed/、ANSWER.md、
 ACCEPT.md、VALIDATION.txt、附件）全部以文本内联进提示词（提示词里已有的不重复），
 提示词与材料合计上限 200 KB；超上限、有二进制材料、或节点要读项目只读副本
-（如有上游产物的盲验收）时派发前失败，不发出。1.5.0 及以上（1.5.6、1.5.8 实测）可读文件并分页读取超过 300 KB 的大文件：盲位置材料不超过 200 KB 纯文本时照旧内联；超过 200 KB、含二进制附件或需读 `project/` 只读副本时不再拒发（纯文本超 200 KB 写入盲目录 `REQUEST.md`），改传运行目录外生成的 `--settings <文件>`（`permissions.deny` 写 `write_file(*)`、`command(*)`、`mcp(*)`，在 `trustedWorkspaces` 内同样生效；规则必须带目标，只写类别名不生效）；非盲「单写者」位置允许派发，经 `--settings` 的 `permissions.allow` 仅放行当前工作目录（`write_file(<dir>/)`，正斜杠目录前缀）并以 `command(*)`、`mcp(*)` 禁止命令；仍不支持 `worktree` 位置；任何情况下绝不传 `--dangerously-skip-permissions`。模型 id 自带档位时思考强度由
+（如有上游产物的盲验收）时派发前失败，不发出。1.5.0 及以上（1.5.6、1.5.8 实测）可读文件并分页读取超过 300 KB 的大文件：盲位置材料不超过 200 KB 纯文本时照旧内联；超过 200 KB、含二进制附件或需读 `project/` 只读副本时不再拒发（纯文本超 200 KB 写入盲目录 `REQUEST.md`），改传运行目录外生成的 `--settings <文件>`（`permissions.deny` 写 `write_file(*)`、`command(*)`、`mcp(*)`，在 `trustedWorkspaces` 内同样生效；规则必须带目标，只写类别名不生效）；非盲「单写者」与 `worktree` 位置均允许派发（只改工作目录内文件、不跑命令，验证由引擎跑）：ACP 下经 `session/request_permission` 校验目标路径位于当前 `cwd` 内后按次放行写文件、拒绝命令与 MCP；盲位置走 ACP 时按槽位使用独立 `<AICROSS_HOME>/agy-blind-gemini/<slot>`（`--gemini-dir <dir> --cli_dir_name aicross-readonly --include-default-customizations=false`）并校验只读工具路径不出盲目录，成功时 `isolation` 记为 `完整`，回退到一次性 CLI `--settings` 时记为 `部分`；一次性 CLI 的可写位置经 `--settings` 的 `permissions.allow` 仅放行当前工作目录（`write_file(<dir>/)`，正斜杠目录前缀）并以 `command(*)`、`mcp(*)` 禁止命令；任何情况下绝不传 `--dangerously-skip-permissions`。模型 id 自带档位时思考强度由
 模型决定，留痕的 `thinking`、run 摘要节点的 `thinking`（仅此时写出）与
 `config show` 的 `effective.thinking` 都记「由模型决定：low」这类实际生效值。
 cursor、codebuddy、copilot、qoder 是未实测通道，派发直接失败并提示「未实测通道」。
@@ -186,8 +186,7 @@ stdout 输出 `{ path, fix, keep, never }`。计数取表格行里正好是「�
 
 `decided add` 往 `<项目>/.aicross/decided.md` 的「已定」或「不做」一节追加一行
 `- YYYY-MM-DD 内容（理由）`，文件不存在时先建；内容与理由各 200 字以内、单行。
-`decided show` 输出全文。不给 `--project` 时用当前目录。派发时文件存在就作为
-「用户已定事项」一节附在每个模型节点的任务文本末尾，超过 8KB 截断并注明。`cancel <run_id>` 写取消标记，不改写 run
+`decided show` 输出全文。不给 `--project` 时用当前目录。默认情况下，派发时若文件存在且尚未通过 `--file` 显式附上，仅非盲位置（出方案、执行、拆分等）与带上游执行产物的「验收」位置在任务文本末尾附上「用户已定事项」一节（超过 8KB 按字符边界截断并注明，同时在 `dispatch` 首个响应的 `notes` 里披露字节数），独立盲审、评审模式与「验证」位置默认不附；`dispatch` 支持 `--with-decided`（全部模型节点附上）与 `--no-decided`（全部跳过，互斥）。`cancel <run_id>` 写取消标记，不改写 run
 文件；run 已不在 `running` 时取消静默成功（退出 0，打印当前 run）。
 
 run 摘要记录本次派发的原始需求文本（`original_request`）、验收条件全文

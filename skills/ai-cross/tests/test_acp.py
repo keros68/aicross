@@ -90,6 +90,15 @@ class TestClient(unittest.TestCase):
         self.assertEqual(models, ["vendor/model-a", "vendor/model-b"])
         self.assertEqual(current, "vendor/model-a")
 
+    def test_allow_read_in_cwd_enforces_path_boundary(self):
+        inside = Path(self.cwd) / "REQUEST.md"
+        inside.write_text("ok", encoding="utf-8")
+        self.assertTrue(acp_client._paths_within_cwd({"locations": [{"path": "REQUEST.md"}]}, self.cwd))
+        self.assertTrue(acp_client._paths_within_cwd({"args": {"Path": str(inside)}}, self.cwd))
+        self.assertFalse(acp_client._paths_within_cwd({"locations": [{"path": "../outside.txt"}]}, self.cwd))
+        self.assertFalse(acp_client._paths_within_cwd({}, self.cwd))
+        self.assertTrue(acp_client.same_model("gemini-4-hydrogen-low", "gemini-4-hydrogen"))
+
 
 class TestDispatchChannel(unittest.TestCase):
     def setUp(self):

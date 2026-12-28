@@ -706,26 +706,107 @@ class TestRun(DBase):
         with self.fake(outputs or {}):
             return self.call(dispatch.cmd_run, **args)
 
-    def test_task_and_plan_only_send_explicit_materials(self):
+    def test_task_attaches_decided_transparently_while_plan_and_review_default_off(self):
         (self.project / ".aicross").mkdir()
         decided = self.project / ".aicross" / "decided.md"
         content = "# 已定事项\n\n- 使用独有项目约束 EXPLICIT-ONLY\n"
         decided.write_text(content, encoding="utf-8")
-        for kind in ("task", "plan"):
-            for explicit in (False, True):
-                with self.subTest(kind=kind, explicit=explicit):
-                    files = [str(decided)] if explicit else None
-                    code, preview, err = self.run_task(kind=kind, entry="pi-zai-coding-cn.zhipu", file=files)
-                    self.assertEqual(code, 0, err)
-                    self.assertEqual(".aicross/decided.md" in preview, explicit)
-                    self.calls.clear()
-                    code, _, err = self.run_task(
-                        {"--provider": (0, pi_out(model="glm-5.3" if kind == "plan" else "glm-5.3-flash"), "")},
-                        kind=kind, entry="pi-zai-coding-cn.zhipu", file=files, go=True)
-                    self.assertEqual(code, 0, err)
-                    self.assertEqual("EXPLICIT-ONLY" in self.calls[0][2], explicit)
-                    self.assertEqual(decided.read_text(encoding="utf-8"), content)
-                    self.calls.clear()
+
+        # task（干活）默认附上 decided.md，且预览材料与提示明确披露；--no-decided 可跳过
+        code, preview, err = self.run_task(kind="task", entry="pi-zai-coding-cn.zhipu")
+        self.assertEqual(code, 0, err)
+        self.assertIn(".aicross/decided.md", preview)
+        self.assertIn("--no-decided", preview)
+        self.calls.clear()
+        code, _, err = self.run_task(
+            {"--provider": (0, pi_out(model="glm-5.3-flash"), "")},
+            kind="task", entry="pi-zai-coding-cn.zhipu", go=True)
+        self.assertEqual(code, 0, err)
+        self.assertIn("EXPLICIT-ONLY", self.calls[0][2])
+        self.calls.clear()
+
+        code, preview_no, err = self.run_task(kind="task", entry="pi-zai-coding-cn.zhipu", no_decided=True)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(".aicross/decided.md", preview_no)
+        code, _, err = self.run_task(
+            {"--provider": (0, pi_out(model="glm-5.3-flash"), "")},
+            kind="task", entry="pi-zai-coding-cn.zhipu", no_decided=True, go=True)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("EXPLICIT-ONLY", self.calls[0][2])
+        self.calls.clear()
+
+        # plan（独立出方案）默认不附 decided.md；--with-decided 时附上并在预览披露
+        code, preview_plan, err = self.run_task(kind="plan", entry="pi-zai-coding-cn.zhipu")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(".aicross/decided.md", preview_plan)
+        code, _, err = self.run_task(
+            {"--provider": (0, pi_out(model="glm-5.3"), "")},
+            kind="plan", entry="pi-zai-coding-cn.zhipu", go=True)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("EXPLICIT-ONLY", self.calls[0][2])
+        self.calls.clear()
+
+        code, preview_plan_with, err = self.run_task(kind="plan", entry="pi-zai-coding-cn.zhipu", with_decided=True)
+        self.assertEqual(code, 0, err)
+        self.assertIn(".aicross/decided.md", preview_plan_with)
+        code, _, err = self.run_task(
+            {"--provider": (0, pi_out(model="glm-5.3"), "")},
+            kind="plan", entry="pi-zai-coding-cn.zhipu", with_decided=True, go=True)
+        self.assertEqual(code, 0, err)
+        self.assertIn("EXPLICIT-ONLY", self.calls[0][2])
+        self.assertEqual(decided.read_text(encoding="utf-8"), content)
+        self.calls.clear()
+
+    def test_agy_blind_full_isolation_uses_per_slot_acp_and_degrades_on_fallback(self):
+        settings = self.home / ".gemini" / "antigravity-cli" / "settings.json"
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text(json.dumps({
+            "gcp": {"project": "p-9"},
+            "trustedWorkspaces": ["D:/secret"],
+            "customModelsConfig": [{"apiKey": "sk-never-copy"}],
+        }), encoding="utf-8")
+        agy = {
+            "id": "agy.google", "channel": "agy", "kind": "cli", "vendor": "Google",
+            "billing": "subscription", "tier": "low", "model": "gemini-4-hydrogen-low",
+            "version": "1.6.4", "isolation": "full",
+        }
+        seen_acp = []
+
+        def fake_prompt_once(cmd, cwd, prompt, timeout, **kwargs):
+            seen_acp.append((list(cmd), cwd, kwargs))
+            return {
+                "answer": "独立盲审结论", "model": "gemini-4-hydrogen", "thinking": "low",
+                "denied": [], "tools": 0, "usage": {"inputTokens": 42, "outputTokens": 7, "cachedReadTokens": 10},
+                "log": ["acp-log"], "stop": "end_turn", "stderr": "", "error": "", "error_kind": "",
+            }
+
+        with mock.patch.object(Path, "home", return_value=self.home), \
+             mock.patch.object(dispatch.acp_client, "prompt_once", fake_prompt_once):
+            r = dispatch.call(agy, "材料", str(self.home), 30, "high", "p", blind=True, tools=False)
+        self.assertEqual(r["status"], "ok", r["error"])
+        self.assertEqual(r["isolation"], "full")
+        self.assertEqual(r["identity"], "gemini-4-hydrogen")
+        cmd = seen_acp[0][0]
+        self.assertIn("--gemini-dir", cmd)
+        self.assertIn("--include-default-customizations=false", cmd)
+        gdir = Path(cmd[cmd.index("--gemini-dir") + 1])
+        copied = json.loads((gdir / "antigravity-cli" / "aicross-readonly" / "settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(copied["toolPermission"], "strict")
+        self.assertEqual(copied["gcp"], {"project": "p-9"})
+        self.assertNotIn("trustedWorkspaces", copied)
+        self.assertNotIn("customModelsConfig", copied)
+
+        # ACP 启动失败回退一次性 CLI 时，isolation 降级记为 partial
+        done = jl({"event": "result", "result": {"status": "SUCCESS", "response": "回退结论", "usage": {"input_tokens": 9, "output_tokens": 2}}})
+        with mock.patch.object(Path, "home", return_value=self.home), \
+             mock.patch.object(dispatch.acp_client, "prompt_once", return_value={
+                 "answer": "", "model": "", "thinking": None, "denied": [], "tools": 0,
+                 "usage": {}, "log": [], "stop": "", "stderr": "", "error": "acp unavailable", "error_kind": "error",
+             }), \
+             self.fake({"": (0, done, "")}):
+            r_fb = dispatch.call(agy, "材料", str(self.home), 30, "high", "p", blind=True, tools=False)
+        self.assertEqual(r_fb["status"], "ok")
+        self.assertEqual(r_fb["isolation"], "partial")
 
     def test_named_model_is_sent_and_manifest_is_unchanged(self):
         before = inventory.manifest_path().read_bytes()

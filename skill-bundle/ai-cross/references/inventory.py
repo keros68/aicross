@@ -69,16 +69,16 @@ VENDOR_RULES = (
 )
 
 # 宿主 → 它自己的厂商。聚合型或底层不透明的宿主留空：不把宿主算作交叉验证的一方。
-# 宿主名 → 厂商。aicross 生成的斜杠命令用它自己的宿主 id（claude / codex / kimi / pi），
-# 这里按别名一并认；pi 的底层模型随配置变，不列，按不确定处理。
+# 宿主名 → 厂商。aicross 生成的斜杠命令用它自己的宿主 id（claude / codex / kimi / pi / agy），
+# 这里按别名一并认；pi 与 agy 的底层模型随配置变，不写死固定厂商。
 HOST_VENDOR = {
     "claude-code": "Anthropic",
     "claude": "Anthropic",
     "codex": "OpenAI",
     "kimi": "Moonshot",
     "kimi-code": "Moonshot",
-    "antigravity": "Google",
-    "agy": "Google",
+    "gemini-cli": "Google",
+    "gemini": "Google",
     "qwen-code": "Alibaba",
     "qwen": "Alibaba",
     "grok": "xAI",
@@ -154,7 +154,7 @@ def codex_blind_home():
 
 
 def blind_isolation(name, path, version):
-    """kimi、codex 在盲审里能否做到完整隔离，看本机装的版本。"""
+    """kimi、codex、agy 在盲审里能否做到完整隔离，看本机装的版本与参数。"""
     if name == "kimi":
         _, out = run_cli(path, ["--help"], timeout=20)
         return "full" if "--agent-file" in out else "partial"
@@ -162,6 +162,9 @@ def blind_isolation(name, path, version):
         m = re.search(r"(\d+)\.(\d+)", version or "")
         new_enough = bool(m) and (int(m.group(1)), int(m.group(2))) >= CODEX_BLIND_MIN
         return "full" if new_enough and codex_blind_home() else "partial"
+    if name == "agy":
+        _, out = run_cli(path, ["acp", "--help"], timeout=20)
+        return "full" if "--gemini-dir" in out and "--include-default-customizations" in out else "partial"
     return ISOLATION.get(name, "partial")
 
 
@@ -1035,8 +1038,57 @@ def describe(entry, tier):
     return out
 
 
+def _agy_model_is_custom(cfg, model):
+    custom = (cfg or {}).get("customModelsConfig")
+    target = model.strip().lower()
+    if isinstance(custom, dict):
+        if any(str(k).strip().lower() == target for k in custom.keys()):
+            return True
+        entries = custom.values()
+    elif isinstance(custom, list):
+        entries = custom
+    else:
+        return False
+    for entry in entries:
+        if isinstance(entry, dict) and any(
+            isinstance(entry.get(k), str) and entry[k].strip().lower() == target
+            for k in ("id", "model", "name", "alias", "displayName")
+        ):
+            return True
+    return False
+
+
+def _infer_agy_host_vendor(notes):
+    cfg = read_json(Path.home() / ".gemini" / "antigravity-cli" / "settings.json") or {}
+    model = str(cfg.get("model") or "").strip()
+    if not model:
+        notes.append("Antigravity 未设默认模型，底层厂商按不确定处理。")
+        return None
+    lowered = model.lower()
+    if "orchestrator" in lowered:
+        notes.append(f"Antigravity 默认模型 {model} 可混用多厂商模型，底层厂商按不确定处理。")
+        return None
+    if _agy_model_is_custom(cfg, model):
+        notes.append(f"Antigravity 默认模型 {model} 来自自定义模型配置，底层厂商按不确定处理。")
+        return None
+    base = lowered
+    for suffix in ("-xhigh", "-high", "-medium", "-low", "-max"):
+        if base.endswith(suffix) and len(base) > len(suffix):
+            base = base[:-len(suffix)]
+            break
+    if "gemini" in lowered or base in ("neon", "carbon", "helium", "hydrogen", "argon"):
+        return "Google"
+    if "claude" in lowered or base in ("opus", "sonnet", "haiku"):
+        return "Anthropic"
+    notes.append(f"Antigravity 默认模型 {model} 厂商未识别，按不确定处理。")
+    return None
+
+
 def host_vendor_of(host, notes):
-    vendor = HOST_VENDOR.get(host.strip().lower())
+    key = host.strip().lower()
+    if key in ("agy", "antigravity"):
+        return _infer_agy_host_vendor(notes)
+    vendor = HOST_VENDOR.get(key)
     if vendor == "Anthropic" and os.environ.get("ANTHROPIC_BASE_URL"):
         notes.append("当前会话设了 ANTHROPIC_BASE_URL，宿主走的是第三方端点，不按 Anthropic 算。")
         return None

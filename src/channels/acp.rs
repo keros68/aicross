@@ -160,6 +160,8 @@ struct AcpClient {
     prelude_raw: String,
     /// 进程工作目录（命令清单按 agent + 目录缓存：项目级技能各目录不同）。
     cwd: String,
+    /// 原始工作目录路径（权限请求按此目录校验读写路径边界）。
+    cwd_path: PathBuf,
     /// 归一化后的 agent（kimi / agy / claude / codex）；配置项取值按它分支。
     agent: String,
     /// 本轮是 interactive 会话（宿主对话里派发的单线会话）时为
@@ -334,33 +336,97 @@ fn agy_acp_cli_dir_name(writable: bool, blind: bool) -> &'static str {
     }
 }
 
-/// 为 `agy acp --cli_dir_name <name>` 写入独立 `settings.json`（位于 `~/.gemini/antigravity-cli/<name>/`），
-/// 复用本机官方登录态但不读取用户的 `trustedWorkspaces` 与全局放行规则：
-/// - 只读 / 盲 / interactive：禁止 `write_file(*)`、`command(*)`、`mcp(*)`；
-/// - 单写者（`writable && !blind`）：禁止 `command(*)`、`mcp(*)`，写文件经 `session/request_permission` 按次放行。
+fn write_settings_atomic(settings_dir: &Path, content: &str) -> Result<(), AcpError> {
+    let settings_path = settings_dir.join("settings.json");
+    let unchanged = std::fs::read_to_string(&settings_path)
+        .ok()
+        .is_some_and(|existing| existing == content);
+    if unchanged {
+        return Ok(());
+    }
+    std::fs::create_dir_all(settings_dir)
+        .map_err(|e| AcpError::new(AcpErrorKind::Process, format!("创建 agy ACP 配置目录失败：{e}")))?;
+    let temp = settings_dir.join(format!(".settings-{}.tmp", uuid::Uuid::new_v4()));
+    std::fs::write(&temp, content.as_bytes())
+        .map_err(|e| AcpError::new(AcpErrorKind::Process, format!("写入 agy ACP 临时配置失败：{e}")))?;
+    if let Err(e) = std::fs::rename(&temp, &settings_path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(AcpError::new(AcpErrorKind::Process, format!("更新 agy ACP 配置失败：{e}")));
+    }
+    Ok(())
+}
+
+/// 为非盲位置的 `agy acp --cli_dir_name <name>` 写入独立 `settings.json`
+/// （位于 `~/.gemini/antigravity-cli/<name>/`），复用本机官方登录态但不读取用户的
+/// `trustedWorkspaces` 与全局放行规则。
 fn ensure_agy_acp_settings(writable: bool, blind: bool) -> Result<&'static str, AcpError> {
     let dir_name = agy_acp_cli_dir_name(writable, blind);
     let home = dirs::home_dir()
         .ok_or_else(|| AcpError::new(AcpErrorKind::Process, "找不到用户主目录，无法初始化 agy ACP 设置"))?;
     let settings_dir = home.join(".gemini").join("antigravity-cli").join(dir_name);
-    let settings_path = settings_dir.join("settings.json");
-    let content = agy_acp_settings_json(writable, blind);
-    let unchanged = std::fs::read_to_string(&settings_path)
-        .ok()
-        .is_some_and(|existing| existing == content);
-    if !unchanged {
-        std::fs::create_dir_all(&settings_dir)
-            .map_err(|e| AcpError::new(AcpErrorKind::Process, format!("创建 agy ACP 配置目录失败：{e}")))?;
-        std::fs::write(&settings_path, content.as_bytes())
-            .map_err(|e| AcpError::new(AcpErrorKind::Process, format!("写入 agy ACP 配置失败：{e}")))?;
-    }
+    let content = agy_acp_settings_json_with_home(writable, blind, Some(&home));
+    write_settings_atomic(&settings_dir, &content)?;
     Ok(dir_name)
+}
+
+/// 盲位置的 `agy acp` 专属 `--gemini-dir`：按盲审槽位（`agy-1..8` 等）一对一隔离，
+/// 避免并发盲审共用同一个 `conversation_summaries.db` 或互相误删会话目录；
+/// 配合 `--include-default-customizations=false` 同时屏蔽 `~/.gemini/config/` 与 `~/.agents/skills/`。
+fn agy_blind_slot_name(cwd: &Path) -> String {
+    if let Some(name) = cwd.file_name().and_then(|s| s.to_str()) {
+        if let Some(rest) = name.strip_prefix("agy-") {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                return name.to_string();
+            }
+        }
+    }
+    if cwd
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        == Some("acp-probe")
+    {
+        return "acp-probe".to_string();
+    }
+    let norm = normalize_cwd(&cwd.to_string_lossy());
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in norm.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("slot-{hash:016x}")
+}
+
+fn prepare_agy_blind_gemini_dir_at(
+    aicross_root: &Path,
+    user_home: Option<&Path>,
+    cwd: &Path,
+) -> Result<(PathBuf, String), AcpError> {
+    let slot = agy_blind_slot_name(cwd);
+    let gemini_dir = aicross_root.join("agy-blind-gemini").join(&slot);
+    let cli_root = gemini_dir.join("antigravity-cli");
+    for stale in ["conversations", "brain", "annotations", "log", "cache"] {
+        let _ = std::fs::remove_dir_all(cli_root.join(stale));
+    }
+    let settings_dir = cli_root.join("aicross-readonly");
+    let content = agy_acp_settings_json_with_home(false, true, user_home);
+    write_settings_atomic(&settings_dir, &content)?;
+    Ok((gemini_dir, format!("blind-{slot}")))
+}
+
+fn prepare_agy_blind_gemini_dir(cwd: &Path) -> Result<(PathBuf, String), AcpError> {
+    let root = crate::paths::aicross_root()
+        .map_err(|e| AcpError::new(AcpErrorKind::Process, e))?;
+    let home = dirs::home_dir();
+    prepare_agy_blind_gemini_dir_at(&root, home.as_deref(), cwd)
 }
 
 /// agy ACP 配置目录的 settings.json。`permissions` 规则在 ACP 下不生效（agy 1.5.25–1.5.28 实测），
 /// 留着给一次性命令行同款规则做记录；真正起作用的是 `toolPermission: "strict"`：写文件、
 /// 跑命令、MCP 一律转成 `session/request_permission`，`%TEMP%` 下写文件也不例外（1.5.28 实测）。
-fn agy_acp_settings_json(writable: bool, blind: bool) -> String {
+/// 若用户主配置含 `gcp` 对象（Enterprise / Vertex 项目信息），仅同步该对象，不复制
+/// `trustedWorkspaces`、`customModelsConfig`（可能含密钥）或全局权限规则。
+fn agy_acp_settings_json_with_home(writable: bool, blind: bool, user_home: Option<&Path>) -> String {
     let base = if writable && !blind {
         super::cli_agents::agy_acp_writable_settings_json()
     } else {
@@ -368,7 +434,25 @@ fn agy_acp_settings_json(writable: bool, blind: bool) -> String {
     };
     let mut value: Value = serde_json::from_str(&base).unwrap_or_else(|_| json!({}));
     value["toolPermission"] = json!("strict");
+    if let Some(home) = user_home {
+        let user_settings = home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("settings.json");
+        if let Ok(text) = std::fs::read_to_string(user_settings) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+                if let Some(gcp) = parsed.get("gcp").filter(|v| v.is_object()) {
+                    value["gcp"] = gcp.clone();
+                }
+            }
+        }
+    }
     serde_json::to_string_pretty(&value).unwrap_or(base)
+}
+
+#[cfg(test)]
+fn agy_acp_settings_json(writable: bool, blind: bool) -> String {
+    agy_acp_settings_json_with_home(writable, blind, None)
 }
 
 /// agy ACP 子进程的临时目录：`TEMP`/`TMP` 指到 aicross 自己的目录，不落在系统 `%TEMP%`
@@ -420,17 +504,34 @@ fn start_agent(
         "agy" => {
             let program = super::resolve_binary("agy", crate::agent_catalog::fallback_path("agy"))
                 .map_err(|e| AcpError::new(AcpErrorKind::Process, e))?;
-            let cli_dir_name = ensure_agy_acp_settings(writable, blind)?;
-            temp_dir = Some(agy_acp_temp_dir(cli_dir_name)?);
-            (
-                program,
-                vec![
-                    "acp".to_string(),
-                    "--stdio".to_string(),
-                    "--cli_dir_name".to_string(),
-                    cli_dir_name.to_string(),
-                ],
-            )
+            if blind {
+                let (gemini_dir, temp_slot) = prepare_agy_blind_gemini_dir(cwd)?;
+                temp_dir = Some(agy_acp_temp_dir(&temp_slot)?);
+                (
+                    program,
+                    vec![
+                        "acp".to_string(),
+                        "--stdio".to_string(),
+                        "--gemini-dir".to_string(),
+                        gemini_dir.to_string_lossy().into_owned(),
+                        "--cli_dir_name".to_string(),
+                        "aicross-readonly".to_string(),
+                        "--include-default-customizations=false".to_string(),
+                    ],
+                )
+            } else {
+                let cli_dir_name = ensure_agy_acp_settings(writable, false)?;
+                temp_dir = Some(agy_acp_temp_dir(cli_dir_name)?);
+                (
+                    program,
+                    vec![
+                        "acp".to_string(),
+                        "--stdio".to_string(),
+                        "--cli_dir_name".to_string(),
+                        cli_dir_name.to_string(),
+                    ],
+                )
+            }
         }
         _ => (
             super::resolve_binary("kimi", super::kimi_fallback()).map_err(|e| AcpError::new(AcpErrorKind::Process, e))?,
@@ -468,6 +569,7 @@ fn start_client(
         can_resume_session: false,
         prelude_raw: String::new(),
         cwd: normalize_cwd(&cwd.to_string_lossy()),
+        cwd_path: cwd.to_path_buf(),
         agent: String::new(),
         interactive: None,
         registry: false,
@@ -634,7 +736,7 @@ impl AcpClient {
         };
         let usage_node = response.pointer("/result/usage");
         let usage = parse_usage(usage_node);
-        // ACP 登记的 agent：真身只认对方会话报告的当前模型，与请求不符判真身不符
+        // ACP 登记的 agent 与 agy：真身认对方会话报告的当前模型，与请求不符判真身不符
         let identity = if self.registry {
             let reported = self.sessions.get(&session_id).map(|state| state.reported_model.clone()).unwrap_or_default();
             if !reported.is_empty() && !model.is_empty() && !same_model_id(&reported, model) {
@@ -645,7 +747,27 @@ impl AcpClient {
             }
             reported
         } else {
-            reported_model(&response, model)
+            let from_usage = reported_model(&response, model);
+            if !from_usage.is_empty() {
+                from_usage
+            } else {
+                let reported = self
+                    .sessions
+                    .get(&session_id)
+                    .map(|state| state.reported_model.clone())
+                    .unwrap_or_default();
+                if self.agent == "agy"
+                    && !reported.is_empty()
+                    && !model.is_empty()
+                    && !same_agy_model_id(&reported, model)
+                {
+                    return Err(AcpError::new(
+                        AcpErrorKind::IdentityMismatch,
+                        format!("请求 {model}，对方会话报告的当前模型是 {reported}"),
+                    ));
+                }
+                reported
+            }
         };
         Ok(AcpOutput {
             channel: ChannelOutput {
@@ -765,16 +887,38 @@ impl AcpClient {
         let (thought_id, thought) = match thought_option {
             Some(option) => {
                 let values = option_values(option);
-                let wanted = match effective_thinking.strip_prefix("已调整为：").unwrap_or(effective_thinking) {
-                    "关" | "off" | "minimal" | "低" | "low" => "low",
-                    "超高" | "xhigh" if values.iter().any(|value| value == "xhigh") => "xhigh",
-                    "高" | "超高" | "high" | "xhigh" | "max" => "high",
-                    _ => "medium",
+                let normalized_thinking = effective_thinking
+                    .strip_prefix("已调整为：")
+                    .or_else(|| effective_thinking.strip_prefix("由模型决定："))
+                    .unwrap_or(effective_thinking);
+                let candidates: &[&str] = match normalized_thinking {
+                    "关" | "off" | "minimal" | "低" | "low" => &["low", "medium", "high"],
+                    "max" => &["max", "xhigh", "high"],
+                    "超高" | "xhigh" => &["xhigh", "max", "high"],
+                    "高" | "high" => &["high", "medium"],
+                    _ => &["medium", "high"],
                 };
-                let value = if values.iter().any(|value| value == wanted) { wanted } else if wanted == "medium" { "high" } else { wanted };
+                let value = candidates
+                    .iter()
+                    .copied()
+                    .find(|candidate| values.iter().any(|v| v == candidate))
+                    .unwrap_or(candidates[0]);
                 (option.get("id").and_then(Value::as_str).unwrap_or("thinking").to_string(), value)
             }
-            None => ("thinking".to_string(), if matches!(effective_thinking.strip_prefix("已调整为：").unwrap_or(effective_thinking), "关" | "off" | "minimal" | "低" | "low") { "low" } else { "high" }),
+            None => (
+                "thinking".to_string(),
+                if matches!(
+                    effective_thinking
+                        .strip_prefix("已调整为：")
+                        .or_else(|| effective_thinking.strip_prefix("由模型决定："))
+                        .unwrap_or(effective_thinking),
+                    "关" | "off" | "minimal" | "低" | "low"
+                ) {
+                    "low"
+                } else {
+                    "high"
+                },
+            ),
         };
         if self.request("session/set_config_option", json!({"sessionId":session_id,"configId":thought_id,"value":thought}), deadline, None, writable, blind, cancel_key, None).is_err() {
             notes.push(format!("ACP 未能设置 thinking={thought}"));
@@ -1051,12 +1195,18 @@ impl AcpClient {
         writable: bool,
         blind: bool,
     ) -> Result<(), AcpError> {
-        // agy 单写者只允许读与改文件，拒绝执行命令与 MCP（macOS 实测即使 settings.json 配了
-        // permissions.deny，agy acp 仍可能把 run_command 转给客户端审批，这里作第二道防线）。
+        // agy 盲审只放行当前盲目录内的本地读；单写者与 worktree 只放行当前工作目录内的文件修改，
+        // 拒绝执行命令、MCP 以及借 `..` / 软链接 / junction 越出工作目录的读写。
         let allow = if is_read_request(message) {
-            true
+            if self.agent == "agy" && blind {
+                tool_call_paths_within_cwd(message, &self.cwd_path)
+            } else {
+                true
+            }
         } else if writable && !blind {
-            if self.agent == "agy" || self.registry {
+            if self.agent == "agy" {
+                is_edit_request(message) && tool_call_paths_within_cwd(message, &self.cwd_path)
+            } else if self.registry {
                 is_edit_request(message)
             } else {
                 true
@@ -1236,6 +1386,23 @@ fn same_model_id(left: &str, right: &str) -> bool {
     tail(&left) == tail(&right)
 }
 
+fn strip_agy_model_suffix(model: &str) -> &str {
+    let trimmed = model.trim();
+    if let Some(suffix) = super::cli_agents::model_effort_suffix(trimmed) {
+        let base_len = trimmed.len().saturating_sub(suffix.len() + 1);
+        if let Some(base) = trimmed.get(..base_len) {
+            if !base.is_empty() {
+                return base;
+            }
+        }
+    }
+    trimmed
+}
+
+fn same_agy_model_id(reported: &str, requested: &str) -> bool {
+    same_model_id(strip_agy_model_suffix(reported), strip_agy_model_suffix(requested))
+}
+
 /// 选项列表里的（取值，显示名）；分组写法（组内再有 `options`）展开到组内。
 fn option_entries(option: &Value) -> Vec<(String, String)> {
     fn walk(values: &[Value], out: &mut Vec<(String, String)>) {
@@ -1341,6 +1508,105 @@ fn is_read_request(message: &Value) -> bool {
     // 而它的读文件不会来问（默认模式自动放行），所以来问的都是写或执行（2026-09-14 真机）。
     // plan 模式已不再作为第二道防线，这里是只读/盲节点唯一的写保护。
     ["read", "search", "list"].contains(&kind.as_str())
+}
+
+fn extract_tool_call_paths(message: &Value) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut push_str = |value: Option<&Value>| {
+        if let Some(text) = value.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            paths.push(text.to_string());
+        }
+    };
+    if let Some(locations) = message.pointer("/params/toolCall/locations").and_then(Value::as_array) {
+        for loc in locations {
+            push_str(loc.get("path").or_else(|| loc.get("Path")));
+        }
+    }
+    for container in ["/params/toolCall/args", "/params/toolCall/rawInput"] {
+        let Some(obj) = message.pointer(container).and_then(Value::as_object) else {
+            continue;
+        };
+        for key in [
+            "Path",
+            "path",
+            "file_path",
+            "filePath",
+            "DirectoryPath",
+            "directory_path",
+            "SearchPath",
+            "search_path",
+            "TargetFile",
+            "target_file",
+        ] {
+            push_str(obj.get(key));
+        }
+        for list_key in ["paths", "Paths"] {
+            if let Some(arr) = obj.get(list_key).and_then(Value::as_array) {
+                for item in arr {
+                    push_str(Some(item));
+                }
+            }
+        }
+        for edits_key in ["edits", "Edits"] {
+            if let Some(arr) = obj.get(edits_key).and_then(Value::as_array) {
+                for item in arr {
+                    push_str(item.get("path").or_else(|| item.get("Path")));
+                }
+            }
+        }
+    }
+    paths
+}
+
+fn is_path_within_cwd(candidate: &Path, cwd: &Path) -> bool {
+    use std::path::Component;
+    let Ok(canonical_cwd) = std::fs::canonicalize(cwd) else {
+        return false;
+    };
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        canonical_cwd.join(candidate)
+    };
+    let mut acc = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::Prefix(prefix) => acc.push(prefix.as_os_str()),
+            Component::RootDir => acc.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if std::fs::symlink_metadata(&acc).is_ok() {
+                    let Ok(resolved) = std::fs::canonicalize(&acc) else {
+                        return false;
+                    };
+                    acc = resolved;
+                }
+                if !acc.pop() {
+                    return false;
+                }
+            }
+            Component::Normal(part) => {
+                acc.push(part);
+                if std::fs::symlink_metadata(&acc).is_ok() {
+                    let Ok(resolved) = std::fs::canonicalize(&acc) else {
+                        return false;
+                    };
+                    acc = resolved;
+                }
+            }
+        }
+    }
+    let norm_cwd = normalize_cwd(&canonical_cwd.to_string_lossy());
+    let norm_acc = normalize_cwd(&acc.to_string_lossy());
+    norm_acc == norm_cwd
+        || norm_acc
+            .strip_prefix(&norm_cwd)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn tool_call_paths_within_cwd(message: &Value, cwd: &Path) -> bool {
+    let paths = extract_tool_call_paths(message);
+    !paths.is_empty() && paths.iter().all(|p| is_path_within_cwd(Path::new(p), cwd))
 }
 fn append_bounded(raw: &mut String, line: &str) {
     const MARKER: &str = "\n[输出已截断]\n";
@@ -2405,5 +2671,125 @@ mod tests {
             .prompt("gemini-4-hydrogen-low", Some(&suffixed.channel.session_id), "execute", &cwd, Instant::now() + Duration::from_secs(5), "高", true, false, "")
             .unwrap();
         assert_eq!(deny_exec.channel.text, "turn-3:no");
+    }
+
+    #[test]
+    fn agy_blind_gemini_dir_is_per_slot_copies_only_gcp_and_prunes_history() {
+        let root = crate::paths::test_temp_dir().join(format!("agy-blind-dir-{}", uuid::Uuid::new_v4()));
+        let home = root.join("home");
+        let user_cli = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&user_cli).unwrap();
+        std::fs::write(
+            user_cli.join("settings.json"),
+            r#"{"gcp":{"project":"p-123"},"trustedWorkspaces":["D:/secret"],"customModelsConfig":[{"apiKey":"sk-do-not-copy"}]}"#,
+        )
+        .unwrap();
+
+        let slot1_cwd = root.join("blind/agy-1");
+        let slot2_cwd = root.join("blind/agy-2");
+        let (dir1, tmp1) = prepare_agy_blind_gemini_dir_at(&root, Some(&home), &slot1_cwd).unwrap();
+        let (dir2, tmp2) = prepare_agy_blind_gemini_dir_at(&root, Some(&home), &slot2_cwd).unwrap();
+        assert_ne!(dir1, dir2);
+        assert_eq!(tmp1, "blind-agy-1");
+        assert_eq!(tmp2, "blind-agy-2");
+
+        let settings_text = std::fs::read_to_string(
+            dir1.join("antigravity-cli/aicross-readonly/settings.json"),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&settings_text).unwrap();
+        assert_eq!(parsed["toolPermission"], "strict");
+        assert_eq!(parsed["gcp"]["project"], "p-123");
+        assert!(parsed.get("trustedWorkspaces").is_none());
+        assert!(parsed.get("customModelsConfig").is_none());
+        assert!(!settings_text.contains("sk-do-not-copy"));
+
+        // 旧会话目录在下一轮槽位准备时被清理。
+        let stale_conv = dir1.join("antigravity-cli/conversations/old.pb");
+        std::fs::create_dir_all(stale_conv.parent().unwrap()).unwrap();
+        std::fs::write(&stale_conv, b"old").unwrap();
+        prepare_agy_blind_gemini_dir_at(&root, Some(&home), &slot1_cwd).unwrap();
+        assert!(!stale_conv.exists());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn agy_acp_enforces_cwd_boundary_max_thinking_and_identity() {
+        let base = crate::paths::test_temp_dir().join(format!("agy-sandbox-{}", uuid::Uuid::new_v4()));
+        let workdir = base.join("wt");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+
+        // 直接单测路径边界校验（含相对路径、新子目录、.. 越界与缺路径拒绝）。
+        assert!(tool_call_paths_within_cwd(
+            &json!({"params":{"toolCall":{"locations":[{"path":"sub/new.rs"}]}}}),
+            &workdir
+        ));
+        assert!(!tool_call_paths_within_cwd(
+            &json!({"params":{"toolCall":{"locations":[{"path":"../outside/secret.txt"}]}}}),
+            &workdir
+        ));
+        assert!(!tool_call_paths_within_cwd(
+            &json!({"params":{"toolCall":{}}}),
+            &workdir
+        ));
+        assert!(!tool_call_paths_within_cwd(
+            &json!({"params":{"toolCall":{"args":{"edits":[{"path":"ok.rs"},{"path":"../outside/secret.txt"}]}}}}),
+            &workdir
+        ));
+
+        let Some(mut client) = fake_client_with(&["--agy-config", "--max-option"]) else { return };
+        client.agent = "agy".into();
+        client.cwd_path = workdir.clone();
+        client.cwd = normalize_cwd(&workdir.to_string_lossy());
+
+        // claude-opus-5-5-max -> thought_level=max，且会话真身记为 claude-opus-5-5
+        let max_turn = client
+            .prompt("claude-opus-5-5-max", None, "config", &workdir, Instant::now() + Duration::from_secs(5), "中", false, false, "")
+            .unwrap();
+        assert_eq!(max_turn.channel.text, "config:claude-opus-5-5:default:max");
+        assert_eq!(max_turn.channel.identity, "claude-opus-5-5");
+
+        // 盲位置只放行 cwd 内读，越界读与无路径读一律拒绝
+        let sid = max_turn.channel.session_id.clone();
+        let blind_ok = client
+            .prompt("claude-opus-5-5-max", Some(&sid), "read", &workdir, Instant::now() + Duration::from_secs(5), "中", false, true, "")
+            .unwrap();
+        assert!(blind_ok.channel.text.ends_with(":once"), "{}", blind_ok.channel.text);
+        let blind_out = client
+            .prompt("claude-opus-5-5-max", Some(&sid), "read-outside", &workdir, Instant::now() + Duration::from_secs(5), "中", false, true, "")
+            .unwrap();
+        assert!(blind_out.channel.text.ends_with(":no"), "{}", blind_out.channel.text);
+        let blind_nopath = client
+            .prompt("claude-opus-5-5-max", Some(&sid), "read-no-path", &workdir, Instant::now() + Duration::from_secs(5), "中", false, true, "")
+            .unwrap();
+        assert!(blind_nopath.channel.text.ends_with(":no"), "{}", blind_nopath.channel.text);
+
+        // 可写位置（worktree / 单写者）只放行 cwd 内改文件，越界写与无路径写一律拒绝
+        let edit_ok = client
+            .prompt("claude-opus-5-5-max", Some(&sid), "edit", &workdir, Instant::now() + Duration::from_secs(5), "中", true, false, "")
+            .unwrap();
+        assert!(edit_ok.channel.text.ends_with(":once"), "{}", edit_ok.channel.text);
+        let edit_out = client
+            .prompt("claude-opus-5-5-max", Some(&sid), "edit-outside", &workdir, Instant::now() + Duration::from_secs(5), "中", true, false, "")
+            .unwrap();
+        assert!(edit_out.channel.text.ends_with(":no"), "{}", edit_out.channel.text);
+        let edit_nopath = client
+            .prompt("claude-opus-5-5-max", Some(&sid), "edit-no-path", &workdir, Instant::now() + Duration::from_secs(5), "中", true, false, "")
+            .unwrap();
+        assert!(edit_nopath.channel.text.ends_with(":no"), "{}", edit_nopath.channel.text);
+
+        // 对方报告的模型与请求不符时判 IdentityMismatch
+        let Some(mut mismatch_client) = fake_client_with(&["--agy-config", "--report-model=gemini-4-neon"]) else { return };
+        mismatch_client.agent = "agy".into();
+        let mismatch = mismatch_client
+            .prompt("claude-opus-5-5-high", None, "config", &workdir, Instant::now() + Duration::from_secs(5), "高", false, false, "")
+            .unwrap_err();
+        assert_eq!(mismatch.kind, AcpErrorKind::IdentityMismatch);
+
+        let _ = std::fs::remove_dir_all(base);
     }
 }

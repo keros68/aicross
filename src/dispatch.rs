@@ -3134,7 +3134,9 @@ fn run_one_attempt(
                         }
                     }
                 }
-                other if !blind && node.write == "单写者" => (other, channels::AgyToolMode::SingleWriter),
+                other if !blind && matches!(node.write.as_str(), "单写者" | "worktree") => {
+                    (other, channels::AgyToolMode::SingleWriter)
+                }
                 other if !blind => (other, channels::AgyToolMode::ReadOnlyFiles),
                 other => (other, channels::AgyToolMode::NoTools),
             }
@@ -3294,6 +3296,9 @@ fn run_one_attempt(
                 raw_stderr = output.raw_stderr;
                 status = "ok".into();
                 runner = "acp".into();
+                if blind && channels::normalize_agent(&node.agent) == "agy" {
+                    isolation = channels::isolation_for(&node.agent, true, true).to_string();
+                }
                 let permission_note = if node.write == "只读" || blind {
                     "ACP 权限：读类放行，写/执行类拒绝，仅本次授权"
                 } else {
@@ -11263,14 +11268,17 @@ mod tests {
             assert!(s3["permissions"]["deny"].as_array().unwrap().iter().any(|v| v == "command(*)"));
             assert!(!project.join("agy-settings").exists());
 
-            // 4. worktree 位置派发前直接拒绝。
+            // 4. worktree 位置在 >= 1.5.0 下允许派发（只改文件、不跑命令）。
             let mut wt = base_agy();
             wt.node_id = "agy-wt".into();
+            wt.role = "执行".into();
             wt.visibility = "共享".into();
             wt.write = "worktree".into();
+            wt.prompt = "MODIFY_README".into();
             let res4 = run_one("t74-agy-4", &project, &run_root, &log_dir, &settings, wt);
-            assert_eq!(res4.status, "error");
-            assert!(res4.error.contains("不能执行命令") && res4.error.contains("worktree"), "{}", res4.error);
+            assert_eq!(res4.status, "ok", "{}", res4.error);
+            let c4: Value = serde_json::from_str(&fs::read_to_string(&captured).unwrap()).unwrap();
+            assert!(c4["prompt"].as_str().unwrap().contains(channels::AGY_SINGLE_WRITER_NOTE));
         });
 
         // 5. < 1.5.0 仍拒绝 > 200 KB 与非盲位置。
@@ -11886,8 +11894,8 @@ else:
         unsent.model = "gemini-4-carbon-low".into();
         unsent.role = "执行".into();
         unsent.visibility = "共享".into();
-        unsent.write = "worktree".into();
-        let res_unsent = crate::resources::with_agent_version_stub("agy", Some("1.5.8"), || {
+        unsent.write = "单写者".into();
+        let res_unsent = crate::resources::with_agent_version_stub("agy", Some("1.3.1"), || {
             run_one("t75-unsent", &project, &root.join("runs").join("t75-unsent"), &log_dir, &settings, unsent)
         });
         let record_unsent = fs::read_to_string(&res_unsent.dispatch_file).unwrap();

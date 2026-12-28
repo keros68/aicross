@@ -11,6 +11,7 @@ import {
   recommendNotes,
   skillInstalled,
   skillOverview,
+  supportsProjectInstall,
 } from '../skill-view';
 import type { ModeSeatNode, ResourcesOutput, SkillHostStatus, SkillLocation } from '../../tauri';
 
@@ -63,11 +64,16 @@ describe('安装到全局按钮（TASK-51）', () => {
     expect(isWriteTarget('codex', loc({ path: '/home/u/.codex/skills/ai-cross', writeTarget: true }))).toBe(true);
   });
 
-  it('旧版引擎缺 writeTarget 时退回路径：claude 写 .claude/skills，其余写 .agents/skills', () => {
+  it('旧版引擎缺 writeTarget 时退回路径：claude 写 .claude/skills，agy 全局写 .gemini/config/skills，其余写 .agents/skills', () => {
     expect(isWriteTarget('claude', claudeTarget)).toBe(true);
     expect(isWriteTarget('claude', loc())).toBe(false);
     expect(isWriteTarget('codex', loc())).toBe(true);
     expect(isWriteTarget('codex', loc({ path: '/home/u/.codex/skills/ai-cross' }))).toBe(false);
+    expect(isWriteTarget('agy', loc({ path: '/home/u/.gemini/config/skills/ai-cross' }))).toBe(true);
+    expect(isWriteTarget('agy', loc({ path: '/home/u/.gemini/antigravity/skills/ai-cross' }))).toBe(false);
+    expect(isWriteTarget('agy', loc({ scope: 'project', path: '/p/.agents/skills/ai-cross' }))).toBe(true);
+    expect(supportsProjectInstall('agy')).toBe(true);
+    expect(supportsProjectInstall('hermes')).toBe(false);
   });
 
   it('按钮跟随 writeTarget：标为写入位置的那处决定状态', () => {

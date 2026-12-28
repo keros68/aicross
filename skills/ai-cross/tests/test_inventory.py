@@ -244,6 +244,29 @@ class TestPick(Base):
         self.assertIsNone(res["author_vendor"])
         self.assertIn("claude.anthropic", [p["id"] for p in res["picked"]])
 
+    def test_agy_host_vendor_is_conservative_and_blind_isolation_checks_acp_flags(self):
+        settings = self.home / ".gemini" / "antigravity-cli" / "settings.json"
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(Path, "home", return_value=self.home):
+            notes = []
+            self.assertIsNone(inventory.host_vendor_of("agy", notes))
+            settings.write_text(json.dumps({"model": "Orchestrator (Neon)"}), encoding="utf-8")
+            self.assertIsNone(inventory.host_vendor_of("antigravity", []))
+            settings.write_text(json.dumps({
+                "model": "my-claude",
+                "customModelsConfig": [{"id": "my-claude", "name": "Claude Proxy"}],
+            }), encoding="utf-8")
+            self.assertIsNone(inventory.host_vendor_of("agy", []))
+            settings.write_text(json.dumps({"model": "gemini-4-neon-high"}), encoding="utf-8")
+            self.assertEqual(inventory.host_vendor_of("agy", []), "Google")
+            settings.write_text(json.dumps({"model": "claude-opus-4-6"}), encoding="utf-8")
+            self.assertEqual(inventory.host_vendor_of("agy", []), "Anthropic")
+
+        with mock.patch.object(inventory, "run_cli", return_value=(0, "--gemini-dir --include-default-customizations")):
+            self.assertEqual(inventory.blind_isolation("agy", "agy", "1.6.4"), "full")
+        with mock.patch.object(inventory, "run_cli", return_value=(0, "--stdio")):
+            self.assertEqual(inventory.blind_isolation("agy", "agy", "1.5.0"), "partial")
+
     def test_author_alias_and_host_can_join(self):
         _, res = self.pick("claude-code", author="智谱")
         self.assertEqual(res["author_vendor"], "Zhipu")

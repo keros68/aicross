@@ -64,10 +64,13 @@ std::thread_local! {
     static FAIL_SAVE_MODES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// 支持自定义短命令的主 agent（四家 + agy）。
+pub(crate) const SLASH_HOST_IDS: [&str; 5] = ["claude", "codex", "kimi", "pi", "agy"];
+
 /// 默认调用写法（调用 ai-cross skill 本身，各家写法不同）。
 fn invoke_hint(host: &str) -> &'static str {
     match host {
-        "claude" => "/ai-cross",
+        "claude" | "agy" => "/ai-cross",
         "codex" => "$ai-cross",
         "pi" | "kimi" => "/skill:ai-cross",
         _ => unreachable!("host 已由 validate_host 校验"),
@@ -77,14 +80,14 @@ fn invoke_hint(host: &str) -> &'static str {
 /// 该 host 下这个短命令的输入写法。
 fn trigger_hint(host: &str, name: &str) -> String {
     match host {
-        "claude" | "pi" => format!("/{name}"),
+        "claude" | "pi" | "agy" => format!("/{name}"),
         "codex" => format!("/prompts:{name}"),
         "kimi" => format!("/skill:{name}"),
         _ => unreachable!("host 已由 validate_host 校验"),
     }
 }
 
-/// 该 host 下这个短命令对应的文件路径（kimi 是目录里的 SKILL.md）。
+/// 该 host 下这个短命令对应的文件路径（kimi 与 agy 是目录里的 SKILL.md）。
 pub(crate) fn command_path(home: &Path, host: &str, name: &str) -> PathBuf {
     match host {
         "claude" => home.join(".claude").join("commands").join(format!("{name}.md")),
@@ -95,20 +98,26 @@ pub(crate) fn command_path(home: &Path, host: &str, name: &str) -> PathBuf {
             .join("skills")
             .join(name)
             .join("SKILL.md"),
+        "agy" => home
+            .join(".gemini")
+            .join("config")
+            .join("skills")
+            .join(name)
+            .join("SKILL.md"),
         _ => unreachable!("host 已由 validate_host 校验"),
     }
 }
 
-/// host 必须是四家之一：路径与写法都按家分支，没有通配写法（modes.json
+/// host 必须是支持短命令的五家之一：路径与写法都按家分支，没有通配写法（modes.json
 /// 里出现别的值也不落到某一家）。`preset remove` 的级联清理在删文件前
 /// 也用它重新校验，不把 modes.json 里手改的坏值送进 `unreachable!`。
 pub(crate) fn validate_host(host: &str) -> Result<(), (i32, String)> {
-    if crate::hosts::HOST_IDS.contains(&host) {
+    if SLASH_HOST_IDS.contains(&host) {
         Ok(())
     } else {
         Err((
             2,
-            format!("未知 host：{host}；可选：{}", crate::hosts::HOST_IDS.join("、")),
+            format!("未知 host：{host}；可选：{}", SLASH_HOST_IDS.join("、")),
         ))
     }
 }
@@ -233,21 +242,27 @@ pub(crate) fn file_state(path: &Path) -> &'static str {
 /// 未写入，路径是命令文件本身。
 fn command_occupancy(home: &Path, host: &str, name: &str) -> (&'static str, PathBuf) {
     let target = command_path(home, host, name);
-    if file_state(&target) == STATE_OCCUPIED {
-        return (STATE_OCCUPIED, target);
+    let state = file_state(&target);
+    if state == STATE_OCCUPIED || state == STATE_WRITTEN {
+        return (state, target);
     }
-    if host == "kimi" {
+    if matches!(host, "kimi" | "agy") {
         let agents_dir = home.join(".agents").join("skills").join(name);
         // 不跟随链接：悬空链接也算存在。
         if std::fs::symlink_metadata(&agents_dir).is_ok() {
             return (STATE_OCCUPIED, agents_dir);
         }
+        if host == "agy" {
+            let legacy_dir = home.join(".gemini").join("antigravity").join("skills").join(name);
+            if std::fs::symlink_metadata(&legacy_dir).is_ok() {
+                return (STATE_OCCUPIED, legacy_dir);
+            }
+        }
         let directory = target.parent().expect("command_path 必有父目录");
-        if directory.exists() && file_state(&target) != STATE_WRITTEN {
+        if directory.exists() {
             return (STATE_OCCUPIED, directory.to_path_buf());
         }
     }
-    let state = file_state(&target);
     (state, target)
 }
 
@@ -271,14 +286,19 @@ fn single_line_text(value: &str) -> String {
 /// 本来只能由用户输入，不加。list 的 `stale` 也用这份文本做比对。
 fn command_file_text(host: &str, name: &str, mode_name: &str, note: &str) -> String {
     let takes_arguments = matches!(host, "claude" | "codex");
-    let disables_model_invocation = matches!(host, "claude" | "kimi");
+    let disables_model_invocation = matches!(host, "claude" | "kimi" | "agy");
     let mut text = String::from("---\n");
-    if host == "kimi" {
+    if matches!(host, "kimi" | "agy") {
         text.push_str(&format!("name: {}\n", json_string(name)));
     }
+    let description = if host == "agy" {
+        format!("ai-cross · {mode_name}（仅当用户消息显式输入 /{name} 时调用）")
+    } else {
+        format!("ai-cross · {mode_name}")
+    };
     text.push_str(&format!(
         "description: {}\n",
-        json_string(&format!("ai-cross · {mode_name}"))
+        json_string(&description)
     ));
     if takes_arguments {
         text.push_str("argument-hint: <任务>\n");
@@ -289,9 +309,15 @@ fn command_file_text(host: &str, name: &str, mode_name: &str, note: &str) -> Str
     text.push_str(&format!("{MANAGED_MARKER}: true\n---\n\n"));
     let mode_name = single_line_text(mode_name);
     let note = single_line_text(note);
-    text.push_str(&format!(
-        "使用 ai-cross skill，按「{mode_name}」处理下面的请求；派发时带 --host {host}。"
-    ));
+    if host == "agy" {
+        text.push_str(&format!(
+            "仅当本轮用户消息显式输入 /{name} 时执行：使用 ai-cross skill，按「{mode_name}」处理下面的请求；派发时带 --host {host}。"
+        ));
+    } else {
+        text.push_str(&format!(
+            "使用 ai-cross skill，按「{mode_name}」处理下面的请求；派发时带 --host {host}。"
+        ));
+    }
     text.push_str(&note);
     if takes_arguments {
         text.push_str("\n$ARGUMENTS");
@@ -463,25 +489,27 @@ fn builtin_mode_items(
 
 /// `slash list` 的实现体；窗口命令同此结构。
 pub(crate) fn slash_list_at(root: &Path, home: &Path, host: &str) -> Result<Value, (i32, String)> {
-    // 扩展主 agent 没有短命令：只给调用写法，界面据 supported 隐藏短命令卡片。
-    if let Some(extra) = crate::hosts::extra_host(host) {
-        return Ok(json!({
-            "host": host,
-            "invoke": extra.invoke,
-            "commands": [],
-            "modes": [],
-            "supported": false,
-        }));
+    // 不支持短命令的扩展主 agent：只给调用写法，界面据 supported 隐藏短命令卡片。
+    if !SLASH_HOST_IDS.contains(&host) {
+        if let Some(extra) = crate::hosts::extra_host(host) {
+            return Ok(json!({
+                "host": host,
+                "invoke": extra.invoke,
+                "commands": [],
+                "modes": [],
+                "supported": false,
+            }));
+        }
     }
     validate_host(host)?;
     let _guard = crate::console_cli::modes_write_lock(root)?;
     list_locked(root, home, host)
 }
 
-/// kimi 命令目录里的 SKILL.md 删掉后，目录空了才连目录一起删；还有别的
+/// kimi 与 agy 命令目录里的 SKILL.md 删掉后，目录空了才连目录一起删；还有别的
 /// 文件时删不掉，不报错。
 fn remove_empty_command_dir(target: &Path, host: &str) {
-    if host == "kimi" {
+    if matches!(host, "kimi" | "agy") {
         if let Some(directory) = target.parent() {
             let _ = std::fs::remove_dir(directory);
         }
@@ -1819,6 +1847,36 @@ mod tests {
         assert_eq!(value["invoke"], "/ai-cross");
         assert_eq!(value["supported"], false);
         assert_eq!(slash_list_at(&root, &home, "workbuddy").unwrap()["invoke"], "用 ai-cross");
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn agy_slash_commands_write_to_gemini_config_skills_and_respect_occupancy() {
+        let root = temp_dir("agy-slash-root");
+        let home = temp_dir("agy-slash-home");
+        let added = slash_add_at(&root, &home, "agy", "ax-blind", "blind", "").unwrap();
+        assert_eq!(added["invoke"], "/ai-cross");
+        let path = command_path(&home, "agy", "ax-blind");
+        assert!(path.is_file());
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("name: \"ax-blind\""));
+        assert!(content.contains("disable-model-invocation: true"));
+        assert!(content.contains("aicross-managed: true"));
+        assert!(content.contains("--host agy"));
+
+        // 即使事后用户在 ~/.agents/skills/ax-blind 放了同名目录，已由 aicross 写入的短命令仍能正常更新和移除。
+        let agents_conflict = home.join(".agents/skills/ax-blind");
+        std::fs::create_dir_all(&agents_conflict).unwrap();
+        slash_add_at(&root, &home, "agy", "ax-blind", "blind", "补充说明").unwrap();
+        slash_remove_at(&root, &home, "agy", "ax-blind").unwrap();
+        assert!(!path.exists());
+        assert!(!path.parent().unwrap().exists());
+
+        // 未写入时 ~/.agents/skills/ax-blind 存在则拒绝新建。
+        let err = slash_add_at(&root, &home, "agy", "ax-blind", "blind", "").unwrap_err();
+        assert_eq!(err.0, 1);
+
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(home);
     }

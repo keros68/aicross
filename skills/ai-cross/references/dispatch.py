@@ -151,12 +151,52 @@ def read_materials(files, text_file=None, base=None):
     return "\n\n".join(parts), names
 
 
-def build_prompt(kind, files, text_file, base=None):
-    """冻结模板 + 显式提供的原始材料。返回 (prompt, 材料名列表, 脱敏命中)。"""
+DECIDED_LIMIT = 8 * 1024  # 附给各方的已定事项上限（字节），与 aicross 引擎一致
+
+
+def decided_section(project):
+    """项目 .aicross/decided.md（用户定过的事与不做的事）作为约束的一节；返回 (节文本, 实际字节数)。"""
+    path = Path(project) / ".aicross" / "decided.md" if project else None
+    if not path or not path.is_file():
+        return "", 0
+    text = path.read_text(encoding="utf-8", errors="replace").strip()
+    if not text:
+        return "", 0
+    raw = text.encode("utf-8")
+    if len(raw) > DECIDED_LIMIT:
+        trimmed_text = raw[:DECIDED_LIMIT].decode("utf-8", errors="ignore")
+        used_bytes = len(trimmed_text.encode("utf-8"))
+        text = trimmed_text + "\n（已定事项超过 8KB，后面的部分没有附上）"
+    else:
+        used_bytes = len(raw)
+    return f"\n\n## 用户已定事项（来自 .aicross/decided.md，作为约束）\n\n{text}\n", used_bytes
+
+
+def materials_already_include_decided(files, project):
+    if not files or not project:
+        return False
+    target = (Path(project) / ".aicross" / "decided.md").resolve()
+    for item in files:
+        try:
+            if Path(item).resolve() == target:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def build_prompt(kind, files, text_file, base=None, include_decided=False):
+    """冻结模板 + 显式提供的原始材料（显式指定 --with-decided 时附上已定事项）。
+    返回 (prompt, 材料名列表, 脱敏命中)。"""
     material, names = read_materials(files, text_file, base)
     if not material.strip():
         inventory.fail("没有材料：用 --file 或 --text-file 给出要审的原始材料。")
-    body, hits = redact(material)
+    decided = ""
+    if include_decided and not materials_already_include_decided(files, base):
+        decided, _ = decided_section(base)
+        if decided:
+            names.append(".aicross/decided.md")
+    body, hits = redact(f"{material}\n{decided}" if decided else material)
     return f"{TEMPLATES[ENGINE_KINDS.get(kind, kind)]}{TWO_CLASS}{NUMERICAL_REVIEW}{HONEST}{NO_TOOLS}\n\n{body}", names, hits
 
 
@@ -164,7 +204,8 @@ def build_prompt(kind, files, text_file, base=None):
 
 def base_result():
     return {"status": "error", "answer": "", "tokens_in": 0, "tokens_out": 0, "cache_read": 0,
-            "identity": "", "exit_code": None, "error": "", "raw": "", "stderr": "", "thinking": None, "usage": []}
+            "identity": "", "exit_code": None, "error": "", "raw": "", "stderr": "", "thinking": None,
+            "usage": [], "isolation": None, "denied": []}
 
 
 def usage_part(model, input_uncached, cache_read, cache_write, output):
@@ -730,6 +771,41 @@ def _contains_output_token_limit(*texts):
     return any("exceeded the output token limit" in (text or "").lower() for text in texts)
 
 
+def _prepare_agy_blind_gemini_dir(slot_dir):
+    slot_name = Path(slot_dir).name
+    gemini_dir = inventory.data_root() / "agy-blind-gemini" / slot_name
+    cli_root = gemini_dir / "antigravity-cli"
+    for stale in ("conversations", "brain", "annotations", "log", "cache"):
+        shutil.rmtree(cli_root / stale, ignore_errors=True)
+    settings_dir = cli_root / "aicross-readonly"
+    settings_dir.mkdir(parents=True, exist_ok=True)
+    payload = {"toolPermission": "strict", "permissions": {"deny": list(AGY_READONLY_DENY)}}
+    user_cfg = inventory.read_json(Path.home() / ".gemini" / "antigravity-cli" / "settings.json")
+    if isinstance(user_cfg, dict) and isinstance(user_cfg.get("gcp"), dict):
+        payload["gcp"] = user_cfg["gcp"]
+    temp_file = settings_dir / f".settings-{uuid.uuid4().hex}.tmp"
+    write_utf8(temp_file, json.dumps(payload, ensure_ascii=False, indent=2))
+    os.replace(temp_file, settings_dir / "settings.json")
+    temp_dir = inventory.data_root() / "acp-tmp" / f"blind-{slot_name}"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    return gemini_dir, temp_dir
+
+
+def _run_agy_blind_acp(pick, sent_prompt, slot_dir, timeout, thinking):
+    gemini_dir, temp_dir = _prepare_agy_blind_gemini_dir(slot_dir)
+    cmd = [
+        exe(pick), "acp", "--stdio",
+        "--gemini-dir", str(gemini_dir),
+        "--cli_dir_name", "aicross-readonly",
+        "--include-default-customizations=false",
+    ]
+    env = inventory.child_env({"AI_CROSS_PEER": "1", "TEMP": str(temp_dir), "TMP": str(temp_dir)})
+    return acp_client.prompt_once(
+        cmd, str(slot_dir), sent_prompt, timeout,
+        model=pick.get("model"), thinking=thinking, env=env, allow_read_in_cwd=True,
+    )
+
+
 def call_agy(pick, prompt, cwd, timeout, thinking, blind=True, tools=False):
     out = base_result()
     agy_1_5 = agy_supports_1_5(pick)
@@ -743,13 +819,13 @@ def call_agy(pick, prompt, cwd, timeout, thinking, blind=True, tools=False):
         cmd.extend(["--project", "aicross"])
     settings_path = None
     try:
-        if agy_1_5:
-            scratch = inventory.data_root() / "scratch"
-            scratch.mkdir(parents=True, exist_ok=True)
-            settings_path = scratch / f"agy-readonly-{uuid.uuid4().hex}.json"
-            write_utf8(settings_path, json.dumps({"permissions": {"deny": list(AGY_READONLY_DENY)}}, ensure_ascii=False))
-            cmd.extend(["--settings", str(settings_path)])
         if tools:
+            if agy_1_5:
+                scratch = inventory.data_root() / "scratch"
+                scratch.mkdir(parents=True, exist_ok=True)
+                settings_path = scratch / f"agy-readonly-{uuid.uuid4().hex}.json"
+                write_utf8(settings_path, json.dumps({"permissions": {"deny": list(AGY_READONLY_DENY)}}, ensure_ascii=False))
+                cmd.extend(["--settings", str(settings_path)])
             sent_prompt = f"{prompt}\n\n{AGY_READONLY_NOTE}" if agy_1_5 else prompt
             line = json.dumps({"event": "user", "message": {"role": "user", "content": sent_prompt}}, ensure_ascii=False) + "\n"
             out["exit_code"], out["raw"], out["stderr"], err = run_process(cmd, cwd, timeout + 30, line)
@@ -763,6 +839,35 @@ def call_agy(pick, prompt, cwd, timeout, thinking, blind=True, tools=False):
                     # 材料改走文件时，模板里那句「不要使用任何工具」与「先读 REQUEST.md」相抵，换成只许读这一个文件
                     write_utf8(slot_dir / "REQUEST.md", prompt.replace(NO_TOOLS, NO_TOOLS_FILE))
                     sent_prompt = f"完整任务与待审材料在当前目录的 REQUEST.md，请先完整读取后再按其要求作答。\n\n{AGY_READONLY_NOTE}"
+                if blind and agy_1_5 and pick.get("isolation") == "full":
+                    got = _run_agy_blind_acp(pick, sent_prompt, slot_dir, timeout, thinking)
+                    if got["answer"].strip() and not got["error"]:
+                        out["answer"] = got["answer"]
+                        out["identity"] = got["model"]
+                        out["thinking"] = got["thinking"] or thinking
+                        out["raw"] = "\n".join(got["log"])
+                        out["stderr"] = got["stderr"]
+                        out["denied"] = got["denied"]
+                        out["isolation"] = "full"
+                        usage = got["usage"]
+                        if usage:
+                            out["cache_read"] = int(usage.get("cachedReadTokens") or usage.get("cacheReadTokens") or 0)
+                            out["tokens_in"] = int(usage.get("inputTokens") or 0)
+                            out["tokens_out"] = int(usage.get("outputTokens") or 0)
+                        return out
+                    if got["error_kind"] in ("timeout", "auth"):
+                        out["stderr"] = got["stderr"]
+                        out["raw"] = "\n".join(got["log"])
+                        out["isolation"] = "partial"
+                        out["error"] = f"超过 {timeout} 秒没有返回" if got["error_kind"] == "timeout" else got["error"]
+                        return out
+                    out["isolation"] = "partial"
+                if agy_1_5:
+                    scratch = inventory.data_root() / "scratch"
+                    scratch.mkdir(parents=True, exist_ok=True)
+                    settings_path = scratch / f"agy-readonly-{uuid.uuid4().hex}.json"
+                    write_utf8(settings_path, json.dumps({"permissions": {"deny": list(AGY_READONLY_DENY)}}, ensure_ascii=False))
+                    cmd.extend(["--settings", str(settings_path)])
                 line = json.dumps({"event": "user", "message": {"role": "user", "content": sent_prompt}}, ensure_ascii=False) + "\n"
                 out["exit_code"], out["raw"], out["stderr"], err = run_process(cmd, str(slot_dir), timeout + 30, line)
     finally:
@@ -879,7 +984,8 @@ def record_usage(pick, out, project, run_id):
 def call(pick, prompt, cwd, timeout, thinking, prompt_file, blind=True, tools=False, project=None, run_id=None):
     """跑一路并补齐状态。返回的 dict 里 status 为 ok / error / timeout / skipped / identity_mismatch。"""
     runner = runner_for(pick)
-    if thinking == "xhigh" and pick["channel"].split(":", 1)[0] not in ("codex", "pi", "acp"):
+    base_channel = pick["channel"].split(":", 1)[0]
+    if thinking == "xhigh" and base_channel not in ("codex", "pi", "acp", "agy"):
         thinking = "high"
     started = datetime.now().astimezone()
     t0 = time.time()
@@ -897,7 +1003,12 @@ def call(pick, prompt, cwd, timeout, thinking, prompt_file, blind=True, tools=Fa
         out["status"] = "ok"
         served = norm_model(out["identity"])
         asked = norm_model(pick["model"])
-        if served and served != asked and KNOWN_ALIASES.get(asked) != served:
+        same_served = (
+            acp_client.same_model(served, asked)
+            if base_channel == "agy"
+            else (served == asked or KNOWN_ALIASES.get(asked) == served)
+        )
+        if served and not same_served:
             out["status"] = "identity_mismatch"  # 端点换了模型应答，这一路不算数
             out["error"] = f"请求 {pick['model']}，实际应答的是 {out['identity']}"
     out.update(started_at=started.isoformat(timespec="seconds"),
@@ -1088,9 +1199,9 @@ def write_trace(project, stamp, pick, out, prompt, materials, redacted, workdir,
         "provider": pick["channel"].split(":", 1)[1] if ":" in pick["channel"] else "",
         "model": pick["model"], "vendor": pick["vendor"],
         "billing_source": pick.get("billing_source") or BILLING_TEXT.get(pick.get("billing"), ""),
-        "role": role, "tier": TIER_TEXT[pick["tier"]], "thinking": THINK_TEXT[out["thinking"]],
+        "role": role, "tier": TIER_TEXT[pick["tier"]], "thinking": THINK_TEXT.get(out["thinking"], out["thinking"] or ""),
         "visibility": "盲" if blind else "共享",
-        "isolation": "完整" if blind and pick.get("isolation") == "full" else "部分",
+        "isolation": "完整" if blind and (out.get("isolation") or pick.get("isolation")) == "full" else "部分",
         "workdir": str(workdir), "materials": materials, "redacted": redacted, "truncated": False,
         "status": out["status"], "started_at": out["started_at"], "ended_at": out["ended_at"],
         "duration_ms": out["duration_ms"], "tokens_in": out["tokens_in"], "tokens_out": out["tokens_out"],
@@ -1241,7 +1352,8 @@ def wait_hint(args, picked):
 def cmd_review(args):
     data = inventory.load_manifest()
     project = Path(args.project) if args.project else guess_project(args.file)
-    prompt, materials, hits = build_prompt(args.kind, args.file, args.text_file, project)
+    include_decided = bool(getattr(args, "with_decided", False))
+    prompt, materials, hits = build_prompt(args.kind, args.file, args.text_file, project, include_decided=include_decided)
     chosen = select(args, data)
     picked, notes = override_model(chosen["picked"], getattr(args, "model", None)), chosen["notes"]
     size = len(prompt.encode("utf-8"))
@@ -1289,7 +1401,8 @@ def cmd_review(args):
                    project=project, run_id=stamp)
         trace = write_trace(project, stamp, pick, out, prompt, materials, redacted, workdir, "验证")
         out["trace"] = trace.relative_to(project).as_posix()  # 相对项目目录，汇总里直接引用
-        out["independence"] = independence(pick, chosen.get("author_vendor"), chosen.get("no_author", False))
+        effective_pick = dict(pick, isolation=out.get("isolation") or pick.get("isolation"))
+        out["independence"] = independence(effective_pick, chosen.get("author_vendor"), chosen.get("no_author", False))
         return out
 
     with ThreadPoolExecutor(max_workers=len(picked)) as pool:
@@ -1380,8 +1493,16 @@ def cmd_run(args):
     label_base = args.project or args.read_dir or os.getcwd()
     context, materials = read_materials(args.file, base=label_base)
     plan = getattr(args, "kind", "task") == "plan"
+    with_decided = bool(getattr(args, "with_decided", False))
+    no_decided = bool(getattr(args, "no_decided", False))
+    include_decided = with_decided if plan else (not no_decided)
+    decided, decided_bytes = ("", 0)
+    if include_decided and not materials_already_include_decided(args.file, label_base):
+        decided, decided_bytes = decided_section(label_base)
+        if decided:
+            materials.append(".aicross/decided.md")
     prompt, hits = redact(task.strip() + (f"\n\n{context}" if context else "") + (f"\n\n{PLAN_FORMAT}" if plan else "")
-                          + f"\n\n{HONEST}\n")
+                          + f"\n\n{HONEST}\n" + decided)
     redacted = sum(hits.values())
 
     default = data["roles"].get("executor")
@@ -1406,6 +1527,8 @@ def cmd_run(args):
                        f"inventory.py set --executor <条目>:low 设成默认。可选条目：{known}", 1)
     pick = override_model([inventory.describe(entry, tier)], getattr(args, "model", None))[0]
     notes = []
+    if decided_bytes and not with_decided:
+        notes.append(f"已附项目已定事项 .aicross/decided.md（{decided_bytes} 字节，可用 --no-decided 跳过）。")
     if pick["vendor"] == inventory.host_vendor_of(args.host, notes):
         notes.append(f"执行者与宿主同厂商（{pick['vendor']}）；宿主有内部通道时，用内部通道更省。")
     if pick["billing"] == "per-call":
@@ -1736,6 +1859,9 @@ def main():
     r.add_argument("--thinking", choices=["off", "low", "mid", "high", "xhigh"], default="high",
                    help="推理强度，对 codex、pi 与提供思考档的 ACP 通道生效；默认 high")
     r.add_argument("--project", help="记录写进哪个项目目录的 .aicross/runs/（默认当前目录）")
+    r_decided = r.add_mutually_exclusive_group()
+    r_decided.add_argument("--with-decided", action="store_true", help="显式附上项目 .aicross/decided.md（盲审默认不附）")
+    r_decided.add_argument("--no-decided", action="store_true", help="不附项目 .aicross/decided.md（默认）")
     r.add_argument("--timeout", type=int, help=f"每路最长等多少秒；默认 {DEFAULT_TIMEOUT}，agy {AGY_TIMEOUT}")
     r.add_argument("--json", action="store_true", help="结果按 JSON 输出")
     r.add_argument("--full", action="store_true", help="各路回答整篇显示；默认只显示「会出错」一节，其余在记录里")
@@ -1755,6 +1881,9 @@ def main():
     x.add_argument("--thinking", choices=["off", "low", "mid", "high", "xhigh"], default="low",
                    help="推理强度，对 codex、pi 与提供思考档的 ACP 通道生效；默认 low，链式或多步任务用 mid 以上")
     x.add_argument("--project", help="记录写进哪个项目目录的 .aicross/runs/（默认当前目录）")
+    x_decided = x.add_mutually_exclusive_group()
+    x_decided.add_argument("--with-decided", action="store_true", help="显式附上项目 .aicross/decided.md")
+    x_decided.add_argument("--no-decided", action="store_true", help="跳过自动附加的项目 .aicross/decided.md")
     x.add_argument("--timeout", type=int, help=f"最长等多少秒；默认 {DEFAULT_TIMEOUT}，agy {AGY_TIMEOUT}")
     x.add_argument("--json", action="store_true", help="结果按 JSON 输出")
     x.add_argument("--go", action="store_true", help="真的发送；不带它只出方案")

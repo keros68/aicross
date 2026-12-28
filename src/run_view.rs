@@ -85,6 +85,9 @@ pub fn spawn_open_window(run_id: &str) -> Result<(), String> {
 
 #[cfg(windows)]
 fn spawn_window_detached(exe: &Path, args: &[String]) -> Result<(), String> {
+    if crate::startup_env::host_reaps_descendants() {
+        return crate::engine::spawn_via_wmi_with_show(exe, args, 1).map(|_| ());
+    }
     use std::os::windows::ffi::OsStrExt;
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::CloseHandle;
@@ -1044,6 +1047,7 @@ mod tests {
             in_flight_node_ids: Vec::new(),
             notes: Vec::new(),
             read_only_task: false,
+            decided_mode: String::new(),
             updated_at: updated_at.into(),
         }
     }

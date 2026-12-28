@@ -242,11 +242,12 @@ impl ChannelParseError {
     }
 }
 
-/// `hardened`：这次调用带上了 [`BlindHardening`]（只对 kimi、codex 有意义）。
+/// `hardened`：这次调用带上了用户级配置与指令隔离（kimi `--agent-file`、
+/// codex `CODEX_HOME`、agy ACP `--gemini-dir` + `--include-default-customizations=false`）。
 pub fn isolation_for(agent: &str, blind: bool, hardened: bool) -> &'static str {
     let full = match normalize_agent(agent) {
         "claude" | "pi" => true,
-        "kimi" | "codex" => hardened,
+        "kimi" | "codex" | "agy" => hardened,
         _ => false,
     };
     if blind && full {
@@ -1578,13 +1579,12 @@ mod tests {
     }
 
     #[test]
-    fn kimi_and_codex_are_fully_isolated_only_when_hardened() {
-        for agent in ["kimi", "kimi-code", "codex"] {
+    fn kimi_codex_and_agy_are_fully_isolated_only_when_hardened() {
+        for agent in ["kimi", "kimi-code", "codex", "agy"] {
             assert_eq!(isolation_for(agent, true, false), "部分", "{agent}");
             assert_eq!(isolation_for(agent, true, true), "完整", "{agent}");
             assert_eq!(isolation_for(agent, false, true), "部分", "{agent}");
         }
-        assert_eq!(isolation_for("agy", true, true), "部分");
         assert_eq!(isolation_for("claude", true, false), "完整");
     }
 
