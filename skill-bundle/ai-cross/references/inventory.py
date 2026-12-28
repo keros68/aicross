@@ -308,6 +308,10 @@ def child_env(extra=None, original=_registry_env):
     if any(_temp_proxy_cert(env.get(key(name))) for name in SANDBOX_CA_VARS):
         fixes = {name: original(name) for name in SANDBOX_CA_VARS if _temp_proxy_cert(env.get(key(name)))}
         fixes = {k: (None if _temp_proxy_cert(v) else v) for k, v in fixes.items()}
+        git_params = env.get(key("GIT_CONFIG_PARAMETERS")) or ""
+        if "proxy_cert_" in git_params.lower():
+            before_git = original("GIT_CONFIG_PARAMETERS")
+            fixes["GIT_CONFIG_PARAMETERS"] = None if (before_git and "proxy_cert_" in before_git.lower()) else before_git
         for name in SANDBOX_PROXY_VARS:
             value, before = env.get(key(name)), original(name)
             if value and _loopback_proxy(value) and before != value:

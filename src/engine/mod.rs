@@ -3844,8 +3844,15 @@ fn active_runs(root: &Path) -> usize {
         .count()
 }
 
+pub(crate) fn host_name_reaps_descendants(host: Option<&str>) -> bool {
+    host.is_some_and(|h| matches!(h.trim().to_ascii_lowercase().as_str(), "agy" | "antigravity"))
+}
+
 pub(crate) fn start_dispatch(root: &Path, input: DispatchInput) -> Result<Value, StartError> {
-    start_dispatch_with(root, input, spawn_detached)
+    let force_escape = host_name_reaps_descendants(input.host.as_deref());
+    start_dispatch_with(root, input, move |exe, args| {
+        spawn_detached_for_host(exe, args, force_escape)
+    })
 }
 
 /// spawn 单独注入是为了测试退出码 3 的「后台进程起不来」来源（R2-12）。
@@ -3999,12 +4006,22 @@ fn fail_run_before_spawn(root: &Path, run: &EngineRun, message: &str) {
 /// bInheritHandles=FALSE，后台进程拿不到任何继承句柄。
 ///
 /// 宿主会在命令结束时结束它期间出现过的所有后代进程时（Antigravity 的 run_command，
-/// 识别依据见 startup_env::host_reaps_descendants），改经 WMI 创建：引擎的父进程是 WMI
-/// 服务，不是宿主的后代。2026-12-10 在 agy 1.5.27 里实测：直接拉起、加 CREATE_BREAKAWAY_FROM_JOB、
-/// 经中间进程转一手的三种都在命令结束后被结束（命令不在作业对象里），WMI 创建的存活。
-#[cfg(windows)]
+/// 识别依据见 startup_env::host_reaps_descendants 与显式传入的 `--host agy`），改经 WMI
+/// 创建：引擎的父进程是 WMI 服务，不是宿主的后代。2026-12-10 在 agy 1.5.27 里实测：直接拉起、
+/// 加 CREATE_BREAKAWAY_FROM_JOB、经中间进程转一手的三种都在命令结束后被结束（命令不在作业
+/// 对象里），WMI 创建的存活；agy 1.5.31+ 非沙箱命令不再注入临时证书，仍需走 WMI。
+#[cfg(all(windows, test))]
 fn spawn_detached(exe: &Path, args: &[String]) -> Result<u32, String> {
-    if crate::startup_env::host_reaps_descendants() {
+    spawn_detached_for_host(exe, args, false)
+}
+
+#[cfg(windows)]
+fn spawn_detached_for_host(
+    exe: &Path,
+    args: &[String],
+    force_wmi: bool,
+) -> Result<u32, String> {
+    if force_wmi || crate::startup_env::host_reaps_descendants() {
         return spawn_via_wmi(exe, args);
     }
     spawn_detached_direct(exe, args)
@@ -4105,6 +4122,15 @@ fn spawn_detached_direct(exe: &Path, args: &[String]) -> Result<u32, String> {
         let _ = CloseHandle(information.hProcess);
     }
     Ok(information.dwProcessId)
+}
+
+#[cfg(not(windows))]
+fn spawn_detached_for_host(
+    exe: &Path,
+    args: &[String],
+    _force_wmi: bool,
+) -> Result<u32, String> {
+    spawn_detached(exe, args)
 }
 
 #[cfg(not(windows))]

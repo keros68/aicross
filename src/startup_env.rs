@@ -34,8 +34,8 @@ pub(crate) fn prepare() {
 
 /// 宿主为命令注入的代理变量（Windows 不分大小写，两种写法都列上）。
 const PROXY_VARS: [&str; 4] = ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"];
-/// 宿主为命令注入的证书变量。Antigravity 1.5.25–1.5.27 的 run_command 会把它们全部
-/// 指向 %TEMP%\proxy_cert_*.pem（2026-12-10 实测清单）。
+/// 宿主为命令注入的证书变量。Antigravity 1.5.25–1.5.30 的全部命令、以及 1.5.31+ 开启沙箱或命中
+/// 插件凭据规则的命令会把它们指向 %TEMP%\proxy_cert_*.pem。
 const CA_VARS: [&str; 9] = [
     "AWS_CA_BUNDLE",
     "CURL_CA_BUNDLE",
@@ -47,11 +47,40 @@ const CA_VARS: [&str; 9] = [
     "REQUESTS_CA_BUNDLE",
     "SSL_CERT_FILE",
 ];
+/// Antigravity（agy CLI / 桌面端）运行命令时注入的宿主标识变量。
+/// agy 1.5.31 起非沙箱命令不再注入 proxy_cert_*.pem，但命令结束时仍会结束期间出现的所有后代进程。
+const AGY_HOST_VARS: [&str; 4] = [
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_TRAJECTORY_ID",
+    "ANTIGRAVITY_LS_VERSION",
+];
 
 /// 值是否指向宿主生成的临时证书 proxy_cert_*.pem。
 fn is_temp_proxy_cert(value: &str) -> bool {
     let name = value.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
     name.starts_with("proxy_cert_") && name.ends_with(".pem")
+}
+
+/// 值是否包含宿主生成的临时证书文件名（如 agy 1.6.1+ 注入的 GIT_CONFIG_PARAMETERS）。
+fn mentions_temp_proxy_cert(value: &str) -> bool {
+    value.to_ascii_lowercase().contains("proxy_cert_")
+}
+
+/// 是否处在会在命令结束时清退全部后代进程的宿主命令（Antigravity run_command）中。
+fn is_reaping_host_env(
+    current: impl Fn(&str) -> Option<String>,
+    has_temp_proxy_cert: bool,
+) -> bool {
+    if has_temp_proxy_cert {
+        return true;
+    }
+    AGY_HOST_VARS.iter().any(|name| {
+        current(name).is_some_and(|value| {
+            let trimmed = value.trim();
+            !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+        })
+    })
 }
 
 /// 值是否是本机回环地址上的代理。
@@ -80,6 +109,12 @@ fn sandbox_proxy_fixes(
             fixes.push((name, original(name).filter(|v| !is_temp_proxy_cert(v))));
         }
     }
+    if current("GIT_CONFIG_PARAMETERS").is_some_and(|v| mentions_temp_proxy_cert(&v)) {
+        fixes.push((
+            "GIT_CONFIG_PARAMETERS",
+            original("GIT_CONFIG_PARAMETERS").filter(|v| !mentions_temp_proxy_cert(v)),
+        ));
+    }
     for name in PROXY_VARS {
         let Some(value) = current(name) else { continue };
         let before = original(name);
@@ -91,11 +126,12 @@ fn sandbox_proxy_fixes(
 }
 
 /// 后台引擎与它拉起的各家 CLI 不走宿主的临时代理：那个代理随宿主的命令结束而关闭，
-/// 还会打断 wss 与部分 HTTPS 连接。只在识别出注入时才改，其余情况不碰环境。
+/// 还会打断 wss 与部分 HTTPS 连接。只在识别出注入时才改代理与证书变量，其余情况不碰环境；
+/// 后代进程清退标记则同时覆盖未注入临时证书的 Antigravity 会话（agy 1.5.31+）。
 fn undo_sandbox_proxy() {
     let fixes = sandbox_proxy_fixes(|name| std::env::var(name).ok(), original_env);
-    if !fixes.is_empty() {
-        SANDBOXED.store(true, std::sync::atomic::Ordering::Relaxed);
+    if is_reaping_host_env(|name| std::env::var(name).ok(), !fixes.is_empty()) {
+        REAPING_HOST.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     for (name, value) in fixes {
         // 单线程阶段，没有并发读环境变量的线程。
@@ -282,13 +318,13 @@ fn network_env_from_claude_settings(settings: &serde_json::Value) -> Vec<(String
         .collect()
 }
 
-static SANDBOXED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REAPING_HOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// 本进程是否从会注入临时代理的宿主命令里启动（目前只认出 Antigravity 的 run_command）。
-/// 这类宿主在命令结束时还会结束期间出现的所有后代进程，后台引擎要换一种方式创建。
+/// 本进程是否从会在命令结束时结束全部后代进程的宿主命令里启动（Antigravity 的 run_command，
+/// 无论是否注入了临时代理证书）。Windows 上据此改经 WMI 创建后台引擎。
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn host_reaps_descendants() -> bool {
-    SANDBOXED.load(std::sync::atomic::Ordering::Relaxed)
+    REAPING_HOST.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// 用户原本的环境变量值：Windows 先读用户级、再读系统级注册表；其他系统拿不到原值。
@@ -468,8 +504,9 @@ mod unix {
 #[cfg(test)]
 mod tests {
     use super::{
-        append_missing, dispatch_proxy_plan, network_env_from_claude_settings, normalize_dispatch_proxy,
-        parse_proxy_server, sandbox_proxy_fixes, system_proxy_state, DispatchProxy, SystemProxy,
+        append_missing, dispatch_proxy_plan, is_reaping_host_env,
+        network_env_from_claude_settings, normalize_dispatch_proxy, parse_proxy_server,
+        sandbox_proxy_fixes, system_proxy_state, DispatchProxy, SystemProxy,
     };
 
     #[test]
@@ -582,6 +619,32 @@ mod tests {
             sandbox_proxy_fixes(current, original),
             vec![("SSL_CERT_FILE", Some("/etc/ssl/corp.pem".to_string())), ("http_proxy", None)]
         );
+    }
+
+    #[test]
+    fn agy_git_config_parameters_with_temp_cert_is_cleaned() {
+        let cert = r"C:\Temp\proxy_cert_88.pem";
+        let current = env(&[
+            ("SSL_CERT_FILE", cert),
+            ("GIT_CONFIG_PARAMETERS", "'http.sslCAInfo=C:\\Temp\\proxy_cert_88.pem'"),
+        ]);
+        assert_eq!(
+            sandbox_proxy_fixes(current, env(&[])),
+            vec![("SSL_CERT_FILE", None), ("GIT_CONFIG_PARAMETERS", None)]
+        );
+    }
+
+    #[test]
+    fn reaping_host_detected_from_antigravity_env_without_temp_cert() {
+        assert!(is_reaping_host_env(env(&[("ANTIGRAVITY_AGENT", "1")]), false));
+        assert!(is_reaping_host_env(env(&[("ANTIGRAVITY_CONVERSATION_ID", "conv-1")]), false));
+        assert!(is_reaping_host_env(env(&[("ANTIGRAVITY_TRAJECTORY_ID", "traj-1")]), false));
+        assert!(is_reaping_host_env(env(&[("ANTIGRAVITY_LS_VERSION", "cli-1.6.4")]), false));
+        assert!(is_reaping_host_env(env(&[]), true));
+        assert!(!is_reaping_host_env(env(&[]), false));
+        assert!(!is_reaping_host_env(env(&[("ANTIGRAVITY_AGENT", "0")]), false));
+        assert!(!is_reaping_host_env(env(&[("ANTIGRAVITY_AGENT", "false")]), false));
+        assert!(!is_reaping_host_env(env(&[("ANTIGRAVITY_AGENT", "  ")]), false));
     }
 
     fn dirs(items: &[&str]) -> Vec<String> {

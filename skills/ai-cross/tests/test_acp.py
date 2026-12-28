@@ -206,11 +206,13 @@ class TestChildEnv(unittest.TestCase):
     def test_injection_is_undone_and_user_proxy_restored(self):
         cert = os.path.join(tempfile.gettempdir(), "proxy_cert_42.pem")
         env = self.env_with({"HTTPS_PROXY": "http://127.0.0.1:53111", "npm_config_cafile": cert,
-                             "PIP_CERT": cert, "ALL_PROXY": "http://127.0.0.1:7890"},
+                             "PIP_CERT": cert, "GIT_CONFIG_PARAMETERS": f"'http.sslCAInfo={cert}'",
+                             "ALL_PROXY": "http://127.0.0.1:7890"},
                             original={"HTTPS_PROXY": "http://127.0.0.1:7890"})
         self.assertEqual(self.get(env, "HTTPS_PROXY"), "http://127.0.0.1:7890")
         self.assertIsNone(self.get(env, "npm_config_cafile"))
         self.assertIsNone(self.get(env, "PIP_CERT"))
+        self.assertIsNone(self.get(env, "GIT_CONFIG_PARAMETERS"))
         self.assertEqual(self.get(env, "ALL_PROXY"), "http://127.0.0.1:7890")
         self.assertEqual(env["AI_CROSS_PEER"], "1")
 

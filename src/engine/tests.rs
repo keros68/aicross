@@ -286,6 +286,17 @@ fn spawn_detached_missing_exe_is_error() {
     assert!(spawn_detached(missing, &[]).is_err());
 }
 
+#[test]
+fn host_name_reaps_descendants_matches_agy_aliases() {
+    assert!(host_name_reaps_descendants(Some("agy")));
+    assert!(host_name_reaps_descendants(Some(" AGY ")));
+    assert!(host_name_reaps_descendants(Some("antigravity")));
+    assert!(!host_name_reaps_descendants(None));
+    assert!(!host_name_reaps_descendants(Some("")));
+    assert!(!host_name_reaps_descendants(Some("claude")));
+    assert!(!host_name_reaps_descendants(Some("codex")));
+}
+
 // ── R1-6：run 文件写竞态 ──────────────────────────────────────────────────
 
 #[test]
