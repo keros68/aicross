@@ -54,16 +54,29 @@ export function DiffViewer({ runId, nodeId, artifacts }: Props) {
   const [selection, setSelection] = useState<PendingSelection | null>(null);
   const [draftBody, setDraftBody] = useState('');
   const [comments, setComments] = useState<DiffComment[]>([]);
+  const [commentsStale, setCommentsStale] = useState(false);
   const [copyFeedback, setCopyFeedback] = useState('');
   const [manualCopyText, setManualCopyText] = useState('');
+  const [boundVersion, setBoundVersion] = useState(() => `${runId}:${nodeId}:${artifacts.candidateCommit ?? ''}:${artifacts.diff.length}`);
 
-  // 当候选提交或 diff 正文刷新变化时清空旧批注与选中行，防止旧行号错绑到新提交号。
+  // 切换不同派发/节点时重置状态；同一节点刷新出新候选提交或 diff 时保留已有批注并标为待核对，不静默清空用户输入。
   useEffect(() => {
-    setComments([]);
-    setSelection(null);
-    setDraftBody('');
-    setManualCopyText('');
-  }, [runId, nodeId, artifacts.candidateCommit, artifacts.diff]);
+    const nextVersion = `${runId}:${nodeId}:${artifacts.candidateCommit ?? ''}:${artifacts.diff.length}`;
+    if (nextVersion === boundVersion) return;
+    const sameNode = boundVersion.startsWith(`${runId}:${nodeId}:`);
+    setBoundVersion(nextVersion);
+    if (!sameNode) {
+      setComments([]);
+      setCommentsStale(false);
+      setSelection(null);
+      setDraftBody('');
+      setManualCopyText('');
+    } else {
+      setSelection(null);
+      setManualCopyText('');
+      setCommentsStale((prev) => prev || comments.length > 0);
+    }
+  }, [runId, nodeId, artifacts.candidateCommit, artifacts.diff, boundVersion, comments.length]);
 
   const cli = useMemo(() => worktreeCliCommands(runId, nodeId), [runId, nodeId]);
 
@@ -274,7 +287,24 @@ export function DiffViewer({ runId, nodeId, artifacts }: Props) {
 
       {comments.length > 0 && (
         <div className="diff-comment-list">
-          <div className="diff-comment-list-title">批注清单 · {comments.length} 条（只读导出，不直接派发）</div>
+          <div className="diff-comment-list-title">
+            批注清单 · {comments.length} 条（只读导出，不直接派发）
+            {commentsStale && ' · 候选内容已刷新，请核对行号或清空'}
+          </div>
+          {commentsStale && (
+            <div className="diff-toolbar-actions">
+              <button
+                type="button"
+                className="btn small"
+                onClick={() => {
+                  setComments([]);
+                  setCommentsStale(false);
+                }}
+              >
+                清空过期批注
+              </button>
+            </div>
+          )}
           <ul>
             {comments.map((comment) => (
               <li key={comment.id} className="diff-comment-item">

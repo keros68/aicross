@@ -95,13 +95,21 @@ export function remapCommentLines(
   const newMidStart = prefix;
   const newMidEnd = newLines.length - suffix;
 
-  // 2) 严格位于变动窗口之前：行号完全不变
+  // 2) 严格位于变动窗口之前：行号不变；若紧贴变动边界且旧文本中存在重复片段，拒绝猜测（如删除相邻两行相同 `return 0` 之一）。
   if (anchorEnd0 <= oldMidStart) {
+    const touchesEditBoundary = anchorEnd0 === oldMidStart && oldMidStart < oldMidEnd;
+    if (touchesEditBoundary && countOccurrences(oldLines, oldSlice, 0, oldLines.length).count > 1) {
+      return null;
+    }
     return { startLine: start, endLine: end, confidence: 'exact' };
   }
 
-  // 3) 严格位于变动窗口之后：按行数净变化量精确平移
+  // 3) 严格位于变动窗口之后：按行数净变化量精确平移；紧贴变动边界且重复时同样拒猜。
   if (anchorStart0 >= oldMidEnd) {
+    const touchesEditBoundary = anchorStart0 === oldMidEnd && oldMidStart < oldMidEnd;
+    if (touchesEditBoundary && countOccurrences(oldLines, oldSlice, 0, oldLines.length).count > 1) {
+      return null;
+    }
     const delta = newLines.length - oldLines.length;
     return {
       startLine: start + delta,

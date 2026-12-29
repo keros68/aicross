@@ -41,7 +41,7 @@ describe('diff-export', () => {
     expect(cli.merge).toBe('aicross merge r1 n1');
     expect(cli.discardPreview).toBe('aicross discard r1 n1');
     expect(cli.discardConfirm).toBe('aicross discard r1 n1 --yes');
-    const quoted = worktreeCliCommands('r 1', "n'1\nrm");
-    expect(quoted.merge).toBe("aicross merge 'r 1' 'n''1rm'");
+    const quoted = worktreeCliCommands('r 1', '--bad"id\nrm');
+    expect(quoted.merge).toBe('aicross merge "r 1" "--bad\\"idrm"');
   });
 });

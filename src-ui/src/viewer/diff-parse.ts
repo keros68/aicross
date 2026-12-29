@@ -36,7 +36,7 @@ export interface DiffFile {
 
 const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/;
 
-/** 解码 Git C 风格转义路径（如 `"a/\346\226\207\346\241\243.md"` → `a/文档.md`）。 */
+/** 解码 Git C 风格转义路径（如 `"a/\346\226\207\346\241\243.md"` → `a/文档.md`），完整保留非 BMP Unicode 码点。 */
 export function unescapeGitPath(raw: string): string {
   const trimmed = raw.trim();
   if (!(trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2)) {
@@ -45,11 +45,20 @@ export function unescapeGitPath(raw: string): string {
   const inner = trimmed.slice(1, -1);
   const bytes: number[] = [];
   const encoder = new TextEncoder();
+  let literal = '';
+  const flushLiteral = () => {
+    if (literal === '') return;
+    for (const b of encoder.encode(literal)) {
+      bytes.push(b);
+    }
+    literal = '';
+  };
   for (let i = 0; i < inner.length; i += 1) {
     const ch = inner[i];
     if (ch === '\\' && i + 1 < inner.length) {
       const next = inner[i + 1];
       if (next >= '0' && next <= '7') {
+        flushLiteral();
         let oct = next;
         let consumed = 1;
         while (
@@ -73,15 +82,15 @@ export function unescapeGitPath(raw: string): string {
         '\\': 0x5c,
       };
       if (next in map) {
+        flushLiteral();
         bytes.push(map[next]);
         i += 1;
         continue;
       }
     }
-    for (const b of encoder.encode(ch)) {
-      bytes.push(b);
-    }
+    literal += ch;
   }
+  flushLiteral();
   return new TextDecoder('utf-8', { fatal: false }).decode(new Uint8Array(bytes));
 }
 

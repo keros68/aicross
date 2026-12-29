@@ -899,13 +899,14 @@ fn detect_http200_error_envelope(map: &serde_json::Map<String, Value>) -> Option
     {
         return None;
     }
-    // 只拦截无歧义的上游 API 错误信封（要求含明确的 HTTP >= 400 状态码或标准 API error type）。
-    let top_http_err = map
-        .get("code")
-        .or_else(|| map.get("statusCode"))
-        .or_else(|| map.get("status_code"))
-        .and_then(Value::as_i64)
-        .is_some_and(|c| c >= 400);
+    // 只拦截无歧义的上游 API 错误信封（HTTP 状态码严格限定 400..=599，避免误杀业务 code=1001/20000）。
+    let http_err_code = |obj: &serde_json::Map<String, Value>| {
+        ["code", "statusCode", "status_code", "status"]
+            .iter()
+            .filter_map(|k| obj.get(*k).and_then(Value::as_i64))
+            .any(|c| (400..=599).contains(&c))
+    };
+    let top_http_err = http_err_code(map);
     let is_api_error_type = |s: &str| {
         let lower = s.trim().to_ascii_lowercase();
         lower.ends_with("_error")
@@ -913,6 +914,7 @@ fn detect_http200_error_envelope(map: &serde_json::Map<String, Value>) -> Option
                 lower.as_str(),
                 "insufficient_quota"
                     | "rate_limit_exceeded"
+                    | "model_not_found"
                     | "overloaded"
                     | "service_unavailable"
                     | "bad_gateway"
@@ -922,37 +924,31 @@ fn detect_http200_error_envelope(map: &serde_json::Map<String, Value>) -> Option
             )
     };
     if let Some(Value::Object(inner)) = map.get("error") {
-        let msg = inner
-            .get("message")
-            .or_else(|| inner.get("msg"))
-            .or_else(|| inner.get("detail"))
-            .and_then(Value::as_str)
+        let msg = ["message", "msg", "detail"]
+            .iter()
+            .filter_map(|k| inner.get(*k).and_then(Value::as_str))
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let inner_http_err = inner
-            .get("code")
-            .or_else(|| inner.get("status"))
-            .or_else(|| inner.get("statusCode"))
-            .and_then(Value::as_i64)
-            .is_some_and(|c| c >= 400);
-        let inner_api_type = inner
-            .get("type")
-            .or_else(|| inner.get("code"))
-            .and_then(Value::as_str)
-            .is_some_and(is_api_error_type);
-        if (top_http_err || inner_http_err || inner_api_type) && msg.is_some() {
-            return msg.map(|m| m.chars().take(240).collect());
+            .find(|s| !s.is_empty());
+        let inner_http_err = http_err_code(inner);
+        let inner_api_type = ["type", "code"]
+            .iter()
+            .filter_map(|k| inner.get(*k).and_then(Value::as_str))
+            .find(|s| is_api_error_type(s));
+        if top_http_err || inner_http_err || inner_api_type.is_some() {
+            if let Some(m) = msg {
+                return Some(m.chars().take(240).collect());
+            }
+            if let Some(t) = inner_api_type {
+                return Some(t.to_string());
+            }
         }
     }
-    if top_http_err {
-        if let Some(msg) = map
-            .get("message")
-            .or_else(|| map.get("msg"))
-            .or_else(|| map.get("detail"))
-            .or_else(|| map.get("error"))
-            .and_then(Value::as_str)
+    if top_http_err || map.get("type").and_then(Value::as_str) == Some("error") {
+        if let Some(msg) = ["message", "msg", "detail", "error"]
+            .iter()
+            .filter_map(|k| map.get(*k).and_then(Value::as_str))
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .find(|s| !s.is_empty())
         {
             return Some(msg.chars().take(240).collect());
         }
@@ -1203,6 +1199,8 @@ fn parse_codex(result: &ProcessResult) -> Result<ChannelOutput, String> {
                     return Err("Codex 输出因达到 token 上限被截断".into());
                 }
                 turn_completed = true;
+                // 正常完成回合，清除此前可能出现过的可恢复重连错误；若后续再出现 error 则仍会报错。
+                soft_stream_error = None;
                 let usage = value.get("usage").unwrap_or(&Value::Null);
                 output.usage.input = usage
                     .get("input_tokens")
@@ -1223,19 +1221,14 @@ fn parse_codex(result: &ProcessResult) -> Result<ChannelOutput, String> {
     if let Some(err) = hard_turn_error {
         return Err(err);
     }
+    if let Some(err) = soft_stream_error {
+        return Err(err);
+    }
     output.text = output.text.trim().to_string();
-    // 若中途出现过可恢复重连错误但最终 turn.completed 成功产出正文，保留结果不作废。
     if output.text.is_empty() {
-        if let Some(err) = soft_stream_error {
-            return Err(err);
-        }
         return Err(nonempty_error(result, "Codex 未返回正文"));
     }
-    if !turn_completed {
-        if let Some(err) = soft_stream_error {
-            return Err(err);
-        }
-    }
+    let _ = turn_completed;
     Ok(output)
 }
 
@@ -2308,6 +2301,8 @@ mod tests {
         assert!(check_deterministic_output_quality(r#"{"ok":true,"error":"历史错误已处理"}"#).is_ok());
         assert!(check_deterministic_output_quality(r#"{"success":false,"message":"样品未通过质检"}"#).is_ok());
         assert!(check_deterministic_output_quality(r#"{"error":{"code":0,"message":"无错误"}}"#).is_ok());
+        assert!(check_deterministic_output_quality(r#"{"code":20000,"message":"success"}"#).is_ok());
+        assert!(check_deterministic_output_quality(r#"{"code":1001,"message":"样品编号已登记"}"#).is_ok());
         // 明确上游 HTTP 200 API 错误信封拦截
         let env_err = check_deterministic_output_quality(
             r#"{"error":{"message":"insufficient quota","type":"insufficient_quota"}}"#,
@@ -2316,6 +2311,18 @@ mod tests {
         assert!(env_err.contains("错误信封"), "{env_err}");
         assert!(
             check_deterministic_output_quality(r#"{"code":502,"message":"upstream bad gateway"}"#)
+                .is_err()
+        );
+        assert!(
+            check_deterministic_output_quality(r#"{"error":{"type":null,"code":"model_not_found","message":"unavailable"}}"#)
+                .is_err()
+        );
+        assert!(
+            check_deterministic_output_quality(r#"{"error":{"type":"insufficient_quota"}}"#)
+                .is_err()
+        );
+        assert!(
+            check_deterministic_output_quality(r#"{"type":"error","message":"upstream bad gateway"}"#)
                 .is_err()
         );
         // Codex 中途重连错误后若 turn.completed 成功产出正文，应保留结果不作废

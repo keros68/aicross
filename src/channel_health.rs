@@ -131,19 +131,49 @@ pub(crate) fn classify_failure(
 
 fn classify_quota_hit(combined: &str, hit: Option<QuotaHit>) -> (ErrorClass, Option<QuotaHit>) {
     let lower = combined.to_ascii_lowercase();
+    let has_http_402 = [
+        "http 402",
+        "http/1.1 402",
+        "http/2 402",
+        "status 402",
+        "status: 402",
+        "\"status\":402",
+        "\"statuscode\":402",
+        "402 payment",
+        "error 402",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker));
+
+    let has_concurrency_or_burst = [
+        "concurrent",
+        "concurrency",
+        "too many requests",
+        "requests per minute",
+        "tokens per minute",
+        "per minute",
+        "rpm",
+        "tpm",
+        "burst",
+        "并发",
+        "频率",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker) || combined.contains(marker));
+
     let hard_quota_or_balance = hit.as_ref().is_some_and(|h| h.reason == "balance")
+        || has_http_402
         || [
             "insufficient balance",
             "insufficient_quota",
-            "quota exceeded",
             "exceeded your current quota",
             "credit balance is too low",
-            "402",
             "欠费",
             "余额不足",
         ]
         .iter()
-        .any(|marker| lower.contains(marker) || combined.contains(marker));
+        .any(|marker| lower.contains(marker) || combined.contains(marker))
+        || (lower.contains("quota exceeded") && !has_concurrency_or_burst);
 
     let has_cycle_or_balance = hard_quota_or_balance
         || hit.as_ref().is_some_and(|h| h.resets_at.is_some())
@@ -163,21 +193,6 @@ fn classify_quota_hit(combined: &str, hit: Option<QuotaHit>) -> (ErrorClass, Opt
         ]
         .iter()
         .any(|marker| lower.contains(marker) || combined.contains(marker));
-
-    let has_concurrency_or_burst = [
-        "concurrent",
-        "concurrency",
-        "too many requests",
-        "requests per minute",
-        "tokens per minute",
-        "rpm",
-        "tpm",
-        "burst",
-        "并发",
-        "频率",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker) || combined.contains(marker));
 
     // 无明确周期重置时刻、且非硬余额/配额耗尽（或显式提及并发/瞬时限流）→ 归类为瞬时 429。
     if !has_cycle_or_balance
@@ -215,6 +230,8 @@ fn is_local_or_request_error(error_msg: &str, _raw_stderr: &str) -> bool {
         "context_length_exceeded",
         "未找到可执行文件",
         "可执行文件不存在",
+        "冻结 worktree 候选快照失败",
+        "写入派发意图失败",
     ];
     if local_markers.iter().any(|marker| error_msg.contains(marker))
         || (error_msg.starts_with("启动 ") && error_msg.contains("失败："))
@@ -369,7 +386,21 @@ fn update_health_store<T>(
     mutate: impl FnOnce(&mut ChannelHealthStore) -> T,
 ) -> Result<T, String> {
     let _lock = FileLock::acquire(&health_lock_file(root), HEALTH_LOCK_TIMEOUT)?;
-    let mut store = load_health_store_strict(root)?;
+    let mut store = match load_health_store_strict(root) {
+        Ok(store) => store,
+        Err(_) => {
+            // 文件损坏时改名备份后自愈重建，避免冷却机制永久卡死。
+            let path = health_file(root);
+            if path.exists() {
+                let backup = root.join(format!(
+                    "channel-health.json.corrupt.{}",
+                    Local::now().timestamp()
+                ));
+                let _ = fs::rename(&path, &backup);
+            }
+            ChannelHealthStore::default()
+        }
+    };
     let out = mutate(&mut store);
     save_health_store_unlocked(root, &store)?;
     Ok(out)
@@ -397,76 +428,40 @@ fn now_rfc3339_at(now_ms: i64) -> String {
         .unwrap_or_else(|| Local::now().to_rfc3339_opts(SecondsFormat::Secs, false))
 }
 
-/// 写入健康记录前先脱敏并截断：绝不把 API key、Bearer token、URL 凭据或查询参数落盘。
+/// 写入健康记录前用正则做全文脱敏并截断：覆盖 JSON 引号内凭据、Bearer token、URL 凭据与查询参数。
 fn truncate_reason(text: &str) -> String {
-    let mut cleaned = String::with_capacity(text.len().min(200));
-    let mut chars = text.trim().chars().peekable();
-    while let Some(ch) = chars.next() {
-        cleaned.push(ch);
-        if cleaned.len() > 400 {
-            break;
-        }
-    }
-    // 1) 脱敏 URL 中的 user:pass@ 与 ?query
-    let mut sanitized = String::with_capacity(cleaned.len());
-    for token in cleaned.split_whitespace() {
-        if !sanitized.is_empty() {
-            sanitized.push(' ');
-        }
-        let lower = token.to_ascii_lowercase();
-        if lower.starts_with("sk-")
-            || lower.starts_with("aiza")
-            || lower.starts_with("ghp_")
-            || lower.starts_with("xoxb-")
-            || lower.contains("api_key=")
-            || lower.contains("apikey=")
-            || lower.contains("token=")
-            || lower.contains("secret=")
-            || lower.contains("authorization:")
-        {
-            sanitized.push_str("[REDACTED]");
-            continue;
-        }
-        if let Some(scheme_pos) = token.find("://") {
-            let head = &token[..scheme_pos + 3];
-            let mut rest = &token[scheme_pos + 3..];
-            if let Some(at_pos) = rest.find('@') {
-                if !rest[..at_pos].contains('/') {
-                    rest = &rest[at_pos + 1..];
-                }
-            }
-            if let Some(q_pos) = rest.find('?') {
-                rest = &rest[..q_pos];
-            }
-            sanitized.push_str(head);
-            sanitized.push_str(rest);
-            continue;
-        }
-        sanitized.push_str(token);
-    }
-    // 2) 脱敏 `Bearer <secret>`
-    let mut out_tokens = Vec::new();
-    let mut redact_next = false;
-    for tok in sanitized.split_whitespace() {
-        if redact_next {
-            out_tokens.push("[REDACTED]");
-            redact_next = false;
-            continue;
-        }
-        if tok.eq_ignore_ascii_case("bearer") {
-            out_tokens.push(tok);
-            redact_next = true;
-            continue;
-        }
-        out_tokens.push(tok);
-    }
-    let joined = out_tokens.join(" ");
-    if joined.chars().count() <= 120 {
-        joined
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static RE_URL_CRED: OnceLock<Regex> = OnceLock::new();
+    static RE_URL_QUERY: OnceLock<Regex> = OnceLock::new();
+    static RE_BEARER: OnceLock<Regex> = OnceLock::new();
+    static RE_PREFIX_KEY: OnceLock<Regex> = OnceLock::new();
+    static RE_KV_SECRET: OnceLock<Regex> = OnceLock::new();
+
+    let clipped: String = text.trim().chars().take(400).collect();
+    let s = RE_URL_CRED
+        .get_or_init(|| Regex::new(r"(?i)(https?://)[^/\s@]+@").unwrap())
+        .replace_all(&clipped, "$1[REDACTED]@");
+    let s = RE_URL_QUERY
+        .get_or_init(|| Regex::new(r#"(?i)(https?://[^\s"'<>?]+)\?[^\s"'<>]+"#).unwrap())
+        .replace_all(&s, "$1");
+    let s = RE_BEARER
+        .get_or_init(|| Regex::new(r#"(?i)bearer\s+[^\s"',}\]]+"#).unwrap())
+        .replace_all(&s, "Bearer [REDACTED]");
+    let s = RE_PREFIX_KEY
+        .get_or_init(|| Regex::new(r"\b(?:sk-[A-Za-z0-9_-]{6,}|AIza[A-Za-z0-9_-]{10,}|ghp_[A-Za-z0-9]{10,}|xox[baprs]-[A-Za-z0-9-]{8,})\b").unwrap())
+        .replace_all(&s, "[REDACTED]");
+    let s = RE_KV_SECRET
+        .get_or_init(|| Regex::new(r#"(?i)(api[_-]?key|auth[_-]?token|access[_-]?token|token|secret|authorization)(["']?\s*[:=]\s*["']?)[^\s"',}&]+"#).unwrap())
+        .replace_all(&s, "$1$2[REDACTED]");
+
+    let normalized = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= 120 {
+        normalized
     } else {
-        let mut s: String = joined.chars().take(120).collect();
-        s.push('…');
-        s
+        let mut out: String = normalized.chars().take(120).collect();
+        out.push('…');
+        out
     }
 }
 
@@ -536,11 +531,12 @@ pub(crate) fn apply_failure_to_store(
             entry.cooldown_until = Some(until.clone());
             entry.cooldown_level = entry.cooldown_level.saturating_add(1).min(10);
             if is_shared_billing_source(billing_source) {
+                // 共享计费源只按本次额度事件的 proposed 更新，绝不把单模型 24h 故障锁外溢到共享源。
                 let existing_bc = store
                     .billing_cooldowns
                     .get(billing_source.trim())
                     .map(|b| b.cooldown_until.as_str());
-                let bc_until = keep_longer_cooldown(existing_bc, &until, now_ms);
+                let bc_until = keep_longer_cooldown(existing_bc, &proposed, now_ms);
                 store.billing_cooldowns.insert(
                     billing_source.trim().to_string(),
                     BillingCooldown {
@@ -1085,12 +1081,28 @@ mod tests {
     #[test]
     fn review_fixes_sanitize_secrets_preserve_longer_cooldown_and_classify_priority() {
         let cleaned = truncate_reason(
-            "POST https://user:pw@relay.example/v1?api_key=abc failed: Bearer topsecret sk-live123456",
+            r#"POST https://user:pw@relay.example/v1?api_key=abc failed: {"Authorization":"Bearer topsecret","key":"sk-live123456"}"#,
         );
         assert!(!cleaned.contains("pw"), "{cleaned}");
         assert!(!cleaned.contains("api_key=abc"), "{cleaned}");
         assert!(!cleaned.contains("topsecret"), "{cleaned}");
         assert!(!cleaned.contains("sk-live123456"), "{cleaned}");
+
+        // 请求号含 402 的 429 与每分钟配额限流不得误判为周期额度耗尽
+        let (c_req402, _) = classify_failure(
+            "error",
+            "HTTP 429 too many concurrent requests, request id req_8402ab",
+            "rate limit",
+            Some(1),
+        );
+        assert_eq!(c_req402, ErrorClass::TransientRateLimit);
+        let (c_rpm, _) = classify_failure(
+            "error",
+            "HTTP 429 Quota exceeded for requests per minute",
+            "rate limit",
+            Some(1),
+        );
+        assert_eq!(c_rpm, ErrorClass::TransientRateLimit);
 
         let mut store = ChannelHealthStore::default();
         let now_ms = Local::now().timestamp_millis();

@@ -54,14 +54,17 @@ export interface WorktreeCliCommands {
   discardConfirm: string;
 }
 
-const SAFE_CLI_ARG_RE = /^[A-Za-z0-9._-]+$/;
+// 安全无须引号的参数：以字母或数字开头（防止以 `-` 开头被 CLI 解析为选项）。
+const SAFE_CLI_ARG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 function formatCliArg(value: string): string {
   const cleaned = value.replace(/[\r\n\0]/g, '');
   if (SAFE_CLI_ARG_RE.test(cleaned)) {
     return cleaned;
   }
-  return `'${cleaned.replace(/'/g, "''")}'`;
+  // 含特殊字符或以 `-` 开头时用双引号包裹并转义反斜杠与双引号（兼容 PowerShell / bash / cmd）。
+  const escaped = cleaned.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return `"${escaped}"`;
 }
 
 export function worktreeCliCommands(runId: string, nodeId: string): WorktreeCliCommands {

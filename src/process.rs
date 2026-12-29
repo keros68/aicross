@@ -1101,16 +1101,20 @@ pub fn terminate_verified_child(pid: u32, recorded_started_at: &str) -> Result<b
             Some(c) if c.to_string() == recorded_started_at.trim() => {
                 // 保持进程句柄打开，内核在 CloseHandle 前不会回收该 PID，安全结束整个进程树。
                 let tree_ok = terminate_process_id(pid);
-                let direct_ok = if tree_ok {
-                    true
-                } else {
-                    unsafe { TerminateProcess(handle, 1) }.is_ok()
-                };
-                unsafe { let _ = CloseHandle(handle); }
-                if direct_ok {
+                if tree_ok {
+                    unsafe { let _ = CloseHandle(handle); }
                     Ok(true)
                 } else {
-                    Err(format!("终止子进程 PID={pid} 失败，请手动检查"))
+                    // 进程树终止失败时仅结束直接子进程仍可能残留孙进程，不可误报为完整终止。
+                    let direct_ok = unsafe { TerminateProcess(handle, 1) }.is_ok();
+                    unsafe { let _ = CloseHandle(handle); }
+                    if direct_ok {
+                        Err(format!(
+                            "已终止直接子进程 PID={pid}，但进程树清理失败（可能仍有孙进程存活），请人工核对后再回滚"
+                        ))
+                    } else {
+                        Err(format!("终止子进程 PID={pid} 失败，请手动检查"))
+                    }
                 }
             }
             Some(_) => {

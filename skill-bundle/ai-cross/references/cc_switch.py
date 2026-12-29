@@ -24,20 +24,24 @@ DB = os.path.expanduser("~/.cc-switch/cc-switch.db")
 
 
 def _sanitize_endpoint(url):
-    """输出展示前剥离 URL 中的 user:pass@、查询参数与片段，避免凭据随 endpoint 泄露。"""
+    """输出展示前剥离 URL 中的 user:pass@、查询参数与片段；解析失败绝不原样暴露凭据。"""
     if not url or not isinstance(url, str):
         return url
     try:
-        parts = urlsplit(url)
+        parts = urlsplit(url.strip())
         if not parts.scheme:
-            return url
+            # 无协议头时先砍掉查询参数、片段与 user:pass@
+            cleaned = url.strip().split("#", 1)[0].split("?", 1)[0]
+            if "@" in cleaned:
+                cleaned = cleaned.rsplit("@", 1)[-1]
+            return cleaned
         host = parts.hostname or ""
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
         netloc = f"{host}:{parts.port}" if parts.port else host
         return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
     except Exception:
-        return url
+        return "[invalid-endpoint]"
 
 def _conn():
     if not os.path.exists(DB):
@@ -208,26 +212,31 @@ def cmd_exec(args):
     ep_url = None
     if len(rows) == 1 and ep_cols:
         r0 = rows[0]
-        if "app_type" in ep_cols:
-            ep_rows = list(con.execute(
-                "SELECT url FROM provider_endpoints WHERE provider_id=? AND app_type=?",
-                (r0["id"], r0["app_type"]),
-            ))
-        else:
-            ep_rows = list(con.execute(
-                "SELECT url FROM provider_endpoints WHERE provider_id=?",
-                (r0["id"],),
-            ))
-            distinct_urls = {row["url"] for row in ep_rows if row["url"]}
-            if len(distinct_urls) > 1:
-                con.close()
-                print(
-                    f"旧表 provider_endpoints 缺少 app_type 且 provider_id={r0['id']} 对应多条不同端点，为避免跨应用错配已拒绝猜测。",
-                    file=sys.stderr,
-                )
-                sys.exit(2)
-        if ep_rows:
-            ep_url = ep_rows[0]["url"]
+        try:
+            cfg_base = json.loads(r0["settings_config"]).get("env", {}).get("ANTHROPIC_BASE_URL")
+        except Exception:
+            cfg_base = None
+        if not cfg_base:
+            if "app_type" in ep_cols:
+                ep_rows = list(con.execute(
+                    "SELECT url FROM provider_endpoints WHERE provider_id=? AND app_type=?",
+                    (r0["id"], r0["app_type"]),
+                ))
+            else:
+                ep_rows = list(con.execute(
+                    "SELECT url FROM provider_endpoints WHERE provider_id=?",
+                    (r0["id"],),
+                ))
+                distinct_urls = {row["url"] for row in ep_rows if row["url"]}
+                if len(distinct_urls) > 1:
+                    con.close()
+                    print(
+                        f"旧表 provider_endpoints 缺少 app_type 且 provider_id={r0['id']} 对应多条不同端点，为避免跨应用错配已拒绝猜测。",
+                        file=sys.stderr,
+                    )
+                    sys.exit(2)
+            if ep_rows:
+                ep_url = ep_rows[0]["url"]
     con.close()
     label = provider_id or args.provider
     if not rows:

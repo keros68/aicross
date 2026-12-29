@@ -45,6 +45,11 @@ describe('remapCommentLines', () => {
     const twoFuncsNew = ['f{', '}', 'g{', 'return x;', '}'];
     expect(remapCommentLines(twoFuncsOld, twoFuncsNew, { startLine: 2, endLine: 2 })).toBeNull();
 
+    // 盲审反例 2：相邻两行重复 `return 0` 删除其中一行，边界重映射必须拒猜返回 null
+    const adjDupOld = ['A', 'return 0', 'return 0', 'B'];
+    const adjDupNew = ['A', 'return 0', 'B'];
+    expect(remapCommentLines(adjDupOld, adjDupNew, { startLine: 2, endLine: 2 })).toBeNull();
+
     // 传入与旧文本不符的 anchorLines 时必须拒配
     expect(remapCommentLines(oldLines, oldLines, { startLine: 1, endLine: 1, anchorLines: ['wrong'] })).toBeNull();
   });

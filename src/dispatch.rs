@@ -332,11 +332,18 @@ fn persist_node_intent_stage(
     let Some(root) = intent_root else {
         return Ok(());
     };
-    let mut intent = read_node_intent(root, run_id, node_id).unwrap_or_else(|| NodeExecutionIntent {
-        run_id: run_id.to_string(),
-        node_id: node_id.to_string(),
-        ..NodeExecutionIntent::default()
-    });
+    let mut intent = match read_node_intent_strict(root, run_id, node_id) {
+        IntentRead::Found(existing) => existing,
+        IntentRead::Missing => NodeExecutionIntent {
+            run_id: run_id.to_string(),
+            node_id: node_id.to_string(),
+            ..NodeExecutionIntent::default()
+        },
+        IntentRead::Corrupt(err) => {
+            // 绝不用新对象覆盖损坏的执行意图，防止抹掉历史 ever_dispatched 证据。
+            return Err(format!("执行意图文件已损坏，拒绝覆盖：{err}"));
+        }
+    };
     if new_attempt {
         intent.attempt = intent.attempt.saturating_add(1);
         intent.child_pid = None;
@@ -1079,17 +1086,39 @@ pub(crate) fn dispatch_stage_core(
         &[],
     )?;
     let stage_resource_models = resource_models_snapshot();
-    let mut initial_vendors: Vec<String> = Vec::new();
-    if !request.reviewed_vendor.trim().is_empty() {
-        initial_vendors.push(request.reviewed_vendor.clone());
-    }
-    for node in &request.nodes {
-        for v in &node.excluded_vendors {
-            initial_vendors.push(v.clone());
+    // 阶段级注册表只负责「同阶段审查者之间的厂商互斥」；各节点自身的被审方排除表按节点独立校验，
+    // 避免同阶段双向交叉盲审（A 用 Y 审 X，B 用 X 审 Y）被误拦截。
+    let mut reviewer_initial: Vec<String> = Vec::new();
+    let strict_blind_count = request
+        .nodes
+        .iter()
+        .filter(|n| is_strict_blind_review(n))
+        .count();
+    let distinct_excluded_sets: HashSet<Vec<String>> = request
+        .nodes
+        .iter()
+        .filter(|n| is_strict_blind_review(n))
+        .map(|n| {
+            let mut list: Vec<String> = n
+                .excluded_vendors
+                .iter()
+                .filter_map(|v| crate::channel_health::normalize_known_vendor(v))
+                .collect();
+            list.sort();
+            list.dedup();
+            list
+        })
+        .collect();
+    // 若全部严格盲审节点共享同一被审方（常规单向盲审），直接预置进阶段注册表；双向交叉审查则逐节点校验。
+    if distinct_excluded_sets.len() <= 1 {
+        if !request.reviewed_vendor.trim().is_empty() {
+            reviewer_initial.push(request.reviewed_vendor.clone());
+        }
+        if let Some(shared_set) = distinct_excluded_sets.into_iter().next() {
+            reviewer_initial.extend(shared_set);
         }
     }
-    let vendor_registry = Arc::new(crate::channel_health::StageVendorRegistry::new(initial_vendors));
-    // TASK-106 复审修复：严格盲审对主选同样执行同阶段原子厂商预留，杜绝主选同厂商自审或两路主选撞厂。
+    let vendor_registry = Arc::new(crate::channel_health::StageVendorRegistry::new(reviewer_initial));
     let mut primary_vendor_blocks: HashMap<String, String> = HashMap::new();
     for node in &request.nodes {
         if !is_strict_blind_review(node) {
@@ -1097,7 +1126,7 @@ pub(crate) fn dispatch_stage_core(
         }
         let has_blind_context = !request.reviewed_vendor.trim().is_empty()
             || !node.excluded_vendors.is_empty()
-            || request.nodes.iter().filter(|n| is_strict_blind_review(n)).count() > 1;
+            || strict_blind_count > 1;
         if !has_blind_context {
             continue;
         }
@@ -1108,13 +1137,26 @@ pub(crate) fn dispatch_stage_core(
             &node.model,
             &stage_resource_models,
         );
-        if crate::channel_health::normalize_known_vendor(&eff_vendor).is_none() {
-            if !request.reviewed_vendor.trim().is_empty() || !node.excluded_vendors.is_empty() {
-                primary_vendor_blocks.insert(
-                    node.node_id.clone(),
-                    format!("严格盲审不允许未知厂商主选（{}）；如需非独立复核请加 --allow-non-independent", route_name(&node.agent, &node.provider, &node.model)),
-                );
-            }
+        let Some(norm_vendor) = crate::channel_health::normalize_known_vendor(&eff_vendor) else {
+            primary_vendor_blocks.insert(
+                node.node_id.clone(),
+                format!(
+                    "严格盲审不允许未知厂商主选（{}）；如需非独立复核请加 --allow-non-independent",
+                    route_name(&node.agent, &node.provider, &node.model)
+                ),
+            );
+            continue;
+        };
+        let collides_own_excluded = node
+            .excluded_vendors
+            .iter()
+            .filter_map(|v| crate::channel_health::normalize_known_vendor(v))
+            .any(|ex| ex == norm_vendor);
+        if collides_own_excluded {
+            primary_vendor_blocks.insert(
+                node.node_id.clone(),
+                format!("严格盲审主选与被审方同厂商（{eff_vendor}），已阻断启动"),
+            );
             continue;
         }
         if !vendor_registry.try_reserve(&eff_vendor) {
@@ -2935,16 +2977,37 @@ fn run_one_with_guards(
             blocked_notes.push(format!("跳过 {next_route}（{cool}）"));
             continue;
         }
-        // TASK-106 P0-2：按次计费备选保护阀（交集规则）：必须同时满足
+        // TASK-106 P0-1（前置只读红线）：严格盲审先拦同厂商/未知厂商（绝不把非法备选归为付费跳过）。
+        let strict_blind_vendor = if strict_blind {
+            let eff_vendor = effective_candidate_vendor_full(
+                &candidate.agent,
+                &candidate.provider,
+                &candidate.vendor,
+                &candidate.model,
+                &resource_models,
+            );
+            let Some(norm_vendor) = crate::channel_health::normalize_known_vendor(&eff_vendor) else {
+                vendor_skip_notes.push(format!("跳过 {next_route}（盲审不允许未知厂商）"));
+                continue;
+            };
+            let hits_own_excluded = node
+                .excluded_vendors
+                .iter()
+                .filter_map(|v| crate::channel_health::normalize_known_vendor(v))
+                .any(|ex| ex == norm_vendor);
+            if hits_own_excluded {
+                vendor_skip_notes.push(format!("跳过 {next_route}（盲审不允许与被审方同厂商：{eff_vendor}）"));
+                continue;
+            }
+            Some(eff_vendor)
+        } else {
+            None
+        };
+        // TASK-106 P0-2：按次或未知计费备选保护阀（交集规则）：必须同时满足
         // ① 用户已显式授权按次备选（--allow-paid-fallback 或显式配置且 max_paid_calls > 0）
         // ② 前置失败确属周期额度耗尽（quota_exhausted，绝不含瞬时并发 429 或普通 5xx）。
-        // TASK-106 P0-2：按次计费备选保护阀（交集规则）：必须同时满足
-        // ① 用户已显式授权按次备选（--allow-paid-fallback 或显式配置且 max_paid_calls > 0）
-        // ② 前置失败确属周期额度耗尽（quota_exhausted，绝不含瞬时并发 429 或普通 5xx）。
-        // 未收录计费方式（「未知」）的自动备选同样需要显式授权，防止按量第三方供应商静默绕过。
         let needs_paid_gate = crate::recommend::is_per_call(&candidate.agent, &candidate.provider, &candidate.model)
-            || (!is_explicit
-                && crate::recommend::requires_paid_authorization(&candidate.agent, &candidate.provider, &candidate.model));
+            || crate::recommend::requires_paid_authorization(&candidate.agent, &candidate.provider, &candidate.model);
         if needs_paid_gate {
             let paid_authorized = node.allow_paid_fallback || (is_explicit && settings.max_paid_calls > 0);
             let is_confirmed_quota = result.status == "quota_exhausted"
@@ -2954,19 +3017,8 @@ fn run_one_with_guards(
                 continue;
             }
         }
-        // TASK-106 P0-1：严格盲审硬排斥同厂商/未知厂商，并原子预留厂商防并发撞厂。
-        if strict_blind {
-            let eff_vendor = effective_candidate_vendor_full(
-                &candidate.agent,
-                &candidate.provider,
-                &candidate.vendor,
-                &candidate.model,
-                &resource_models,
-            );
-            if crate::channel_health::normalize_known_vendor(&eff_vendor).is_none() {
-                vendor_skip_notes.push(format!("跳过 {next_route}（盲审不允许未知厂商）"));
-                continue;
-            }
+        // 原子预留阶段厂商放在最终启动前，避免被付费阀跳过的备选误占厂商名额。
+        if let Some(eff_vendor) = strict_blind_vendor {
             if !vendor_registry.try_reserve(&eff_vendor) {
                 vendor_skip_notes.push(format!("跳过 {next_route}（盲审不允许同厂商或同轮已占用：{eff_vendor}）"));
                 continue;
@@ -3766,9 +3818,30 @@ fn run_one_attempt(
         (oneshot_session, oneshot_outbound) = reset_acp_fallback(&prompt);
         append_runner_note(&mut runner_note, "本轮不走 ACP，旧 ACP 会话已重置，改一次性完整上下文");
     }
+    // TASK-106 复审修复：每次实际外部调用前按任务剩余墙钟预算重算超时；已耗尽直接拒绝启动。
+    let effective_budget_timeout = |base: Duration| -> Result<Duration, String> {
+        let Some(budget) = run_budget else {
+            return Ok(base);
+        };
+        match budget.remaining_duration() {
+            Some(rem) if !rem.is_zero() => Ok(base.min(rem)),
+            _ => Err("已达单次任务累计时长上限，已阻断后续外部调用".into()),
+        }
+    };
     if needs_oneshot && uses_acp {
-        // TASK-107 复审修复：派发前意图写盘失败必须中止，禁止越界启动外部 ACP。
-        if let Err(intent_err) = persist_node_intent_stage(intent_root, run_id, &node.node_id, "dispatching", "acp", None, false) {
+        // TASK-107 复审修复：派发前意图写盘失败或时长预算耗尽必须中止，禁止越界启动外部 ACP。
+        let acp_timeout = match effective_budget_timeout(channel_timeout) {
+            Ok(t) => t,
+            Err(budget_err) => {
+                error = budget_err;
+                status = "error".into();
+                needs_oneshot = false;
+                Duration::ZERO
+            }
+        };
+        if !needs_oneshot {
+            // 已因预算拦截
+        } else if let Err(intent_err) = persist_node_intent_stage(intent_root, run_id, &node.node_id, "dispatching", "acp", None, false) {
             error = format!("写入派发意图失败，已阻断启动：{intent_err}");
             status = "error".into();
             needs_oneshot = false;
@@ -3793,7 +3866,7 @@ fn run_one_attempt(
             (!suppress_blind_session && !node.session_id.is_empty()).then_some(node.session_id.as_str()),
             &sent_acp_outbound,
             &workdir,
-            channel_timeout,
+            acp_timeout,
             &node.thinking,
                 writable,
             blind,
@@ -3972,7 +4045,13 @@ fn run_one_attempt(
             Ok(invocation)
         }) {
             Ok(invocation) => {
-                // TASK-107 复审修复：越过外部 CLI 启动边界前意图写盘失败必须 fail-closed 阻断启动。
+                // TASK-107 复审修复：越过外部 CLI 启动边界前核查剩余预算与意图写盘，失败必须 fail-closed 阻断启动。
+                match effective_budget_timeout(channel_timeout) {
+                    Err(budget_err) => {
+                        error = budget_err;
+                        status = "error".into();
+                    }
+                    Ok(cli_timeout) => {
                 if let Err(intent_err) = persist_node_intent_stage(intent_root, run_id, &node.node_id, "dispatching", "cli", None, false) {
                     error = format!("写入派发意图失败，已阻断启动：{intent_err}");
                     status = "error".into();
@@ -3990,7 +4069,7 @@ fn run_one_attempt(
                 &invocation.program,
                 &invocation.args,
                 invocation.input.as_deref(),
-                channel_timeout,
+                cli_timeout,
                 Some(&workdir),
                 Some(&cancel_key),
                 Some(activity.clone()),
@@ -4043,6 +4122,8 @@ fn run_one_attempt(
                 }
                 Err(run_error) => error = run_error,
                 }
+                }
+                    }
                 }
             },
             Err(build_error) => error = build_error,
@@ -12781,6 +12862,7 @@ print(json.dumps({'role': 'assistant', 'content': 'DONE'}))\n",
         n1.provider = "p-a".into();
         n1.model = "m-a".into();
         n1.vendor = "Anthropic".into();
+        n1.allow_paid_fallback = true;
         n1.fallback = Some(FallbackSpec {
             agent: "cc-switch".into(),
             provider: "p-google".into(),
@@ -12794,6 +12876,7 @@ print(json.dumps({'role': 'assistant', 'content': 'DONE'}))\n",
         n2.provider = "p-b".into();
         n2.model = "m-b".into();
         n2.vendor = "OpenAI".into();
+        n2.allow_paid_fallback = true;
         n2.fallback = Some(FallbackSpec {
             agent: "cc-switch".into(),
             provider: "p-google".into(),
