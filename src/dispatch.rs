@@ -217,6 +217,13 @@ pub struct DispatchArtifacts {
     // R1 复审：本次尝试落下的派发前快照目录（没改动时为空）。额度用尽切备选前的回滚只认它，不认历史快照。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub before_dir: String,
+    /// TASK-108：受控 worktree 分支、基准提交与冻结候选快照提交。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_commit: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1329,7 +1336,7 @@ pub(crate) fn clear_cancelled(key: &str) {
     }
 }
 
-struct ProjectWriteGuard {
+pub(crate) struct ProjectWriteGuard {
     lock: Arc<ProjectLock>,
 }
 
@@ -1342,7 +1349,7 @@ impl Drop for ProjectWriteGuard {
     }
 }
 
-fn acquire_project_write(
+pub(crate) fn acquire_project_write(
     project: &Path,
     timeout: Duration,
     cancel_key: &str,
@@ -2098,35 +2105,43 @@ fn normalize_git_diff(raw: &str) -> String {
     }).collect::<Vec<_>>().join("\n")
 }
 
-fn create_worktree(project: &Path, path: &Path, timeout: Duration) -> Result<(), String> {
+fn create_worktree(
+    project: &Path,
+    path: &Path,
+    run_id: &str,
+    node_id: &str,
+    timeout: Duration,
+) -> Result<crate::worktree::ControlledWorktree, String> {
     #[cfg(test)]
     if let Some(error) = WORKTREE_TEST_ERROR.with(|cell| cell.borrow_mut().take()) {
         return Err(error);
     }
-    if !project_is_git_work_tree(project, timeout)? {
-        return Err("项目不是 git 仓库".into());
+    crate::worktree::create_controlled_worktree(project, path, run_id, node_id, timeout)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WorktreeValidationResult {
+    Passed(String),
+    EnvNotReady(String),
+    Failed(String),
+}
+
+pub(crate) fn run_validation_for_worktree(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+) -> WorktreeValidationResult {
+    let run = run_validation(command, cwd, timeout, None);
+    match run.verdict {
+        ValidationVerdict::Passed => WorktreeValidationResult::Passed(run.output),
+        ValidationVerdict::LaunchFailed => WorktreeValidationResult::EnvNotReady(run.output),
+        ValidationVerdict::Failed if crate::worktree::looks_like_env_not_ready(&run.output) => {
+            WorktreeValidationResult::EnvNotReady(run.output)
+        }
+        ValidationVerdict::Failed | ValidationVerdict::TimedOut => {
+            WorktreeValidationResult::Failed(run.output)
+        }
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| format!("创建 worktree 目录失败：{error}"))?;
-    }
-    let result = run_process_registered(
-        Path::new("git"),
-        &[
-            "worktree".into(),
-            "add".into(),
-            "--detach".into(),
-            path.to_string_lossy().into_owned(),
-            "HEAD".into(),
-        ],
-        None,
-        timeout,
-        Some(project),
-        None,
-    )?;
-    if result.timed_out || result.code != Some(0) {
-        return Err(nonempty_process_error(&result, "创建 worktree 失败"));
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3355,6 +3370,9 @@ fn run_one_attempt(
     let verified = verify_error.is_empty();
     let mut worktree_warning = String::new();
     let mut worktree_path = None;
+    let mut worktree_branch: Option<String> = None;
+    let mut worktree_base_commit: Option<String> = None;
+    let mut worktree_candidate_commit: Option<String> = None;
     let mut uses_single_writer = node.write == "单写者";
     let archive_workdir = if blind {
         Some(run_root.join(&node.node_id))
@@ -3380,10 +3398,15 @@ fn run_one_attempt(
         run_root.join(&node.node_id)
     } else if node.write == "worktree" && verified {
         let path = run_root.join(&node.node_id).join("wt");
-        match create_worktree(project, &path, timeout) {
-            Ok(()) => {
-                worktree_path = Some(path.to_string_lossy().into_owned());
-                path
+        match create_worktree(project, &path, run_id, &node.node_id, timeout) {
+            Ok(wt) => {
+                worktree_path = Some(wt.path.to_string_lossy().into_owned());
+                worktree_branch = Some(wt.branch);
+                worktree_base_commit = Some(wt.base_commit);
+                if !wt.warning.is_empty() {
+                    worktree_warning = wt.warning;
+                }
+                wt.path
             }
             Err(error) => {
                 uses_single_writer = true;
@@ -3946,21 +3969,51 @@ fn run_one_attempt(
         }
     }
 
+    // TASK-108：worktree 执行成功后，先冻结含已跟踪与未跟踪文件的候选快照提交，
+    // 使审阅、验证与合并绑定到同一个不可变 candidate_commit。
+    if status == "ok" && worktree_path.is_some() {
+        if let Some(base) = worktree_base_commit.as_deref() {
+            match crate::worktree::freeze_candidate_snapshot(&workdir, base, run_id, &node.node_id, timeout) {
+                Ok(frozen) => {
+                    worktree_candidate_commit = frozen.candidate_commit;
+                }
+                Err(freeze_err) => {
+                    append_runner_note(&mut runner_note, &format!("冻结 worktree 候选快照失败：{freeze_err}"));
+                }
+            }
+        }
+    }
+
     let mut validation_output = String::new();
-    if status == "ok" && successful_validation_output(&node, worktree_path.is_some()).is_some() {
+    let in_worktree = worktree_path.is_some();
+    if status == "ok"
+        && settings.validation_command.trim().is_empty()
+        && successful_validation_output(&node, in_worktree).is_some()
+    {
         validation_output = successful_validation_output(&node, true).unwrap().into();
     } else if status == "ok" && node.role == "执行" && node.write != "只读" {
-        match run_validation(&settings.validation_command, &workdir, timeout, Some(&cancel_key)).into_result() {
-            Ok(output) => validation_output = output,
-            Err(validation_error) => {
-                validation_output = validation_error.clone();
+        let val_run = run_validation(&settings.validation_command, &workdir, timeout, Some(&cancel_key));
+        match val_run.verdict {
+            ValidationVerdict::Passed => validation_output = val_run.output,
+            ValidationVerdict::LaunchFailed if in_worktree => {
+                validation_output = format!("worktree 验证环境未就绪（未触发修正轮）：{}", val_run.output);
+                append_runner_note(&mut runner_note, "worktree 验证环境未就绪，未触发修正轮");
+            }
+            ValidationVerdict::Failed
+                if in_worktree && crate::worktree::looks_like_env_not_ready(&val_run.output) =>
+            {
+                validation_output = format!("worktree 验证环境未就绪（未触发修正轮）：{}", val_run.output);
+                append_runner_note(&mut runner_note, "worktree 验证环境未就绪，未触发修正轮");
+            }
+            ValidationVerdict::LaunchFailed | ValidationVerdict::Failed | ValidationVerdict::TimedOut => {
+                validation_output = val_run.output.clone();
                 if is_cancelled(&cancel_key) {
                     // R1 复审 A：门运行期间叫停不是「验证命令未通过」，不进修正轮。
                     status = "error".into();
                     error = "派发已取消".into();
                 } else {
                     status = "validation_failed".into();
-                    error = validation_error;
+                    error = val_run.output;
                 }
             }
         }
@@ -3988,6 +4041,9 @@ fn run_one_attempt(
         match built {
             Ok(mut value) => {
                 value.worktree = worktree_path.clone();
+                value.branch = worktree_branch.clone();
+                value.base_commit = worktree_base_commit.clone();
+                value.candidate_commit = worktree_candidate_commit.clone();
                 value.before_dir = before_dir.clone();
                 value.source_node_id.clone_from(&node.node_id);
                 let summary = safe_trace(&channel_output.text)
@@ -5864,6 +5920,7 @@ mod tests {
             worktree: Some("wt".into()),
             stdout_summary: "s".into(),
             before_dir: String::new(),
+            ..DispatchArtifacts::default()
         }).unwrap();
         let mut keys = value.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
         keys.sort();
@@ -7967,6 +8024,7 @@ mod tests {
             stdout_summary: "done".into(),
             worktree: None,
             before_dir: String::new(),
+            ..DispatchArtifacts::default()
         }];
         let (prompt, _, _) = prepare_outbound_test(&request, true, &root, true).unwrap();
         let mut entries = fs::read_dir(&root)

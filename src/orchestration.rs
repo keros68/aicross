@@ -171,6 +171,18 @@ pub struct ReplyArtifacts {
     pub worktree: Option<String>,
     #[serde(default)]
     pub stdout_summary: String,
+    /// TASK-108：worktree 受控命名分支、基准提交与冻结候选快照提交；非 worktree 省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_commit: Option<String>,
+    /// TASK-108：worktree 合并/回收状态（`"merged"` | `"discarded"`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_commit: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]

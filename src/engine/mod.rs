@@ -1558,6 +1558,9 @@ fn upstream_artifacts(graph: &Graph, node_id: &str) -> Vec<DispatchArtifacts> {
         worktree: a.worktree.clone(),
         stdout_summary: a.stdout_summary.clone(),
         before_dir: String::new(),
+        branch: a.branch.clone(),
+        base_commit: a.base_commit.clone(),
+        candidate_commit: a.candidate_commit.clone(),
     };
     let Some(node) = graph.nodes.get(node_id) else {
         return vec![];
@@ -2143,6 +2146,11 @@ fn apply_results_with_task(
                     .collect(),
                 worktree: a.worktree.clone(),
                 stdout_summary: a.stdout_summary.clone(),
+                branch: a.branch.clone(),
+                base_commit: a.base_commit.clone(),
+                candidate_commit: a.candidate_commit.clone(),
+                merge_status: None,
+                merged_commit: None,
             }),
             error_kind,
             fallback_from: (!result.fallback_from.is_empty()).then(|| result.fallback_from.clone()),
@@ -4904,6 +4912,161 @@ fn finish_failed_run(root: &Path, run: &mut EngineRun, error: &str) {
     run.in_flight_node_ids = vec![];
     run.updated_at = now();
     let _ = write_run(root, run);
+}
+
+/// TASK-108：核查指定节点是否存在仍存活或身份未知的孤立子进程。
+fn ensure_no_live_detached_child(root: &Path, run_id: &str, node_id: &str) -> Result<(), String> {
+    let Some(intent) = crate::dispatch::read_node_intent(root, run_id, node_id) else {
+        return Ok(());
+    };
+    if intent.stage == "dispatching" {
+        if let Some(pid) = intent.child_pid {
+            match crate::process::verify_child_liveness(pid, &intent.child_started_at) {
+                crate::process::ChildLiveness::Alive => {
+                    return Err(format!(
+                        "节点 {node_id} 仍有存活子进程 PID={pid}，请先运行 aicross recover {run_id} --kill-detached"
+                    ));
+                }
+                crate::process::ChildLiveness::Unknown => {
+                    return Err(format!(
+                        "节点 {node_id} 子进程 PID={pid} 状态无法确认，拒绝操作，请先人工核对"
+                    ));
+                }
+                crate::process::ChildLiveness::Dead => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// TASK-108：`aicross merge <run_id> <node_id> [--skip-validation]`。
+pub(crate) fn merge_worktree(
+    root: &Path,
+    run_id: &str,
+    node_id: &str,
+    skip_validation: bool,
+) -> Result<crate::worktree::MergeOutcome, String> {
+    let run = read_run(root, run_id)?;
+    if run.status == "running" {
+        return Err("run 仍在运行，等它结束或先 aicross cancel".into());
+    }
+    ensure_no_live_detached_child(root, run_id, node_id)?;
+    let disk = load_graph_for_run(root, &run)?;
+    let node = disk
+        .nodes
+        .get(node_id)
+        .ok_or_else(|| format!("找不到节点：{node_id}"))?;
+    let artifacts = node
+        .reply
+        .as_ref()
+        .and_then(|r| r.artifacts.as_ref())
+        .ok_or_else(|| format!("节点 {node_id} 没有产物，无法合并"))?;
+    let branch = artifacts
+        .branch
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("节点 {node_id} 不是受控分支 worktree 产物，无法合并"))?;
+    let base_commit = artifacts
+        .base_commit
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("节点 {node_id} 缺少基准提交号，无法合并"))?;
+    let candidate_commit = artifacts
+        .candidate_commit
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("节点 {node_id} 缺少冻结候选快照提交，无法合并"))?;
+    if artifacts.merge_status.as_deref() == Some("merged") {
+        return Err(format!("节点 {node_id} 已经并入主工作区"));
+    }
+    if artifacts.merge_status.as_deref() == Some("discarded") {
+        return Err(format!("节点 {node_id} 已丢弃，无法合并"));
+    }
+    let settings = load_settings(root);
+    let timeout = Duration::from_secs(settings.timeout_secs.clamp(10, 3600));
+    let project = PathBuf::from(&run.project);
+    let _write_guard = crate::dispatch::acquire_project_write(&project, timeout, "")?;
+    let trial_parent = root.join("runs").join(run_id);
+    let outcome = crate::worktree::merge_candidate_safely(
+        &project,
+        &trial_parent,
+        run_id,
+        node_id,
+        branch,
+        base_commit,
+        candidate_commit,
+        &settings.validation_command,
+        skip_validation,
+        timeout,
+    )?;
+    let mut next = disk.clone();
+    if let Some(reply) = next.nodes.get_mut(node_id).and_then(|n| n.reply.as_mut()) {
+        if let Some(art) = reply.artifacts.as_mut() {
+            art.merge_status = Some("merged".into());
+            art.merged_commit = Some(outcome.merged_commit.clone());
+        }
+        reply.adopted = Some(true);
+    }
+    next.updated_at = now();
+    merge_save_graph(root, Some(&disk), &next)?;
+    Ok(outcome)
+}
+
+/// TASK-108：`aicross discard <run_id> <node_id> [--yes]`。
+pub(crate) fn discard_worktree(
+    root: &Path,
+    run_id: &str,
+    node_id: &str,
+    confirm: bool,
+) -> Result<crate::worktree::DiscardOutcome, String> {
+    let run = read_run(root, run_id)?;
+    if run.status == "running" {
+        return Err("run 仍在运行，等它结束或先 aicross cancel".into());
+    }
+    ensure_no_live_detached_child(root, run_id, node_id)?;
+    let disk = load_graph_for_run(root, &run)?;
+    let node = disk
+        .nodes
+        .get(node_id)
+        .ok_or_else(|| format!("找不到节点：{node_id}"))?;
+    let artifacts = node
+        .reply
+        .as_ref()
+        .and_then(|r| r.artifacts.as_ref())
+        .ok_or_else(|| format!("节点 {node_id} 没有 worktree 产物"))?;
+    let worktree = artifacts
+        .worktree
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("节点 {node_id} 没有记录 worktree 路径"))?;
+    let branch = artifacts.branch.as_deref().unwrap_or("");
+    let base_commit = artifacts.base_commit.as_deref().unwrap_or("");
+    let candidate_commit = artifacts.candidate_commit.as_deref().unwrap_or("");
+    let settings = load_settings(root);
+    let timeout = Duration::from_secs(settings.timeout_secs.clamp(10, 3600));
+    let project = PathBuf::from(&run.project);
+    let outcome = crate::worktree::discard_worktree_safely(
+        &project,
+        run_id,
+        node_id,
+        Path::new(worktree),
+        branch,
+        base_commit,
+        candidate_commit,
+        confirm,
+        timeout,
+    )?;
+    if confirm {
+        let mut next = disk.clone();
+        if let Some(reply) = next.nodes.get_mut(node_id).and_then(|n| n.reply.as_mut()) {
+            if let Some(art) = reply.artifacts.as_mut() {
+                art.merge_status = Some("discarded".into());
+            }
+        }
+        next.updated_at = now();
+        merge_save_graph(root, Some(&disk), &next)?;
+    }
+    Ok(outcome)
 }
 
 pub(crate) fn adopt(root: &Path, run_id: &str, node_id: &str) -> Result<EngineRun, String> {

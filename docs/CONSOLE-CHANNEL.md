@@ -64,6 +64,8 @@ aicross status <run_id>
 aicross status <run_id> --wait --timeout 600
 aicross adopt <run_id> <node_id>
 aicross adopt <run_id> --verdict-file D:\tmp\verdict.md
+aicross merge <run_id> <node_id> [--skip-validation]
+aicross discard <run_id> <node_id> [--yes]
 aicross decided add --project D:\work\project --kind 不做 --text <一句> --reason <一句>
 aicross decided show --project D:\work\project
 aicross cancel <run_id>

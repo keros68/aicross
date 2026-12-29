@@ -440,11 +440,13 @@ aicross status <run_id> 2>&1 | Out-String
 aicross status <run_id> --wait --timeout 540 2>&1 | Out-String
 aicross adopt <run_id> <node_id> 2>&1 | Out-String
 aicross adopt <run_id> --verdict-file $s\verdict.md 2>&1 | Out-String                                                  # 记下用户的裁决
+aicross merge <run_id> <node_id> [--skip-validation] 2>&1 | Out-String                                                # 试合并 worktree 候选快照并并入主工作区
+aicross discard <run_id> <node_id> [--yes] 2>&1 | Out-String                                                          # 预览或安全移除 worktree 与受控分支
 aicross decided add --project D:\work\project --kind 不做 --text "不处理 IE 兼容" --reason "只用 Chrome" 2>&1 | Out-String   # 用户点头后
 aicross decided show --project D:\work\project 2>&1 | Out-String
 aicross cancel <run_id> 2>&1 | Out-String
 aicross open <run_id>        # 查看器：一次派发一页，各路并排、可采纳。不接管道：窗口没开时它自己成为窗口进程，接管道会一直等到窗口关闭
-aicross recover <run_id> [--rollback] 2>&1 | Out-String   # 引擎中断后核对；--rollback 恢复改了一半的项目文件
+aicross recover <run_id> [--rollback] [--kill-detached] 2>&1 | Out-String   # 引擎中断后核对；--rollback 恢复改动；--kill-detached 精准终止孤立子进程
 ```
 
 - **派发前在对话里给一行**：模式、几路、各派给谁。用户自己发起并点明了材料、所用模式只读（盲审、评审、共享）时，给出这一行后直接调 `dispatch`；派发是你提议的，或所用模式会改项目文件（经济、擂台、蜂群）时，用户同意才调。

@@ -30,7 +30,7 @@ pub fn run_if_subcommand(args: &[String]) -> Option<i32> {
     }
     if !matches!(
         command,
-        Some("dispatch" | "status" | "adopt" | "cancel" | "recover" | "propose" | "resources" | "config" | "hosts" | "skill" | "slash" | "preset" | "stats" | "leftovers" | "decided" | "__run")
+        Some("dispatch" | "status" | "adopt" | "merge" | "discard" | "cancel" | "recover" | "propose" | "resources" | "config" | "hosts" | "skill" | "slash" | "preset" | "stats" | "leftovers" | "decided" | "__run")
     ) {
         return None;
     }
@@ -44,8 +44,8 @@ pub fn run_if_subcommand(args: &[String]) -> Option<i32> {
     Some(dispatch_root(args, root, &mut std::io::stdout(), &mut std::io::stderr()))
 }
 
-const USER_SUBCOMMANDS: [&str; 15] = [
-    "dispatch", "status", "adopt", "decided", "cancel", "recover", "open",
+const USER_SUBCOMMANDS: [&str; 17] = [
+    "dispatch", "status", "adopt", "merge", "discard", "decided", "cancel", "recover", "open",
     "resources", "stats", "leftovers", "config", "hosts", "skill", "slash", "preset",
 ];
 
@@ -139,6 +139,24 @@ fn subcommand_usage(sub: &str) -> &'static str {
             "选项：\n",
             "  --rollback             将未完成单写者改动的项目文件恢复到派发前快照\n",
             "  --kill-detached        二次核验子进程物理身份一致后终止孤立存活子进程\n",
+            "  --help, -h             显示此用法\n",
+        ),
+        "merge" => concat!(
+            "用法：\n",
+            "  aicross merge <run_id> <node_id> [--skip-validation]\n\n",
+            "说明：\n",
+            "  将冻结的 worktree 候选快照先在临时目录试合并并验证，通过后再并入主工作区。\n",
+            "选项：\n",
+            "  --skip-validation      跳过试合并阶段的项目验证命令\n",
+            "  --help, -h             显示此用法\n",
+        ),
+        "discard" => concat!(
+            "用法：\n",
+            "  aicross discard <run_id> <node_id> [--yes]\n\n",
+            "说明：\n",
+            "  不带 --yes 时只列出将丢失的文件与分支，不删除任何内容；加 --yes 后安全移除 worktree 并 CAS 清理分支。\n",
+            "选项：\n",
+            "  --yes                  确认执行移除与分支清理\n",
             "  --help, -h             显示此用法\n",
         ),
         "open" => concat!(
@@ -257,6 +275,8 @@ fn top_level_info(flag: &str, out: &mut dyn Write) -> i32 {
          \x20 dispatch    派发一次；多行任务文本走 --text-file；--seat 只对这一次换人；--kind 记任务类型；--read-only-task 标明只读任务\n\
          \x20 status      看一次 run 的状态；--wait 等到结束\n\
          \x20 adopt       采纳某一路的结果；--verdict-file 记下用户的裁决\n\
+         \x20 merge       试合并并把 worktree 候选快照并入主工作区\n\
+         \x20 discard     预览或安全移除 worktree 及受控分支\n\
          \x20 decided     项目的已定事项：add / show\n\
          \x20 cancel      叫停一次派发\n\
          \x20 recover     崩溃后核对；--rollback 恢复单写者改动的项目文件\n\
@@ -330,6 +350,8 @@ fn run_at_with(
         Some("resources") => return run_resources(root, args, ops, stdout, stderr),
         Some("config") => return run_config(root, args, stdout, stderr),
         Some("recover") => return run_recover(root, args, stdout, stderr),
+        Some("merge") => return run_merge(root, args, stdout, stderr),
+        Some("discard") => return run_discard(root, args, stdout, stderr),
         Some("hosts") => return run_hosts(root, stdout, stderr),
         Some("skill") => return run_skill(root, args, stdout, stderr),
         Some("slash") => return run_slash(root, args, stdout, stderr),
@@ -3362,6 +3384,84 @@ pub(crate) fn config_set_at(
     }
     let note = (!notes.is_empty()).then(|| notes.join("；"));
     Ok(ConfigSetOutcome { dispatch, note, exit: 0 })
+}
+
+/// aicross merge <run_id> <node_id> [--skip-validation]：试合并并并入受控 worktree 候选快照。
+fn run_merge(root: &Path, args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    let Some(run_id) = positional(args, 2) else {
+        let _ = writeln!(stderr, "缺少 run_id");
+        return 2;
+    };
+    let Some(node_id) = positional(args, 3) else {
+        let _ = writeln!(stderr, "缺少 node_id");
+        return 2;
+    };
+    let mut skip_validation = false;
+    for arg in args.iter().skip(4) {
+        if arg == "--skip-validation" {
+            skip_validation = true;
+        } else {
+            let _ = writeln!(stderr, "不认识的参数：{arg}");
+            return 2;
+        }
+    }
+    match crate::engine::merge_worktree(root, &run_id, &node_id, skip_validation) {
+        Ok(outcome) => {
+            let _ = writeln!(
+                stdout,
+                "{}",
+                serde_json::to_string(&outcome).unwrap_or_else(|_| "{}".into())
+            );
+            let _ = writeln!(
+                stderr,
+                "已合并 {}（{} -> {}）",
+                outcome.node_id,
+                &outcome.candidate_commit[..outcome.candidate_commit.len().min(8)],
+                &outcome.merged_commit[..outcome.merged_commit.len().min(8)]
+            );
+            0
+        }
+        Err(message) => {
+            let _ = writeln!(stderr, "{message}");
+            1
+        }
+    }
+}
+
+/// aicross discard <run_id> <node_id> [--yes]：预览或安全移除 worktree 与受控分支。
+fn run_discard(root: &Path, args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    let Some(run_id) = positional(args, 2) else {
+        let _ = writeln!(stderr, "缺少 run_id");
+        return 2;
+    };
+    let Some(node_id) = positional(args, 3) else {
+        let _ = writeln!(stderr, "缺少 node_id");
+        return 2;
+    };
+    let mut confirm = false;
+    for arg in args.iter().skip(4) {
+        if arg == "--yes" {
+            confirm = true;
+        } else {
+            let _ = writeln!(stderr, "不认识的参数：{arg}");
+            return 2;
+        }
+    }
+    match crate::engine::discard_worktree(root, &run_id, &node_id, confirm) {
+        Ok(outcome) => {
+            let _ = writeln!(
+                stdout,
+                "{}",
+                serde_json::to_string(&outcome).unwrap_or_else(|_| "{}".into())
+            );
+            let _ = writeln!(stderr, "{}", outcome.message);
+            0
+        }
+        Err(message) => {
+            let _ = writeln!(stderr, "{message}");
+            1
+        }
+    }
 }
 
 // ── TASK-44：recover 子命令 ────────────────────────────────────────

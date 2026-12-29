@@ -25,6 +25,7 @@ mod skill_install;
 mod slash;
 mod startup_env;
 mod track;
+mod worktree;
 
 use anyhow::Result;
 

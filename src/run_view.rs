@@ -147,6 +147,16 @@ pub struct RunViewArtifacts {
     pub worktree: String,
     pub diff: String,
     pub changed_file_count: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_commit: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub candidate_commit: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub merge_status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub merged_commit: String,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -353,6 +363,11 @@ pub fn build_run_view(root: &Path, run_id: &str) -> Result<RunView, String> {
                     worktree: a.worktree.clone().unwrap_or_default(),
                     diff: a.diff.clone(),
                     changed_file_count: a.changed_files.len(),
+                    branch: a.branch.clone().unwrap_or_default(),
+                    base_commit: a.base_commit.clone().unwrap_or_default(),
+                    candidate_commit: a.candidate_commit.clone().unwrap_or_default(),
+                    merge_status: a.merge_status.clone().unwrap_or_default(),
+                    merged_commit: a.merged_commit.clone().unwrap_or_default(),
                 }),
             }
         })
