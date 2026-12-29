@@ -8,6 +8,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { commands, type RunView, type RunViewNode } from '../tauri';
 import { ConsoleMarkdown } from './ConsoleMarkdown';
+import { DiffViewer } from './DiffViewer';
 import { RunFlow } from './RunFlow';
 import { stageGridColumns } from './run-list';
 import { AgentIcon } from '../components/common/AgentIcon';
@@ -263,6 +264,7 @@ export function RunViewer({ runId, refreshSeq, refreshKey, onRefreshDone, onClos
               {group.nodes.map((node) => (
                 <RunCard
                   key={node.nodeId}
+                  runId={view.runId}
                   node={node}
                   runStatus={view.status}
                   busy={adoptBusyNodeId === node.nodeId}
@@ -278,7 +280,8 @@ export function RunViewer({ runId, refreshSeq, refreshKey, onRefreshDone, onClos
   );
 }
 
-function RunCard({ node, runStatus, busy, onAdopt }: {
+function RunCard({ runId, node, runStatus, busy, onAdopt }: {
+  runId: string;
   node: RunViewNode;
   runStatus: string;
   busy: boolean;
@@ -286,7 +289,6 @@ function RunCard({ node, runStatus, busy, onAdopt }: {
 }) {
   const verdict = acceptanceVerdict(node);
   const action = adoptAction(node);
-  const worktree = node.artifacts?.worktree ?? '';
   // 引擎退出后整次派发已结束、这一路还停在运行中：与流程图一致标「已中断」。
   const interrupted = flowInterrupted(node, runStatus);
   return (
@@ -354,8 +356,7 @@ function RunCard({ node, runStatus, busy, onAdopt }: {
       {node.artifacts && (
         <details className="run-viewer-artifacts">
           <summary>产物 · {node.artifacts.changedFileCount} 个文件</summary>
-          {worktree !== '' && <div className="run-viewer-worktree">待手动合并：{worktree}</div>}
-          <pre>{node.artifacts.diff || '无文件改动'}</pre>
+          <DiffViewer runId={runId} nodeId={node.nodeId} artifacts={node.artifacts} />
         </details>
       )}
     </section>

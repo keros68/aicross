@@ -543,3 +543,288 @@
   line-height: 1.4;
   flex-shrink: 1;
 }
+
+/* ── TASK-109：轻量只读多文件 Diff 视图与行级批注导出 ── */
+.diff-viewer {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.diff-worktree-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-app);
+  font-size: 12px;
+}
+
+.diff-worktree-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.diff-worktree-status {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  color: var(--text-1);
+}
+
+.diff-worktree-path {
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+
+.diff-worktree-actions,
+.diff-toolbar-actions,
+.diff-comment-editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.diff-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.diff-toolbar-meta {
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.diff-copy-feedback {
+  color: var(--ok);
+  font-size: 12px;
+}
+
+.diff-comment-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--active-border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-app);
+}
+
+.diff-comment-editor-head {
+  font-size: 12px;
+  color: var(--text-1);
+}
+
+.diff-comment-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-panel);
+  color: var(--text-1);
+  font: 12px/1.5 inherit;
+  resize: vertical;
+}
+
+.diff-comment-list {
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-app);
+}
+
+.diff-comment-list-title {
+  margin-bottom: 6px;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.diff-comment-list ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.diff-comment-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.diff-comment-loc {
+  flex: 0 0 auto;
+  color: var(--text-2);
+}
+
+.diff-comment-body {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-1);
+  overflow-wrap: anywhere;
+}
+
+.diff-file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.diff-file {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-app);
+  overflow: hidden;
+}
+
+.diff-file-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-1);
+  font: 12px/1.4 inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.diff-file-head[aria-expanded='false'] {
+  border-bottom: 0;
+}
+
+.diff-file-chevron {
+  flex: 0 0 auto;
+  color: var(--text-3);
+}
+
+.diff-file-status {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  color: var(--text-2);
+  font-size: 11px;
+}
+
+.diff-file-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diff-file-stats {
+  flex: 0 0 auto;
+  font-size: 12px;
+}
+
+.diff-stat-add {
+  color: var(--ok);
+}
+
+.diff-stat-del {
+  color: var(--red);
+}
+
+.diff-file-body {
+  max-height: 300px;
+  overflow: auto;
+}
+
+.diff-binary-note {
+  padding: 8px 10px;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.diff-hunk-header {
+  padding: 3px 8px;
+  border-bottom: 1px solid var(--divider);
+  background: var(--bg-panel);
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.diff-hunk-lines {
+  display: flex;
+  flex-direction: column;
+}
+
+.diff-line {
+  display: grid;
+  grid-template-columns: 72px 14px minmax(0, 1fr);
+  align-items: start;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.diff-line-add {
+  background: color-mix(in srgb, var(--ok) 10%, transparent);
+}
+
+.diff-line-remove {
+  background: color-mix(in srgb, var(--red) 10%, transparent);
+}
+
+.diff-line-meta {
+  color: var(--text-3);
+}
+
+.diff-line.selected {
+  background: color-mix(in srgb, var(--active-border) 18%, transparent);
+}
+
+.diff-line-no {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 0 6px;
+  border: 0;
+  border-right: 1px solid var(--divider);
+  background: transparent;
+  color: var(--text-3);
+  font-size: 11px;
+  text-align: right;
+  cursor: pointer;
+}
+
+.diff-line-no:disabled {
+  cursor: default;
+}
+
+.diff-line-no:not(:disabled):hover {
+  color: var(--text-1);
+}
+
+.diff-line-sign {
+  text-align: center;
+  color: var(--text-3);
+  user-select: none;
+}
+
+.diff-line-code {
+  padding-right: 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

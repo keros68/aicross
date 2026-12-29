@@ -520,6 +520,11 @@ export interface RunViewArtifacts {
   worktree: string;
   diff: string;
   changedFileCount: number;
+  branch?: string;
+  baseCommit?: string;
+  candidateCommit?: string;
+  mergeStatus?: string;
+  mergedCommit?: string;
 }
 
 export interface RunViewNode {
