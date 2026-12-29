@@ -363,6 +363,10 @@ pub(crate) fn changed_files_between(
 /// 严格检测 worktree 验证失败是否属于「命令/测试运行器本身缺失」的环境未就绪。
 /// 绝不匹配 `node_modules`、`Cannot find module './foo'`、`ENOENT` 等业务代码或断言堆栈常见词。
 pub(crate) fn looks_like_env_not_ready(output: &str) -> bool {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static RE_POSIX_NOT_FOUND: OnceLock<Regex> = OnceLock::new();
+
     let lower = output.to_ascii_lowercase();
     const PATTERNS: &[&str] = &[
         "commandnotfoundexception",
@@ -370,11 +374,20 @@ pub(crate) fn looks_like_env_not_ready(output: &str) -> bool {
         "is not recognized as a name of a cmdlet",
         "not recognized as an internal or external command",
         "command not found",
-        ": not found",
         "no module named pytest",
         "no module named 'pytest'",
     ];
-    PATTERNS.iter().any(|p| lower.contains(p)) || output.contains("不是内部或外部命令")
+    let posix_shell_not_found = RE_POSIX_NOT_FOUND
+        .get_or_init(|| {
+            Regex::new(
+                r"(?m)^\s*(?:[a-z0-9_./-]*?(?:sh|dash|ash|bash|zsh)): (?:\d+: )?[^\r\n:]+: not found\s*$",
+            )
+            .unwrap()
+        })
+        .is_match(&lower);
+    PATTERNS.iter().any(|p| lower.contains(p))
+        || posix_shell_not_found
+        || output.contains("不是内部或外部命令")
 }
 
 /// 严格扫描目录自身及全部子目录中的符号链接与 Windows 重解析点（junction/symlink）。
@@ -473,7 +486,12 @@ fn verify_git_worktree_ownership(
     let back_ptr = resolved_gitdir.join("gitdir");
     let back_text = fs::read_to_string(&back_ptr)
         .map_err(|e| format!("读取 worktree 反向指针 {} 失败，拒绝删除：{e}", back_ptr.display()))?;
-    let back_path = PathBuf::from(back_text.trim());
+    let raw_back = PathBuf::from(back_text.trim());
+    let back_path = if raw_back.is_absolute() {
+        raw_back
+    } else {
+        resolved_gitdir.join(raw_back)
+    };
     let canon_back = fs::canonicalize(&back_path)
         .map_err(|e| format!("解析 worktree 反向指针 {} 失败，拒绝删除：{e}", back_path.display()))?;
     let canon_git_file = fs::canonicalize(&git_file)
@@ -505,6 +523,23 @@ fn verify_git_worktree_ownership(
     Ok(())
 }
 
+fn normalize_worktree_path_str(p: &Path) -> String {
+    let s = p
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    let s = s.strip_prefix("//?/").unwrap_or(&s).to_string();
+    #[cfg(windows)]
+    {
+        s.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s
+    }
+}
+
 /// 查询仓库所有注册 worktree，检查目标受控分支是否仍被其他工作树检出（如 `git worktree move` 移走后）。
 fn branch_checked_out_elsewhere(
     project: &Path,
@@ -521,27 +556,46 @@ fn branch_checked_out_elsewhere(
     }
     let target_ref = format!("refs/heads/{}", branch.trim());
     let expected_canon = fs::canonicalize(expected_worktree).ok();
+    let expected_norm = normalize_worktree_path_str(expected_worktree);
+
+    let check_stanza = |path: Option<String>, branch_ref: Option<String>, _prunable: bool| -> Option<String> {
+        let p = path?;
+        if branch_ref.as_deref() != Some(target_ref.as_str()) {
+            return None;
+        }
+        let same_canon = expected_canon
+            .as_ref()
+            .zip(fs::canonicalize(&p).ok().as_ref())
+            .is_some_and(|(a, b)| a == b);
+        let same_norm = normalize_worktree_path_str(Path::new(&p)) == expected_norm;
+        if same_canon || same_norm {
+            None
+        } else {
+            Some(p)
+        }
+    };
+
     let mut cur_path: Option<String> = None;
+    let mut cur_branch: Option<String> = None;
+    let mut cur_prunable = false;
     for entry in res.stdout.split('\0') {
         if entry.is_empty() {
-            cur_path = None;
+            if let Some(other) = check_stanza(cur_path.take(), cur_branch.take(), cur_prunable) {
+                return Ok(Some(other));
+            }
+            cur_prunable = false;
             continue;
         }
         if let Some(p) = entry.strip_prefix("worktree ") {
             cur_path = Some(p.to_string());
         } else if let Some(b) = entry.strip_prefix("branch ") {
-            if b == target_ref {
-                if let Some(ref p) = cur_path {
-                    let same = expected_canon
-                        .as_ref()
-                        .zip(fs::canonicalize(p).ok().as_ref())
-                        .is_some_and(|(a, b)| a == b);
-                    if !same {
-                        return Ok(Some(p.clone()));
-                    }
-                }
-            }
+            cur_branch = Some(b.to_string());
+        } else if entry == "prunable" || entry.starts_with("prunable ") {
+            cur_prunable = true;
         }
+    }
+    if let Some(other) = check_stanza(cur_path, cur_branch, cur_prunable) {
+        return Ok(Some(other));
     }
     Ok(None)
 }
@@ -1365,10 +1419,12 @@ mod tests {
 
     #[test]
     fn task108_review_fixes_env_not_ready_and_merge_head_guard() {
-        // node_modules 堆栈与相对导入错误绝不误判为环境未就绪
+        // node_modules 堆栈、相对导入与测试断言 404: Not Found 绝不误判为环境未就绪
         assert!(!looks_like_env_not_ready("FAIL src/a.test.ts\n  at node_modules/vitest/dist/chunk.js:12"));
         assert!(!looks_like_env_not_ready("Error: Cannot find module './missing-local-file'"));
+        assert!(!looks_like_env_not_ready("AssertionError: 404: Not Found"));
         assert!(looks_like_env_not_ready("foo : The term 'foo' is not recognized as the name of a cmdlet"));
+        assert!(looks_like_env_not_ready("/bin/sh: 1: pytest: not found"));
 
         // 主仓存在未完成 MERGE_HEAD 时绝不中止用户原有合并
         let project = init_temp_repo("merge-head-guard");

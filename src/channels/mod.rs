@@ -899,14 +899,18 @@ fn detect_http200_error_envelope(map: &serde_json::Map<String, Value>) -> Option
     {
         return None;
     }
-    // 只拦截无歧义的上游 API 错误信封（HTTP 状态码严格限定 400..=599，避免误杀业务 code=1001/20000）。
-    let http_err_code = |obj: &serde_json::Map<String, Value>| {
-        ["code", "statusCode", "status_code", "status"]
-            .iter()
+    // 只拦截无歧义的上游 API 错误信封（HTTP 状态码严格限定 400..=599，避免误杀业务 code=1001/20000 或 mock {"status":404}）。
+    let http_err_code = |obj: &serde_json::Map<String, Value>, include_status: bool| {
+        let keys: &[&str] = if include_status {
+            &["code", "statusCode", "status_code", "status"]
+        } else {
+            &["code", "statusCode", "status_code"]
+        };
+        keys.iter()
             .filter_map(|k| obj.get(*k).and_then(Value::as_i64))
             .any(|c| (400..=599).contains(&c))
     };
-    let top_http_err = http_err_code(map);
+    let top_http_err = http_err_code(map, false);
     let is_api_error_type = |s: &str| {
         let lower = s.trim().to_ascii_lowercase();
         lower.ends_with("_error")
@@ -929,7 +933,7 @@ fn detect_http200_error_envelope(map: &serde_json::Map<String, Value>) -> Option
             .filter_map(|k| inner.get(*k).and_then(Value::as_str))
             .map(str::trim)
             .find(|s| !s.is_empty());
-        let inner_http_err = http_err_code(inner);
+        let inner_http_err = http_err_code(inner, true);
         let inner_api_type = ["type", "code"]
             .iter()
             .filter_map(|k| inner.get(*k).and_then(Value::as_str))
@@ -943,7 +947,11 @@ fn detect_http200_error_envelope(map: &serde_json::Map<String, Value>) -> Option
             }
         }
     }
-    if top_http_err || map.get("type").and_then(Value::as_str) == Some("error") {
+    let top_api_type = map
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|s| is_api_error_type(s));
+    if top_http_err || top_api_type.is_some() {
         if let Some(msg) = ["message", "msg", "detail", "error"]
             .iter()
             .filter_map(|k| map.get(*k).and_then(Value::as_str))
@@ -2303,6 +2311,8 @@ mod tests {
         assert!(check_deterministic_output_quality(r#"{"error":{"code":0,"message":"无错误"}}"#).is_ok());
         assert!(check_deterministic_output_quality(r#"{"code":20000,"message":"success"}"#).is_ok());
         assert!(check_deterministic_output_quality(r#"{"code":1001,"message":"样品编号已登记"}"#).is_ok());
+        assert!(check_deterministic_output_quality(r#"{"type":"error","message":"样品编号重复"}"#).is_ok());
+        assert!(check_deterministic_output_quality(r#"{"status":404,"message":"Not Found"}"#).is_ok());
         // 明确上游 HTTP 200 API 错误信封拦截
         let env_err = check_deterministic_output_quality(
             r#"{"error":{"message":"insufficient quota","type":"insufficient_quota"}}"#,
@@ -2322,7 +2332,7 @@ mod tests {
                 .is_err()
         );
         assert!(
-            check_deterministic_output_quality(r#"{"type":"error","message":"upstream bad gateway"}"#)
+            check_deterministic_output_quality(r#"{"type":"api_error","message":"upstream bad gateway"}"#)
                 .is_err()
         );
         // Codex 中途重连错误后若 turn.completed 成功产出正文，应保留结果不作废

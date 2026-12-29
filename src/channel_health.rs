@@ -110,14 +110,15 @@ pub(crate) fn classify_failure(
     }
 
     let lower_combined = combined.to_ascii_lowercase();
-    if [
-        "credit balance is too low",
-        "insufficient_quota",
-        "insufficient balance",
-        "exceeded your current quota",
-    ]
-    .iter()
-    .any(|m| lower_combined.contains(m))
+    if has_http_402(&combined)
+        || [
+            "credit balance is too low",
+            "insufficient_quota",
+            "insufficient balance",
+            "exceeded your current quota",
+        ]
+        .iter()
+        .any(|m| lower_combined.contains(m))
     {
         return (ErrorClass::QuotaExhausted, None);
     }
@@ -129,26 +130,27 @@ pub(crate) fn classify_failure(
     (ErrorClass::TransientInfra, None)
 }
 
+fn has_http_402(text: &str) -> bool {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static RE_HTTP_402: OnceLock<Regex> = OnceLock::new();
+    RE_HTTP_402
+        .get_or_init(|| {
+            Regex::new(
+                r#"(?i)(?:http(?:/[12](?:\.1)?)?|status(?:[\s_-]?code)?|error(?:\s+code)?)\s*["']?[:=\s]+["']?402\b|\b402\s+payment\b"#,
+            )
+            .unwrap()
+        })
+        .is_match(text)
+}
+
 fn classify_quota_hit(combined: &str, hit: Option<QuotaHit>) -> (ErrorClass, Option<QuotaHit>) {
     let lower = combined.to_ascii_lowercase();
-    let has_http_402 = [
-        "http 402",
-        "http/1.1 402",
-        "http/2 402",
-        "status 402",
-        "status: 402",
-        "\"status\":402",
-        "\"statuscode\":402",
-        "402 payment",
-        "error 402",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker));
+    let has_http_402 = has_http_402(combined);
 
-    let has_concurrency_or_burst = [
+    let has_short_window_rate = [
         "concurrent",
         "concurrency",
-        "too many requests",
         "requests per minute",
         "tokens per minute",
         "per minute",
@@ -160,6 +162,8 @@ fn classify_quota_hit(combined: &str, hit: Option<QuotaHit>) -> (ErrorClass, Opt
     ]
     .iter()
     .any(|marker| lower.contains(marker) || combined.contains(marker));
+
+    let has_concurrency_or_burst = has_short_window_rate || lower.contains("too many requests");
 
     let hard_quota_or_balance = hit.as_ref().is_some_and(|h| h.reason == "balance")
         || has_http_402
@@ -173,7 +177,7 @@ fn classify_quota_hit(combined: &str, hit: Option<QuotaHit>) -> (ErrorClass, Opt
         ]
         .iter()
         .any(|marker| lower.contains(marker) || combined.contains(marker))
-        || (lower.contains("quota exceeded") && !has_concurrency_or_burst);
+        || (lower.contains("quota exceeded") && !has_short_window_rate);
 
     let has_cycle_or_balance = hard_quota_or_balance
         || hit.as_ref().is_some_and(|h| h.resets_at.is_some())
@@ -343,13 +347,17 @@ fn health_lock_file(root: &Path) -> PathBuf {
     root.join("channel-health.lock")
 }
 
-fn load_health_store_strict(root: &Path) -> Result<ChannelHealthStore, String> {
+enum HealthLoadError {
+    Io(String),
+    Corrupt,
+}
+
+fn load_health_store_strict(root: &Path) -> Result<ChannelHealthStore, HealthLoadError> {
     let path = health_file(root);
     match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|e| format!("解析通道健康文件 {} 失败：{e}", path.display())),
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| HealthLoadError::Corrupt),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ChannelHealthStore::default()),
-        Err(e) => Err(format!("读取通道健康文件 {} 失败：{e}", path.display())),
+        Err(e) => Err(HealthLoadError::Io(format!("读取通道健康文件 {} 失败：{e}", path.display()))),
     }
 }
 
@@ -388,15 +396,19 @@ fn update_health_store<T>(
     let _lock = FileLock::acquire(&health_lock_file(root), HEALTH_LOCK_TIMEOUT)?;
     let mut store = match load_health_store_strict(root) {
         Ok(store) => store,
-        Err(_) => {
-            // 文件损坏时改名备份后自愈重建，避免冷却机制永久卡死。
+        Err(HealthLoadError::Io(msg)) => return Err(msg),
+        Err(HealthLoadError::Corrupt) => {
+            // 仅在 JSON 明确损坏时改名备份后自愈重建；瞬时 I/O 锁冲突直接报错，绝不误清空历史冷却。
             let path = health_file(root);
             if path.exists() {
+                let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
                 let backup = root.join(format!(
-                    "channel-health.json.corrupt.{}",
-                    Local::now().timestamp()
+                    "channel-health.json.corrupt.{}.{}",
+                    Local::now().timestamp_millis(),
+                    short_id
                 ));
-                let _ = fs::rename(&path, &backup);
+                fs::rename(&path, &backup)
+                    .map_err(|e| format!("备份损坏的通道健康文件失败：{e}"))?;
             }
             ChannelHealthStore::default()
         }
@@ -440,19 +452,19 @@ fn truncate_reason(text: &str) -> String {
 
     let clipped: String = text.trim().chars().take(400).collect();
     let s = RE_URL_CRED
-        .get_or_init(|| Regex::new(r"(?i)(https?://)[^/\s@]+@").unwrap())
+        .get_or_init(|| Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@").unwrap())
         .replace_all(&clipped, "$1[REDACTED]@");
     let s = RE_URL_QUERY
-        .get_or_init(|| Regex::new(r#"(?i)(https?://[^\s"'<>?]+)\?[^\s"'<>]+"#).unwrap())
+        .get_or_init(|| Regex::new(r#"(?i)([a-z][a-z0-9+.-]*://[^\s"'<>?]+)\?[^\s"'<>]+"#).unwrap())
         .replace_all(&s, "$1");
     let s = RE_BEARER
-        .get_or_init(|| Regex::new(r#"(?i)bearer\s+[^\s"',}\]]+"#).unwrap())
+        .get_or_init(|| Regex::new(r#"(?i)bearer\s+[^\s"',}\]\\]+"#).unwrap())
         .replace_all(&s, "Bearer [REDACTED]");
     let s = RE_PREFIX_KEY
         .get_or_init(|| Regex::new(r"\b(?:sk-[A-Za-z0-9_-]{6,}|AIza[A-Za-z0-9_-]{10,}|ghp_[A-Za-z0-9]{10,}|xox[baprs]-[A-Za-z0-9-]{8,})\b").unwrap())
         .replace_all(&s, "[REDACTED]");
     let s = RE_KV_SECRET
-        .get_or_init(|| Regex::new(r#"(?i)(api[_-]?key|auth[_-]?token|access[_-]?token|token|secret|authorization)(["']?\s*[:=]\s*["']?)[^\s"',}&]+"#).unwrap())
+        .get_or_init(|| Regex::new(r#"(?i)(api[_-]?key|auth[_-]?token|access[_-]?token|token|secret|authorization)((?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)[^\s"',}&\\]+"#).unwrap())
         .replace_all(&s, "$1$2[REDACTED]");
 
     let normalized = s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1081,12 +1093,19 @@ mod tests {
     #[test]
     fn review_fixes_sanitize_secrets_preserve_longer_cooldown_and_classify_priority() {
         let cleaned = truncate_reason(
-            r#"POST https://user:pw@relay.example/v1?api_key=abc failed: {"Authorization":"Bearer topsecret","key":"sk-live123456"}"#,
+            r#"POST socks5://user:pw@relay.example/v1?api_key=abc failed: {\"api_key\":\"escsecret99\",\"Authorization\":\"Bearer topsecret\",\"key\":\"sk-live123456\"}"#,
         );
         assert!(!cleaned.contains("pw"), "{cleaned}");
         assert!(!cleaned.contains("api_key=abc"), "{cleaned}");
+        assert!(!cleaned.contains("escsecret99"), "{cleaned}");
         assert!(!cleaned.contains("topsecret"), "{cleaned}");
         assert!(!cleaned.contains("sk-live123456"), "{cleaned}");
+
+        // HTTP 402 变体与无短窗词的 429 quota exceeded 归类为周期额度耗尽
+        let (c_402_var, _) = classify_failure("error", "API Error: 402 Payment Required", "api error", Some(1));
+        assert_eq!(c_402_var, ErrorClass::QuotaExhausted);
+        let (c_429_quota, _) = classify_failure("error", "HTTP 429 Too Many Requests: quota exceeded", "rate limit", Some(1));
+        assert_eq!(c_429_quota, ErrorClass::QuotaExhausted);
 
         // 请求号含 402 的 429 与每分钟配额限流不得误判为周期额度耗尽
         let (c_req402, _) = classify_failure(

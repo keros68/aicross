@@ -8,6 +8,7 @@ export interface DiffComment {
   endLine: number;
   side: 'new' | 'old';
   body: string;
+  stale?: boolean;
 }
 
 export interface CommentExportContext {
@@ -54,25 +55,16 @@ export interface WorktreeCliCommands {
   discardConfirm: string;
 }
 
-// 安全无须引号的参数：以字母或数字开头（防止以 `-` 开头被 CLI 解析为选项）。
+// 严格白名单：只为纯安全标识符生成可复制 CLI 命令，杜绝任何 shell 元字符注入或 `-` 选项注入。
 const SAFE_CLI_ARG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
-function formatCliArg(value: string): string {
-  const cleaned = value.replace(/[\r\n\0]/g, '');
-  if (SAFE_CLI_ARG_RE.test(cleaned)) {
-    return cleaned;
+export function worktreeCliCommands(runId: string, nodeId: string): WorktreeCliCommands | null {
+  if (!SAFE_CLI_ARG_RE.test(runId) || !SAFE_CLI_ARG_RE.test(nodeId)) {
+    return null;
   }
-  // 含特殊字符或以 `-` 开头时用双引号包裹并转义反斜杠与双引号（兼容 PowerShell / bash / cmd）。
-  const escaped = cleaned.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  return `"${escaped}"`;
-}
-
-export function worktreeCliCommands(runId: string, nodeId: string): WorktreeCliCommands {
-  const r = formatCliArg(runId);
-  const n = formatCliArg(nodeId);
   return {
-    merge: `aicross merge ${r} ${n}`,
-    discardPreview: `aicross discard ${r} ${n}`,
-    discardConfirm: `aicross discard ${r} ${n} --yes`,
+    merge: `aicross merge ${runId} ${nodeId}`,
+    discardPreview: `aicross discard ${runId} ${nodeId}`,
+    discardConfirm: `aicross discard ${runId} ${nodeId} --yes`,
   };
 }

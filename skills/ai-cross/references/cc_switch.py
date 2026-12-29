@@ -27,15 +27,18 @@ def _sanitize_endpoint(url):
     """输出展示前剥离 URL 中的 user:pass@、查询参数与片段；解析失败绝不原样暴露凭据。"""
     if not url or not isinstance(url, str):
         return url
+    raw = url.strip()
+    if "://" not in raw:
+        # 无协议头时先直接剥离查询参数、片段与 user:pass@，防止 urlsplit 把 user: 当成 scheme 泄漏密码。
+        cleaned = raw.split("#", 1)[0].split("?", 1)[0]
+        if "@" in cleaned:
+            cleaned = cleaned.rsplit("@", 1)[-1]
+        return cleaned or "[invalid-endpoint]"
     try:
-        parts = urlsplit(url.strip())
-        if not parts.scheme:
-            # 无协议头时先砍掉查询参数、片段与 user:pass@
-            cleaned = url.strip().split("#", 1)[0].split("?", 1)[0]
-            if "@" in cleaned:
-                cleaned = cleaned.rsplit("@", 1)[-1]
-            return cleaned
+        parts = urlsplit(raw)
         host = parts.hostname or ""
+        if not host:
+            return "[invalid-endpoint]"
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
         netloc = f"{host}:{parts.port}" if parts.port else host

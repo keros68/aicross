@@ -54,31 +54,41 @@ export function DiffViewer({ runId, nodeId, artifacts }: Props) {
   const [selection, setSelection] = useState<PendingSelection | null>(null);
   const [draftBody, setDraftBody] = useState('');
   const [comments, setComments] = useState<DiffComment[]>([]);
-  const [commentsStale, setCommentsStale] = useState(false);
   const [copyFeedback, setCopyFeedback] = useState('');
   const [manualCopyText, setManualCopyText] = useState('');
-  const [boundVersion, setBoundVersion] = useState(() => `${runId}:${nodeId}:${artifacts.candidateCommit ?? ''}:${artifacts.diff.length}`);
+  const [boundSnap, setBoundSnap] = useState(() => ({
+    nodeKey: `${runId}\0${nodeId}`,
+    commit: artifacts.candidateCommit ?? '',
+    diff: artifacts.diff,
+  }));
 
-  // 切换不同派发/节点时重置状态；同一节点刷新出新候选提交或 diff 时保留已有批注并标为待核对，不静默清空用户输入。
+  // 切换不同派发/节点时重置状态；同一节点刷新出新候选提交或 diff 时仅将旧批注逐条标为待核对，不影响刷新后新建的批注。
   useEffect(() => {
-    const nextVersion = `${runId}:${nodeId}:${artifacts.candidateCommit ?? ''}:${artifacts.diff.length}`;
-    if (nextVersion === boundVersion) return;
-    const sameNode = boundVersion.startsWith(`${runId}:${nodeId}:`);
-    setBoundVersion(nextVersion);
+    const nextNodeKey = `${runId}\0${nodeId}`;
+    const nextCommit = artifacts.candidateCommit ?? '';
+    if (
+      nextNodeKey === boundSnap.nodeKey
+      && nextCommit === boundSnap.commit
+      && artifacts.diff === boundSnap.diff
+    ) {
+      return;
+    }
+    const sameNode = nextNodeKey === boundSnap.nodeKey;
+    setBoundSnap({ nodeKey: nextNodeKey, commit: nextCommit, diff: artifacts.diff });
     if (!sameNode) {
       setComments([]);
-      setCommentsStale(false);
       setSelection(null);
       setDraftBody('');
       setManualCopyText('');
     } else {
       setSelection(null);
       setManualCopyText('');
-      setCommentsStale((prev) => prev || comments.length > 0);
+      setComments((prev) => prev.map((item) => ({ ...item, stale: true })));
     }
-  }, [runId, nodeId, artifacts.candidateCommit, artifacts.diff, boundVersion, comments.length]);
+  }, [runId, nodeId, artifacts.candidateCommit, artifacts.diff, boundSnap]);
 
   const cli = useMemo(() => worktreeCliCommands(runId, nodeId), [runId, nodeId]);
+  const staleCount = useMemo(() => comments.filter((item) => item.stale).length, [comments]);
 
   const flashCopy = (label: string) => {
     setCopyFeedback(label);
@@ -178,7 +188,7 @@ export function DiffViewer({ runId, nodeId, artifacts }: Props) {
             )}
             <span className="run-viewer-mono diff-worktree-path" title={worktree}>{worktree}</span>
           </div>
-          {(canMerge || canDiscard) && (
+          {cli !== null && (canMerge || canDiscard) && (
             <div className="diff-worktree-actions">
               {canMerge && (
                 <button
@@ -289,16 +299,15 @@ export function DiffViewer({ runId, nodeId, artifacts }: Props) {
         <div className="diff-comment-list">
           <div className="diff-comment-list-title">
             批注清单 · {comments.length} 条（只读导出，不直接派发）
-            {commentsStale && ' · 候选内容已刷新，请核对行号或清空'}
+            {staleCount > 0 && ` · 其中 ${staleCount} 条来自刷新前，请核对行号或清空`}
           </div>
-          {commentsStale && (
+          {staleCount > 0 && (
             <div className="diff-toolbar-actions">
               <button
                 type="button"
                 className="btn small"
                 onClick={() => {
-                  setComments([]);
-                  setCommentsStale(false);
+                  setComments((prev) => prev.filter((item) => !item.stale));
                 }}
               >
                 清空过期批注

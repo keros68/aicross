@@ -279,6 +279,17 @@ class TestTask106CompatAndSecurity(Base):
         self.assertEqual(env["ANTHROPIC_BASE_URL"], "https://key.invalid")
         self.assertNotIn(sentinel, sout + serr)
 
+    def test_sanitize_endpoint_strips_credentials_with_and_without_scheme(self):
+        self.assertEqual(
+            cc_switch._sanitize_endpoint("https://user:secret@relay.invalid:8443/v1?api_key=abc#frag"),
+            "https://relay.invalid:8443/v1",
+        )
+        self.assertEqual(
+            cc_switch._sanitize_endpoint("alice:topsecret@relay.invalid/v1?token=xyz"),
+            "relay.invalid/v1",
+        )
+        self.assertNotIn("topsecret", cc_switch._sanitize_endpoint("alice:topsecret@relay.invalid/v1"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -36,12 +36,14 @@ describe('diff-export', () => {
     expect(formatLineRange({ filePath: 'a.ts', startLine: 3, endLine: 3, side: 'new' })).toBe('a.ts:L3');
   });
 
-  it('produces copyable read-only CLI commands for merge and discard', () => {
+  it('produces copyable read-only CLI commands for merge and discard and rejects unsafe IDs', () => {
     const cli = worktreeCliCommands('r1', 'n1');
-    expect(cli.merge).toBe('aicross merge r1 n1');
-    expect(cli.discardPreview).toBe('aicross discard r1 n1');
-    expect(cli.discardConfirm).toBe('aicross discard r1 n1 --yes');
-    const quoted = worktreeCliCommands('r 1', '--bad"id\nrm');
-    expect(quoted.merge).toBe('aicross merge "r 1" "--bad\\"idrm"');
+    expect(cli).not.toBeNull();
+    expect(cli?.merge).toBe('aicross merge r1 n1');
+    expect(cli?.discardPreview).toBe('aicross discard r1 n1');
+    expect(cli?.discardConfirm).toBe('aicross discard r1 n1 --yes');
+    expect(worktreeCliCommands('r 1', 'n1')).toBeNull();
+    expect(worktreeCliCommands('r1', '--bad')).toBeNull();
+    expect(worktreeCliCommands('r1', '$(whoami)')).toBeNull();
   });
 });

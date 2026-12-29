@@ -1109,11 +1109,12 @@ pub(crate) fn dispatch_stage_core(
             list
         })
         .collect();
+    // 若指定了阶段级被审方，始终预置进阶段注册表（即使各节点另有各自 excluded_vendors 也不得绕过）。
+    if !request.reviewed_vendor.trim().is_empty() {
+        reviewer_initial.push(request.reviewed_vendor.clone());
+    }
     // 若全部严格盲审节点共享同一被审方（常规单向盲审），直接预置进阶段注册表；双向交叉审查则逐节点校验。
     if distinct_excluded_sets.len() <= 1 {
-        if !request.reviewed_vendor.trim().is_empty() {
-            reviewer_initial.push(request.reviewed_vendor.clone());
-        }
         if let Some(shared_set) = distinct_excluded_sets.into_iter().next() {
             reviewer_initial.extend(shared_set);
         }
@@ -3003,17 +3004,15 @@ fn run_one_with_guards(
         } else {
             None
         };
-        // TASK-106 P0-2：按次或未知计费备选保护阀（交集规则）：必须同时满足
+        // TASK-106 P0-2：按次计费备选保护阀（交集规则）：必须同时满足
         // ① 用户已显式授权按次备选（--allow-paid-fallback 或显式配置且 max_paid_calls > 0）
         // ② 前置失败确属周期额度耗尽（quota_exhausted，绝不含瞬时并发 429 或普通 5xx）。
-        let needs_paid_gate = crate::recommend::is_per_call(&candidate.agent, &candidate.provider, &candidate.model)
-            || crate::recommend::requires_paid_authorization(&candidate.agent, &candidate.provider, &candidate.model);
-        if needs_paid_gate {
+        if crate::recommend::is_per_call(&candidate.agent, &candidate.provider, &candidate.model) {
             let paid_authorized = node.allow_paid_fallback || (is_explicit && settings.max_paid_calls > 0);
             let is_confirmed_quota = result.status == "quota_exhausted"
                 && result.error_class == crate::channel_health::ErrorClass::QuotaExhausted.as_str();
             if !(paid_authorized && is_confirmed_quota) {
-                blocked_notes.push(format!("跳过 {next_route}（按次或未知计费备选未授权或非周期额度耗尽）"));
+                blocked_notes.push(format!("跳过 {next_route}（按次计费备选未授权或非周期额度耗尽）"));
                 continue;
             }
         }
