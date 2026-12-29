@@ -1233,8 +1233,15 @@ fn apply_prepared_pi_detection(
 
 fn set_agent_detection(store: &mut ResourceStore, agent_id: &str, detected: bool, version: &str) {
     if let Some(agent) = store.agents.iter_mut().find(|agent| agent.id == agent_id) {
+        // 本次仅探测到程序存在但 --version 超时退回「已检测」时，保留已记录的有效版本号，
+        // 避免把 agy 1.5.0+ 等版本门控静默降级为旧版。
+        let keep_previous = detected
+            && version.trim() == "已检测"
+            && !matches!(agent.version.trim(), "" | "未检测" | "已检测");
         agent.detected = detected;
-        agent.version = version.to_string();
+        if !keep_previous {
+            agent.version = version.to_string();
+        }
     }
 }
 
@@ -6618,5 +6625,31 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n\
         let json = serde_json::to_value(&store).unwrap();
         assert_eq!(json["agents"][0]["untested"], true);
         assert!(json["agents"][0]["homepage"].is_string());
+    }
+
+    #[test]
+    fn set_agent_detection_preserves_version_when_probe_falls_back_to_detected() {
+        let mut store = ResourceStore::default();
+        ensure_agents(&mut store);
+
+        set_agent_detection(&mut store, "agy", true, "已检测");
+        assert_eq!(agent_version_in(&store, "agy").as_deref(), Some("已检测"));
+
+        set_agent_detection(&mut store, "agy", true, "1.6.5");
+        assert_eq!(agent_version_in(&store, "agy").as_deref(), Some("1.6.5"));
+
+        // 偶发 --version 超时退回「已检测」时，不得覆盖已有版本号。
+        set_agent_detection(&mut store, "agy", true, "已检测");
+        assert_eq!(agent_version_in(&store, "agy").as_deref(), Some("1.6.5"));
+
+        // 拿到新版本号时正常更新。
+        set_agent_detection(&mut store, "agy", true, "1.6.6");
+        assert_eq!(agent_version_in(&store, "agy").as_deref(), Some("1.6.6"));
+
+        // 卸载/未检测到时正常清为未检测。
+        set_agent_detection(&mut store, "agy", false, "未检测");
+        let agy = store.agents.iter().find(|agent| agent.id == "agy").unwrap();
+        assert!(!agy.detected);
+        assert_eq!(agy.version, "未检测");
     }
 }

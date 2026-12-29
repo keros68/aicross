@@ -604,6 +604,10 @@ pub fn cancel_registered(key: &str) -> bool {
     }
 }
 
+/// `--version` 探测超时：全量探测并行拉起全部 agent，Windows 冷启动或安全软件扫描下
+/// 2 秒容易超时退化为「已检测」，进而把 agy 1.5.0+ 误判为旧版纯文本通道。
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// 跑 `<binary> <version_arg>` 取版本行；版本参数由支持清单给（TASK-61）。
 #[allow(dead_code)]
 pub fn version_with_arg(binary: &Path, version_arg: &str) -> Option<String> {
@@ -611,7 +615,7 @@ pub fn version_with_arg(binary: &Path, version_arg: &str) -> Option<String> {
         binary,
         &[version_arg.to_string()],
         None,
-        Duration::from_secs(2),
+        VERSION_PROBE_TIMEOUT,
         None,
     )
     .ok()?;
@@ -1220,5 +1224,10 @@ mod tests {
         }
         assert!(child.try_wait().unwrap().is_none(), "根进程不应被结束");
         terminate_process_tree(&mut child);
+    }
+
+    #[test]
+    fn version_probe_timeout_leaves_headroom_for_parallel_cold_starts() {
+        assert!(VERSION_PROBE_TIMEOUT >= Duration::from_secs(8));
     }
 }
