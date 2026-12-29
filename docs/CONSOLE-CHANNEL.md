@@ -446,9 +446,11 @@ planning / execution 时退出 2（这两个角色默认补的是共享位置）
 补位，notes 写「使用角色默认 X（不在推荐范围：原因）」。`config set` 只认
 `dispatch-settings.json` 的键
 （`timeoutSecs`、`execTimeoutSecs`、`idleTimeoutSecs`、`concurrency`、`maxRequests`、`fixRoundLimit`、`swarmLimit`、
-`consoleRunLimit`、`validationCommand`、`redact`、`writeProjectDispatch`、
-`acpEnabled`、`ccSwitchPath`、`classificationModel`、`classifyProposals`）；
+`consoleRunLimit`、`maxModelCalls`、`maxPaidCalls`、`maxTotalSecs`、`validationCommand`、`redact`、`writeProjectDispatch`、
+`acpEnabled`、`ccSwitchPath`、`classificationModel`、`classifyProposals`、`dispatchProxy`）；
 越界夹取与小数取整在 stderr 说明，未知键退出 2；文件损坏时退出 1，不覆盖。
+`maxModelCalls`（默认 12，范围 1–100）、`maxPaidCalls`（默认 0，范围 0–50）与 `maxTotalSecs`（默认 3600，范围 60–14400）限制单次派发跨主备与修正轮的总模型调用次数、按次计费调用次数与累计墙钟时长。
+`dispatch` 支持 `--dry-run`（仅输出计划摘要、风险标记与 SHA-256 `plan_hash`，不落图、不起后台进程）与 `--confirm-plan <hash>`（参数防漂移与防误触核对，材料、模型、备选、计费或权限任一项变化即拒发）；另支持 `--allow-paid-fallback`（与周期额度耗尽取交集后允许按次计费备选）与 `--allow-non-independent`（显式允许按非独立复核运行）。`resources health [--clear [<key>]]` 查看或清理持久化于 `channel-health.json` 的通道冷却记录。
 `timeoutSecs` 默认 600 秒，供只读与盲位置使用；`execTimeoutSecs` 默认 1800 秒，供非盲的可写位置（单写者、worktree）使用；
 `idleTimeoutSecs` 默认 300 秒，限制连续无输出时间，目前只用于 pi 的只读与盲位置。总时长到限时错误为「执行超过 N 秒」，
 无输出到限时错误为「连续 N 秒无输出」。三项上限均为 3600 秒。

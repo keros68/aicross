@@ -84,6 +84,15 @@ pub struct EngineSettings {
     pub validation_command: String,
     pub acp_enabled: bool,
     pub fix_round_limit: usize,
+    /// TASK-106：单次 run 跨主/备/修正轮的总模型调用硬顶（默认 12，范围 1–100）。
+    #[serde(default = "default_max_model_calls")]
+    pub max_model_calls: usize,
+    /// TASK-106：单次 run 允许的按次计费调用硬顶（默认 0，范围 0–50）。
+    #[serde(default)]
+    pub max_paid_calls: usize,
+    /// TASK-106：单次 run 累计墙钟时长上限（默认 3600 秒，范围 60–14400）。
+    #[serde(default = "default_max_total_secs")]
+    pub max_total_secs: u64,
     /// TASK-96 派发代理：空串跟随环境变量，`system` 跟随系统代理，其余为代理地址。
     /// 生效在 startup_env（进程启动与保存设置时），这里只供读写与界面显示。
     #[serde(default)]
@@ -100,6 +109,20 @@ pub struct EngineSettings {
     /// `"all"` 为 `--with-decided`（全部位置附上），`"none"` 为 `--no-decided`（全部不附）。
     #[serde(skip)]
     pub decided_mode: String,
+    /// TASK-106：本次派发显式允许按次计费备选（运行时字段，不写进设置文件）。
+    #[serde(skip)]
+    pub allow_paid_fallback: bool,
+    /// TASK-106：本次派发显式允许非独立复核（运行时字段，不写进设置文件）。
+    #[serde(skip)]
+    pub allow_non_independent: bool,
+}
+
+fn default_max_model_calls() -> usize {
+    12
+}
+
+fn default_max_total_secs() -> u64 {
+    3600
 }
 
 impl Default for EngineSettings {
@@ -120,10 +143,15 @@ impl Default for EngineSettings {
             validation_command: String::new(),
             acp_enabled: false,
             fix_round_limit: 1,
+            max_model_calls: default_max_model_calls(),
+            max_paid_calls: 0,
+            max_total_secs: default_max_total_secs(),
             dispatch_proxy: String::new(),
             host_vendor: String::new(),
             read_only_task: false,
             decided_mode: String::new(),
+            allow_paid_fallback: false,
+            allow_non_independent: false,
         }
     }
 }
@@ -143,6 +171,9 @@ impl EngineSettings {
             swarm_limit: self.swarm_limit,
             acp_enabled: self.acp_enabled,
             fix_round_limit: self.fix_round_limit,
+            max_model_calls: self.max_model_calls,
+            max_paid_calls: self.max_paid_calls,
+            max_total_secs: self.max_total_secs,
         }
     }
 }
@@ -182,10 +213,21 @@ pub(crate) fn settings_from_value(map: &serde_json::Map<String, Value>) -> Engin
         fix_round_limit: finite_number(map.get("fixRoundLimit"), 1.0)
             .floor()
             .clamp(0.0, 3.0) as usize,
+        max_model_calls: finite_number(map.get("maxModelCalls"), 12.0)
+            .floor()
+            .clamp(1.0, 100.0) as usize,
+        max_paid_calls: finite_number(map.get("maxPaidCalls"), 0.0)
+            .floor()
+            .clamp(0.0, 50.0) as usize,
+        max_total_secs: finite_number(map.get("maxTotalSecs"), 3600.0)
+            .floor()
+            .clamp(60.0, 14400.0) as u64,
         dispatch_proxy: crate::startup_env::normalize_dispatch_proxy(&string("dispatchProxy")).unwrap_or_default(),
         host_vendor: String::new(),
         read_only_task: false,
         decided_mode: String::new(),
+        allow_paid_fallback: false,
+        allow_non_independent: false,
     }
 }
 
@@ -286,6 +328,12 @@ pub struct EngineRun {
     /// `.aicross/decided.md` 附加策略：空串默认、`"all"` 显式全附、`"none"` 显式不附。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub decided_mode: String,
+    /// TASK-106：显式允许按次计费备选。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_paid_fallback: bool,
+    /// TASK-106：显式允许非独立复核。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_non_independent: bool,
     pub updated_at: String,
 }
 
@@ -1791,7 +1839,7 @@ fn build_request(
     } else {
         decided_section(project_path)
     };
-    let nodes = ids
+    let nodes: Vec<DispatchNodeRequest> = ids
         .iter()
         .filter_map(|id| {
             let node = graph.nodes.get(id)?;
@@ -1858,6 +1906,26 @@ fn build_request(
                         .unwrap_or_default(),
                 });
             let (session_id, previous_runner) = continuation(graph, id);
+            let reviewed_for_node = if target.visibility == "盲" && is_review_node(target) {
+                node.parents
+                    .iter()
+                    .filter_map(|pid| graph.nodes.get(pid))
+                    .find(|parent| parent.target.is_some())
+                    .and_then(|parent| {
+                        parent
+                            .reply
+                            .as_ref()
+                            .and_then(|r| r.vendor.clone())
+                            .filter(|v| !v.trim().is_empty())
+                    })
+                    .unwrap_or_else(|| settings.host_vendor.clone())
+            } else {
+                String::new()
+            };
+            let mut excluded_vendors = Vec::new();
+            if !reviewed_for_node.trim().is_empty() {
+                excluded_vendors.push(reviewed_for_node);
+            }
             Some(DispatchNodeRequest {
                 node_id: id.clone(),
                 stage: graph_stage(graph, id),
@@ -1887,9 +1955,16 @@ fn build_request(
                 review_material_validation: target.role == "验证" && target.visibility == "盲",
                 fix_round: is_fix_round_execution(graph, id),
                 interactive: false,
+                excluded_vendors,
+                allow_paid_fallback: settings.allow_paid_fallback,
+                allow_non_independent: settings.allow_non_independent,
             })
         })
         .collect();
+    let reviewed_vendor = nodes
+        .iter()
+        .find_map(|n| n.excluded_vendors.first().cloned())
+        .unwrap_or_else(|| settings.host_vendor.clone());
     DispatchStageRequest {
         run_id: run_id.into(),
         stage,
@@ -1899,6 +1974,8 @@ fn build_request(
         // TASK-43：验收条件由 FileSink 在派出前从 run 文件盖到请求上；
         // 这里恒为空，金标准夹具的请求不受影响。
         accept_criteria: String::new(),
+        reviewed_vendor,
+        run_budget: None,
     }
 }
 
@@ -3573,6 +3650,12 @@ pub(crate) fn run_pipeline(
     let mut processed: HashSet<String> = HashSet::new();
     let mut error = String::new();
     let mut run_notes: Vec<String> = Vec::new();
+    let run_budget = Arc::new(crate::channel_health::RunBudget::new(
+        settings.max_model_calls,
+        settings.max_paid_calls,
+        settings.max_total_secs,
+        settings.allow_paid_fallback,
+    ));
 
     macro_rules! drain {
         () => {
@@ -3649,7 +3732,8 @@ pub(crate) fn run_pipeline(
             );
             break;
         }
-        let request = build_request(run_id, project, settings, &graph, &stage_ids, models, original);
+        let mut request = build_request(run_id, project, settings, &graph, &stage_ids, models, original);
+        request.run_budget = Some(Arc::clone(&run_budget));
         // preview 点：把上一阶段积攒的 commit 更新补发出去。
         drain!();
         sink.note_in_flight(&stage_ids);
@@ -3871,6 +3955,15 @@ pub(crate) struct DispatchInput {
     /// `.aicross/decided.md` 附加策略：空串默认、`"all"`（`--with-decided`）、`"none"`（`--no-decided`）。
     #[serde(default)]
     pub decided_mode: String,
+    /// TASK-106：显式允许按次计费备选（须同时满足额度耗尽才切入）。
+    #[serde(default)]
+    pub allow_paid_fallback: bool,
+    /// TASK-106：显式允许按非独立复核运行。
+    #[serde(default)]
+    pub allow_non_independent: bool,
+    /// TASK-106：`--confirm-plan <hash>`，派发前核对 plan_hash 未发生漂移。
+    #[serde(default)]
+    pub confirm_plan: Option<String>,
 }
 
 #[derive(Debug)]
@@ -3912,6 +4005,276 @@ pub(crate) fn start_dispatch(root: &Path, input: DispatchInput) -> Result<Value,
     let force_escape = host_name_reaps_descendants(input.host.as_deref());
     start_dispatch_with(root, input, move |exe, args| {
         spawn_detached_for_host(exe, args, force_escape)
+    })
+}
+
+/// TASK-106 P0-4：派发前纯预检（`--dry-run`），不落图、不写 run、不起后台进程。
+/// 输出计划摘要、风险标记集合与确定性 `plan_hash`（SHA-256，用于参数防漂移核对）。
+pub(crate) fn dry_run_dispatch(root: &Path, input: DispatchInput) -> Result<Value, StartError> {
+    let settings = load_settings(root);
+    let resources = orchestration::dispatchable_from(root);
+    let presets = orchestration::raw_presets_from(root);
+    let roles = orchestration::roles_from(root);
+    let mut modes = orchestration::modes_from_strict(root).map_err(StartError::Unavailable)?;
+    let host = resolve_engine_host(input.host.as_deref(), &modes);
+    if let (Some(host), Some(preset), Some(seats)) = (&host, &input.preset, &input.seats) {
+        orchestration::host_section_mut(&mut modes, host)
+            .seats
+            .insert(preset.clone(), seats.clone());
+    }
+    let host_modes = host.as_ref().and_then(|host| modes.hosts.get(host));
+    let default_preset = default_preset_id(host_modes, &presets.presets);
+    let preset_id = if input.targets.is_empty() {
+        input.preset.clone().unwrap_or_else(|| default_preset.clone())
+    } else {
+        String::new()
+    };
+    if !Path::new(&input.project).is_dir() {
+        return Ok(serde_json::json!({
+            "dry_run": true,
+            "accepted": false,
+            "reason": "项目目录不存在",
+        }));
+    }
+    let project = input.project.clone();
+    let mut git_dirty_count = move || crate::dispatch::git_dirty_count(Path::new(&project));
+    let mut seq = 0_usize;
+    let mut ids = || {
+        seq += 1;
+        format!("dry-node-{seq}")
+    };
+    let mut clock = Utc::now;
+    let mut plan_input = PlanInput {
+        run_id: "dry-run",
+        project: &input.project,
+        text: &input.text,
+        preset: input.preset.as_deref(),
+        attachments: &input.attachments,
+        targets: &input.targets,
+        settings: &settings,
+        models: &resources.models,
+        resources_error: resources.error.as_deref(),
+        presets: &presets.presets,
+        roles: &roles,
+        host_modes,
+        default_preset: &default_preset,
+        active_runs: active_runs(root),
+        existing: None,
+        git_dirty_count: &mut git_dirty_count,
+    };
+    let (graph, created, _original, mut notes) = match plan_dispatch(&mut plan_input, &mut ids, &mut clock) {
+        Plan::Rejected { reason, .. } => {
+            return Ok(serde_json::json!({
+                "dry_run": true,
+                "accepted": false,
+                "preset_id": preset_id,
+                "host": host.unwrap_or_default(),
+                "reason": reason,
+            }));
+        }
+        Plan::Ready { graph, created, original, notes } => (graph, created, original, notes),
+    };
+    let host_name = host.unwrap_or_default();
+    let host_vendor = host_vendor_of(root, &host_name);
+    let summary = build_plan_summary(
+        &input,
+        &settings,
+        &graph,
+        &created,
+        &resources.models,
+        &host_vendor,
+        &preset_id,
+        &host_name,
+        &mut notes,
+    );
+    Ok(summary)
+}
+
+fn project_git_head(project: &Path) -> String {
+    crate::process::run_process(
+        Path::new("git"),
+        &["rev-parse".into(), "HEAD".into()],
+        None,
+        std::time::Duration::from_secs(5),
+        Some(project),
+    )
+    .ok()
+    .filter(|r| !r.timed_out && r.code == Some(0))
+    .map(|r| r.stdout.trim().to_string())
+    .unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_plan_summary(
+    input: &DispatchInput,
+    settings: &EngineSettings,
+    graph: &Graph,
+    created: &[String],
+    models: &[ResourceModel],
+    host_vendor: &str,
+    preset_id: &str,
+    host_name: &str,
+    notes: &mut Vec<String>,
+) -> Value {
+    let project_path = Path::new(&input.project);
+    let decided_bytes = decided_trimmed_bytes(project_path).unwrap_or(0);
+    let attaches_decided = decided_bytes > 0
+        && match input.decided_mode.as_str() {
+            "none" => false,
+            "all" => true,
+            _ => graph.nodes.values().any(|n| {
+                n.kind == "turn"
+                    && n.target
+                        .as_ref()
+                        .is_some_and(|t| node_receives_decided(graph, &n.id, t, ""))
+            }),
+        };
+    if attaches_decided {
+        let note = if input.decided_mode == "all" {
+            format!("已按 --with-decided 附项目已定事项 .aicross/decided.md（{decided_bytes} 字节）")
+        } else {
+            format!("已附项目已定事项 .aicross/decided.md（{decided_bytes} 字节，可用 --no-decided 跳过）")
+        };
+        if !notes.iter().any(|existing| existing == &note) {
+            notes.push(note);
+        }
+    }
+
+    let mut writes_files = false;
+    let mut has_per_call = false;
+    let mut non_independent = false;
+    let mut planned_nodes = Vec::new();
+    let mut hash_nodes = Vec::new();
+
+    for id in created {
+        let Some(node) = graph.nodes.get(id) else { continue };
+        let Some(target) = node.target.as_ref() else { continue };
+        let provider = target.provider.clone().unwrap_or_default();
+        let billing = crate::recommend::billing_of(&target.agent, &provider, &target.model);
+        let is_paid = billing == "按次";
+        if is_paid {
+            has_per_call = true;
+        }
+        if target.write != "只读" {
+            writes_files = true;
+        }
+        let fb_json = target.fallback.as_ref().map(|f| {
+            let fp = f.provider.clone().unwrap_or_default();
+            let fb_billing = crate::recommend::billing_of(&f.agent, &fp, &f.model);
+            if fb_billing == "按次" {
+                has_per_call = true;
+            }
+            serde_json::json!({
+                "agent": f.agent,
+                "provider": fp,
+                "model": f.model,
+                "billing": fb_billing,
+            })
+        });
+        let vendor = models
+            .iter()
+            .find(|m| m.agent == target.agent && m.provider == provider && m.id == target.model)
+            .map(|m| m.vendor.clone())
+            .unwrap_or_else(|| crate::resources::infer_vendor(&target.model).to_string());
+        if is_review_node(target) {
+            let blind = target.visibility == "盲";
+            let hardening = if blind { crate::channels::blind_hardening(&target.agent).is_some() } else { false };
+            let iso = crate::channels::isolation_for(&target.agent, blind, hardening);
+            let same_vendor = vendor_known(&vendor)
+                && vendor_known(host_vendor)
+                && crate::hosts::normalize_vendor(&vendor).eq_ignore_ascii_case(&crate::hosts::normalize_vendor(host_vendor));
+            if !blind || iso != "完整" || !vendor_known(&vendor) || same_vendor {
+                non_independent = true;
+            }
+        }
+        let node_item = serde_json::json!({
+            "role": target.role,
+            "visibility": target.visibility,
+            "write": target.write,
+            "agent": target.agent,
+            "provider": provider,
+            "model": target.model,
+            "vendor": vendor,
+            "billing": billing,
+            "fallback": fb_json,
+        });
+        hash_nodes.push(node_item.clone());
+        planned_nodes.push(node_item);
+    }
+
+    let mut attachment_digests = Vec::new();
+    let mut sorted_attachments = input.attachments.clone();
+    sorted_attachments.sort();
+    for att in &sorted_attachments {
+        let p = Path::new(att);
+        let full = if p.is_absolute() { p.to_path_buf() } else { project_path.join(p) };
+        let digest = fs::read(&full)
+            .map(|bytes| crate::channel_health::sha256_hex(&bytes))
+            .unwrap_or_else(|_| "<unreadable>".into());
+        attachment_digests.push(serde_json::json!({ "path": att, "sha256": digest }));
+    }
+
+    let decided_digest = if attaches_decided {
+        crate::channel_health::sha256_hex(decided_section(project_path).as_bytes())
+    } else {
+        String::new()
+    };
+    let head = project_git_head(project_path);
+    let has_validation_command = writes_files && !settings.validation_command.trim().is_empty();
+    let extra_materials = !sorted_attachments.is_empty() || attaches_decided;
+
+    let mut risk_flags: Vec<&str> = Vec::new();
+    if writes_files {
+        risk_flags.push("writes_files");
+    }
+    if has_per_call {
+        risk_flags.push("has_per_call");
+    }
+    if non_independent {
+        risk_flags.push("non_independent");
+    }
+    if extra_materials {
+        risk_flags.push("extra_materials");
+    }
+    if has_validation_command {
+        risk_flags.push("has_validation_command");
+    }
+
+    let canonical = serde_json::json!({
+        "project": input.project,
+        "head": head,
+        "text_sha256": crate::channel_health::sha256_hex(input.text.as_bytes()),
+        "accept_sha256": crate::channel_health::sha256_hex(input.accept_criteria.as_bytes()),
+        "attachments": attachment_digests,
+        "decided_bytes": if attaches_decided { decided_bytes } else { 0 },
+        "decided_sha256": decided_digest,
+        "validation_command": settings.validation_command,
+        "allow_paid_fallback": input.allow_paid_fallback,
+        "allow_non_independent": input.allow_non_independent,
+        "max_model_calls": settings.max_model_calls,
+        "max_paid_calls": settings.max_paid_calls,
+        "max_total_secs": settings.max_total_secs,
+        "nodes": hash_nodes,
+    });
+    let plan_hash = crate::channel_health::sha256_hex(canonical.to_string().as_bytes());
+
+    serde_json::json!({
+        "dry_run": true,
+        "accepted": true,
+        "preset_id": preset_id,
+        "host": host_name,
+        "head": head,
+        "plan_hash": plan_hash,
+        "risk_flags": risk_flags,
+        "decided_bytes": if attaches_decided { decided_bytes } else { 0 },
+        "nodes": planned_nodes,
+        "notes": notes,
+        "limits": {
+            "maxModelCalls": settings.max_model_calls,
+            "maxPaidCalls": settings.max_paid_calls,
+            "maxTotalSecs": settings.max_total_secs,
+        },
+        "notice": "plan_hash 用于参数防漂移与防误触校验，不替代宿主对话中的用户确认。",
     })
 }
 
@@ -4005,6 +4368,33 @@ fn start_dispatch_with(
             notes,
         } => (graph, created, original, notes),
     };
+    let host_name = host.clone().unwrap_or_default();
+    if let Some(expected_hash) = input.confirm_plan.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let host_vendor = host_vendor_of(root, &host_name);
+        let summary = build_plan_summary(
+            &input,
+            &settings,
+            &graph,
+            &created,
+            &resources.models,
+            &host_vendor,
+            &preset_id,
+            &host_name,
+            &mut notes,
+        );
+        let actual_hash = summary
+            .get("plan_hash")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !expected_hash.eq_ignore_ascii_case(actual_hash) {
+            return reject(
+                format!(
+                    "计划参数已变化，plan_hash 不匹配（期望 {expected_hash}，当前 {actual_hash}），请重新 --dry-run 确认"
+                ),
+                graph.id.clone(),
+            );
+        }
+    }
     if let Some(bytes) = decided_trimmed_bytes(Path::new(&input.project)) {
         let attaches_any = match input.decided_mode.as_str() {
             "none" => false,
@@ -4044,6 +4434,8 @@ fn start_dispatch_with(
         task_kind: input.task_kind.clone(),
         read_only_task: input.read_only_task,
         decided_mode: input.decided_mode,
+        allow_paid_fallback: input.allow_paid_fallback,
+        allow_non_independent: input.allow_non_independent,
         ..EngineRun::default()
     };
     // R1-6：spawn 前写一次（pid 为 0），之后父进程不再整写 run 文件。
@@ -4420,6 +4812,8 @@ fn run_background_with(
     settings.host_vendor = host_vendor_of(root, &run.host);
     settings.read_only_task = run.read_only_task;
     settings.decided_mode = run.decided_mode.clone();
+    settings.allow_paid_fallback = run.allow_paid_fallback;
+    settings.allow_non_independent = run.allow_non_independent;
     let resources = orchestration::dispatchable_from(root);
     if let Some(error) = resources.error {
         run.status = "failed".into();

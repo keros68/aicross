@@ -1048,6 +1048,8 @@ mod tests {
             notes: Vec::new(),
             read_only_task: false,
             decided_mode: String::new(),
+            allow_paid_fallback: false,
+            allow_non_independent: false,
             updated_at: updated_at.into(),
         }
     }

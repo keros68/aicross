@@ -1250,3 +1250,47 @@ class TestMacAndModelCompatibility(DBase):
              mock.patch.object(dispatch, "record_usage"):
             dispatch.call({"channel": "claude", "model": "m"}, "task", str(self.home), 5, "xhigh", "p")
         self.assertEqual(run.call_args[0][4], "high")
+
+    def test_task106_strict_blind_rejects_same_or_unknown_or_duplicate_vendor_entry(self):
+        # 1) 点名与宿主同厂商（host=claude-code -> Anthropic）默认拒绝，零启动
+        code, _, err = self.review(entry=["claude.anthropic"], go=True)
+        self.assertEqual(code, 1)
+        self.assertIn("同厂商", err)
+        self.assertEqual(self.calls, [])
+
+        # 2) 显式 --allow-non-independent 时允许按非独立复核运行
+        code, _, err = self.review(
+            {"claude": (0, json.dumps({"is_error": False, "result": "复核通过", "usage": {}}), "")},
+            entry=["claude.anthropic"],
+            allow_non_independent=True,
+            go=True,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.calls), 1)
+
+        # 3) 点名未知厂商条目默认拒绝
+        data = inventory.load_manifest()
+        data["entries"].append({
+            "id": "acp-unknown.other", "channel": "acp:other", "vendor": "未知",
+            "billing": "subscription", "billing_source": "other", "isolation": "partial",
+            "tiers": {"high": "m-x"}, "smoke": {"status": "ok", "date": "2026-12-29"},
+        })
+        inventory.write_manifest(data)
+        self.calls.clear()
+        code, _, err = self.review(entry=["acp-unknown.other"], go=True)
+        self.assertEqual(code, 1)
+        self.assertIn("未知厂商", err)
+        self.assertEqual(self.calls, [])
+
+        # 4) 多路点名落在同一厂商默认拒绝
+        data["entries"].append({
+            "id": "pi-second.zhipu", "channel": "pi:zai-coding-cn", "vendor": "Zhipu",
+            "billing": "subscription", "billing_source": "zai", "isolation": "full",
+            "tiers": {"high": "glm-5.3"}, "smoke": {"status": "ok", "date": "2026-12-29"},
+        })
+        inventory.write_manifest(data)
+        self.calls.clear()
+        code, _, err = self.review(entry=["pi-zai-coding-cn.zhipu", "pi-second.zhipu"], go=True)
+        self.assertEqual(code, 1)
+        self.assertIn("同一厂商", err)
+        self.assertEqual(self.calls, [])

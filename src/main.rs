@@ -2,6 +2,7 @@
 
 mod agent_catalog;
 mod blind_slot;
+mod channel_health;
 mod channels;
 mod cli_link;
 mod console_cli;

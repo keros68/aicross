@@ -43,6 +43,15 @@ pub struct DispatchSettings {
     /// TASK-12：修正轮上限（验收 NEEDS_FIX 与验证命令未通过的重派次数），到顶后生成遗留节点。
     #[serde(default = "default_fix_round_limit")]
     pub fix_round_limit: usize,
+    /// TASK-106：单次 run 跨主/备/修正轮的总模型调用硬顶（默认 12，范围 1–100）。
+    #[serde(default = "default_max_model_calls", skip_serializing_if = "is_default_max_model_calls")]
+    pub max_model_calls: usize,
+    /// TASK-106：单次 run 允许的按次计费调用硬顶（默认 0，范围 0–50）。
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub max_paid_calls: usize,
+    /// TASK-106：单次 run 累计墙钟时长上限（默认 3600 秒，范围 60–14400）。
+    #[serde(default = "default_max_total_secs", skip_serializing_if = "is_default_max_total_secs")]
+    pub max_total_secs: u64,
 }
 
 impl Default for DispatchSettings {
@@ -60,12 +69,30 @@ impl Default for DispatchSettings {
             swarm_limit: default_swarm_limit(),
             acp_enabled: false,
             fix_round_limit: default_fix_round_limit(),
+            max_model_calls: default_max_model_calls(),
+            max_paid_calls: 0,
+            max_total_secs: default_max_total_secs(),
         }
     }
 }
 
 fn default_fix_round_limit() -> usize {
     1
+}
+fn default_max_model_calls() -> usize {
+    12
+}
+fn default_max_total_secs() -> u64 {
+    3600
+}
+fn is_default_max_model_calls(value: &usize) -> bool {
+    *value == default_max_model_calls()
+}
+fn is_default_max_total_secs(value: &u64) -> bool {
+    *value == default_max_total_secs()
+}
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }
 fn default_timeout() -> u64 {
     1800
@@ -145,6 +172,15 @@ pub struct DispatchNodeRequest {
     /// 非读非写的权限请求按 R1-2 当场拒绝（见 channels::acp）。
     #[serde(default)]
     pub interactive: bool,
+    /// TASK-106：盲审节点需要排斥的厂商列表（被审作者/宿主厂商及同轮并行盲审厂商）。
+    #[serde(default, skip_serializing)]
+    pub excluded_vendors: Vec<String>,
+    /// TASK-106：显式允许按次计费备选（须同时满足额度耗尽才切入）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_paid_fallback: bool,
+    /// TASK-106：用户显式确认按非独立复核运行（不走严格盲审跨厂商硬排斥）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_non_independent: bool,
 }
 
 /// 备选目标（图契约 Target.fallback 的三字段 + R2 追加的下发 vendor；camelCase 由外层结构继承）。
@@ -200,6 +236,12 @@ pub struct DispatchStageRequest {
     /// 不写 ACCEPT.md；只有盲验收与盲审节点经 ACCEPT.md 收到，执行节点不收。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub accept_criteria: String,
+    /// TASK-106：被审产出厂商（用于同阶段盲审并发原子厂商排斥）。
+    #[serde(default, skip_serializing)]
+    pub reviewed_vendor: String,
+    /// TASK-106：跨阶段共享的单次任务硬上限追踪器（仅内存态，不序列化）。
+    #[serde(skip)]
+    pub(crate) run_budget: Option<Arc<crate::channel_health::RunBudget>>,
 }
 
 fn default_stage() -> u32 {
@@ -255,6 +297,12 @@ pub struct DispatchNodeResult {
     /// 额度用尽时能从通道响应解析出的恢复时间（ISO 8601）。
     #[serde(default)]
     pub quota_resets_at: Option<String>,
+    /// TASK-106：身份证据等级（官方直连 / 官方直连（响应一致） / 响应一致 / 未报告 / 真身不符）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub identity_evidence: String,
+    /// TASK-106：四类错误分流标识（ok 时为空串）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error_class: String,
     /// 仅供引擎在本轮结束后通知前端刷新资源，不进入 IPC 契约。
     #[serde(skip)]
     pub(crate) resources_changed: bool,
@@ -908,6 +956,32 @@ pub(crate) fn dispatch_stage_core(
         &status,
         &[],
     )?;
+    let mut initial_vendors: Vec<String> = Vec::new();
+    if !request.reviewed_vendor.trim().is_empty() {
+        initial_vendors.push(request.reviewed_vendor.clone());
+    }
+    for node in &request.nodes {
+        for v in &node.excluded_vendors {
+            initial_vendors.push(v.clone());
+        }
+        if is_strict_blind_review(node) {
+            let v = effective_candidate_vendor(&node.vendor, &node.model, &[]);
+            if !v.is_empty() {
+                initial_vendors.push(v);
+            }
+        }
+    }
+    let vendor_registry = Arc::new(crate::channel_health::StageVendorRegistry::new(initial_vendors));
+    let any_paid_allowed = request.nodes.iter().any(|node| node.allow_paid_fallback);
+    let run_budget = request.run_budget.clone().unwrap_or_else(|| {
+        Arc::new(crate::channel_health::RunBudget::new(
+            request.settings.max_model_calls,
+            request.settings.max_paid_calls,
+            request.settings.max_total_secs,
+            any_paid_allowed,
+        ))
+    });
+
     let mut queued: VecDeque<DispatchNodeRequest> = request.nodes.clone().into();
     let mut active_agents = HashSet::new();
     let mut active = 0_usize;
@@ -961,9 +1035,22 @@ pub(crate) fn dispatch_stage_core(
             let project = project.clone();
             let run_root = run_root.clone();
             let log_dir = log_dir.clone();
+            let vendor_registry = Arc::clone(&vendor_registry);
+            let run_budget = Arc::clone(&run_budget);
             thread::spawn(move || {
                 let activity = ProcessActivity::new();
-                let result = run_one_with_activity(&run_id, &project, &run_root, &log_dir, &settings, &accept_criteria, node, activity);
+                let result = run_one_with_guards(
+                    &run_id,
+                    &project,
+                    &run_root,
+                    &log_dir,
+                    &settings,
+                    &accept_criteria,
+                    node,
+                    activity,
+                    &vendor_registry,
+                    &run_budget,
+                );
                 let _ = tx.send((agents, single_writer, result));
             });
         }
@@ -2461,6 +2548,35 @@ fn run_one(
     run_one_with_activity(run_id, project, run_root, log_dir, settings, "", node, ProcessActivity::new())
 }
 
+fn is_strict_blind_review(node: &DispatchNodeRequest) -> bool {
+    node.visibility == "盲"
+        && matches!(node.role.as_str(), "验收" | "验证" | "仲裁")
+        && !node.allow_non_independent
+}
+
+fn effective_candidate_vendor(
+    explicit_vendor: &str,
+    model_id: &str,
+    models: &[crate::resources::ResourceModel],
+) -> String {
+    if crate::channel_health::normalize_known_vendor(explicit_vendor).is_some() {
+        return explicit_vendor.trim().to_string();
+    }
+    if let Some(found) = models
+        .iter()
+        .find(|m| m.id == model_id && crate::channel_health::normalize_known_vendor(&m.vendor).is_some())
+    {
+        return found.vendor.trim().to_string();
+    }
+    let inferred = crate::resources::infer_vendor(model_id);
+    if crate::channel_health::normalize_known_vendor(inferred).is_some() {
+        inferred.to_string()
+    } else {
+        String::new()
+    }
+}
+
+#[cfg(test)]
 fn run_one_with_activity(
     run_id: &str,
     project: &Path,
@@ -2471,6 +2587,47 @@ fn run_one_with_activity(
     node: DispatchNodeRequest,
     activity: ProcessActivity,
 ) -> DispatchNodeResult {
+    let mut initial = node.excluded_vendors.clone();
+    if is_strict_blind_review(&node) {
+        let v = effective_candidate_vendor(&node.vendor, &node.model, &[]);
+        if !v.is_empty() {
+            initial.push(v);
+        }
+    }
+    let vendor_registry = crate::channel_health::StageVendorRegistry::new(initial);
+    let run_budget = crate::channel_health::RunBudget::new(
+        settings.max_model_calls,
+        settings.max_paid_calls,
+        settings.max_total_secs,
+        node.allow_paid_fallback,
+    );
+    run_one_with_guards(
+        run_id,
+        project,
+        run_root,
+        log_dir,
+        settings,
+        accept_criteria,
+        node,
+        activity,
+        &vendor_registry,
+        &run_budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_one_with_guards(
+    run_id: &str,
+    project: &Path,
+    run_root: &Path,
+    log_dir: &Path,
+    settings: &DispatchSettings,
+    accept_criteria: &str,
+    node: DispatchNodeRequest,
+    activity: ProcessActivity,
+    vendor_registry: &crate::channel_health::StageVendorRegistry,
+    run_budget: &crate::channel_health::RunBudget,
+) -> DispatchNodeResult {
     let cancel_key = registry_key(run_id, &node.node_id);
     // 可写节点只在额度用尽时切备选，并在每次切换前回滚该次尝试的改动。
     // 其它 error/timeout/identity_mismatch 保持 05B 语义，不自动换通道。
@@ -2479,11 +2636,13 @@ fn run_one_with_activity(
         .as_ref()
         .map(|f| !f.agent.trim().is_empty() && !f.model.trim().is_empty())
         .unwrap_or(false);
-    // 一次派发只读一次资源库：主尝试开始后的登录与额度变化在下一次派发生效。
+    // 一次派发只读一次资源库与健康表：主尝试开始后的变化在下一次派发生效。
     let resource_models = resource_models_snapshot();
+    let health_store = health_store_snapshot();
     let configured = resource_fallback_models(&resource_models, &node.agent, &node.provider, &node.model);
     let has_fallback = explicit || !configured.is_empty();
     let writable = node.visibility != "盲" && node.write != "只读";
+    let strict_blind = is_strict_blind_review(&node);
     let primary = run_one_attempt(
         run_id,
         project,
@@ -2497,6 +2656,7 @@ fn run_one_with_activity(
         if writable && has_fallback { "可写节点" } else { "" },
         resource_block(&resource_models, &node.agent, &node.provider, &node.model),
         &activity,
+        Some(run_budget),
     );
     let main_record = (
         primary.dispatch_file.clone(),
@@ -2510,7 +2670,8 @@ fn run_one_with_activity(
         });
         let exhausted_until = matched.and_then(|item| item.quota_exhausted_until.clone());
         let login = matched.map(|item| item.login.clone()).unwrap_or_default();
-        candidates.push((fallback, true, exhausted_until, login));
+        let billing_source = matched.map(|item| item.billing_source.clone()).unwrap_or_else(|| fallback.provider.clone());
+        candidates.push((fallback, true, exhausted_until, login, billing_source));
     }
     for model in configured {
         candidates.push((FallbackSpec {
@@ -2518,11 +2679,11 @@ fn run_one_with_activity(
             provider: model.provider.clone(),
             model: model.id.clone(),
             vendor: model.vendor.clone(),
-        }, false, model.quota_exhausted_until.clone(), model.login.clone()));
+        }, false, model.quota_exhausted_until.clone(), model.login.clone(), model.billing_source.clone()));
     }
     let primary_key = crate::resources::resource_model_key(&node.agent, &node.provider, &node.model);
     let mut seen = HashSet::from([primary_key]);
-    candidates.retain(|(candidate, _, _, _)| seen.insert(crate::resources::resource_model_key(&candidate.agent, &candidate.provider, &candidate.model)));
+    candidates.retain(|(candidate, _, _, _, _)| seen.insert(crate::resources::resource_model_key(&candidate.agent, &candidate.provider, &candidate.model)));
 
     let mut result = primary;
     let mut summary_notes = result.summary_notes.clone();
@@ -2531,6 +2692,7 @@ fn run_one_with_activity(
     let mut quota_notes = Vec::new();
     let mut login_skip_notes = Vec::new();
     let mut blocked_notes: Vec<String> = Vec::new();
+    let mut vendor_skip_notes: Vec<String> = Vec::new();
     let mut quota_resets = Vec::new();
     let mut attempt_index = 0_u32;
     let mut current_attempt_rolled_back = false;
@@ -2538,13 +2700,15 @@ fn run_one_with_activity(
         quota_notes.push(format!("主 {previous_route} 额度用尽"));
         if let Some(value) = result.quota_resets_at.clone() { quota_resets.push(value); }
     }
-    for (candidate, is_explicit, exhausted_until, login) in candidates {
+    let now_ms = Local::now().timestamp_millis();
+    for (candidate, is_explicit, exhausted_until, login, cand_billing_source) in candidates {
+        let is_transient_429 = result.error_class == crate::channel_health::ErrorClass::TransientRateLimit.as_str();
         let eligible = if writable {
             result.status == "quota_exhausted"
         } else if is_explicit {
             should_try_fallback(&result.status, true)
         } else {
-            result.status == "quota_exhausted"
+            result.status == "quota_exhausted" || is_transient_429
         };
         if !eligible || is_cancelled(&cancel_key) {
             break;
@@ -2581,10 +2745,39 @@ fn run_one_with_activity(
             }
             continue;
         }
+        let cand_health_key = crate::channel_health::health_key(&candidate.agent, &candidate.provider, &candidate.model);
+        if let Some(cool) = crate::channel_health::active_cooldown_reason(&health_store, &cand_health_key, &cand_billing_source, now_ms) {
+            blocked_notes.push(format!("跳过 {next_route}（{cool}）"));
+            continue;
+        }
+        // TASK-106 P0-2：按次计费备选保护阀（交集规则）：必须同时满足
+        // ① 用户已显式授权按次备选（--allow-paid-fallback 或显式配置且 max_paid_calls > 0）
+        // ② 前置失败确属周期额度耗尽（quota_exhausted，绝不含瞬时并发 429 或普通 5xx）。
+        if crate::recommend::is_per_call(&candidate.agent, &candidate.provider, &candidate.model) {
+            let paid_authorized = node.allow_paid_fallback || (is_explicit && settings.max_paid_calls > 0);
+            let is_confirmed_quota = result.status == "quota_exhausted"
+                && result.error_class != crate::channel_health::ErrorClass::TransientRateLimit.as_str();
+            if !(paid_authorized && is_confirmed_quota) {
+                blocked_notes.push(format!("跳过 {next_route}（按次计费备选未授权或非额度耗尽）"));
+                continue;
+            }
+        }
+        // TASK-106 P0-1：严格盲审硬排斥同厂商/未知厂商，并原子预留厂商防并发撞厂。
+        if strict_blind {
+            let eff_vendor = effective_candidate_vendor(&candidate.vendor, &candidate.model, &resource_models);
+            if crate::channel_health::normalize_known_vendor(&eff_vendor).is_none() {
+                vendor_skip_notes.push(format!("跳过 {next_route}（盲审不允许未知厂商）"));
+                continue;
+            }
+            if !vendor_registry.try_reserve(&eff_vendor) {
+                vendor_skip_notes.push(format!("跳过 {next_route}（盲审不允许同厂商或同轮已占用：{eff_vendor}）"));
+                continue;
+            }
+        }
         attempt_index += 1;
         let mut next = run_fallback_attempt(
             run_id, project, run_root, log_dir, settings, accept_criteria, &node, &candidate,
-            &format!("备 {attempt_index}"), &activity,
+            &format!("备 {attempt_index}"), &activity, Some(run_budget),
         );
         next.fallback_from = previous_route.clone();
         next.fallback_to = next_route.clone();
@@ -2618,6 +2811,16 @@ fn run_one_with_activity(
     }
     if !blocked_notes.is_empty() {
         append_result_runner_note(&mut result, &blocked_notes.join(" → "));
+    }
+    if !vendor_skip_notes.is_empty() {
+        let mut note = vendor_skip_notes.join(" → ");
+        if strict_blind && result.status != "ok" && result.fallback_to.is_empty() {
+            note.push_str(" → 无可用异厂商备选，未降级至同厂商");
+            if result.fallback_skipped.is_empty() {
+                result.fallback_skipped = "无异厂商备选".into();
+            }
+        }
+        append_result_runner_note(&mut result, &note);
     }
     if !login_skip_notes.is_empty() {
         let note = login_skip_notes.join(" → ");
@@ -2708,9 +2911,10 @@ fn run_fallback(
     activity: &ProcessActivity,
 ) -> DispatchNodeResult {
     let fallback = node.fallback.clone().unwrap_or_default();
-    run_fallback_attempt(run_id, project, run_root, log_dir, settings, "", node, &fallback, "备", activity)
+    run_fallback_attempt(run_id, project, run_root, log_dir, settings, "", node, &fallback, "备", activity, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_fallback_attempt(
     run_id: &str,
     project: &Path,
@@ -2722,6 +2926,7 @@ fn run_fallback_attempt(
     fallback: &FallbackSpec,
     attempt: &str,
     activity: &ProcessActivity,
+    run_budget: Option<&crate::channel_health::RunBudget>,
 ) -> DispatchNodeResult {
     // 盲节点的隔离目录在第一次尝试时已铺过材料；重跑前清掉，否则 prepare_outbound
     // 会因目录非空而拒绝。
@@ -2759,7 +2964,7 @@ fn run_fallback_attempt(
     retry.fallback = None; // 备选不再套备选，最多重跑一次
     retry.session_id = String::new(); // 换通道不续接旧会话
     // 资源库拦截由调用方在挑备选时做（被拦的备选不进到这里，记跳过原因）。
-    let mut result = run_one_attempt(run_id, project, run_root, log_dir, settings, accept_criteria, retry, attempt, "", None, activity);
+    let mut result = run_one_attempt(run_id, project, run_root, log_dir, settings, accept_criteria, retry, attempt, "", None, activity, run_budget);
     // R2-1：这个 session 属于备选通道，而节点 target 仍是主目标；写回会让下游
     // 同目标「共享」子节点经 continuationSession 把它续到主通道（-S/-r 一个
     // 主通道不存在的会话）。备选作答 = 另起会话不续聊：结果 session 置空，
@@ -2787,6 +2992,74 @@ thread_local! {
     static QUOTA_MARKS: std::cell::RefCell<Vec<(String, String, String, Option<String>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
     static QUOTA_ROLLBACK_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HEALTH_STORE_STUB: std::cell::RefCell<Option<crate::channel_health::ChannelHealthStore>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn health_store_snapshot() -> crate::channel_health::ChannelHealthStore {
+    #[cfg(test)]
+    {
+        return HEALTH_STORE_STUB
+            .with(|cell| cell.borrow().clone())
+            .unwrap_or_default();
+    }
+    #[cfg(not(test))]
+    dispatch_data_root()
+        .map(|root| crate::channel_health::load_health_store(&root))
+        .unwrap_or_default()
+}
+
+fn record_health_outcome(
+    agent: &str,
+    provider: &str,
+    model: &str,
+    billing_source: &str,
+    status: &str,
+    class: crate::channel_health::ErrorClass,
+    error_msg: &str,
+    resets_at: Option<&str>,
+) -> Option<String> {
+    let key = crate::channel_health::health_key(agent, provider, model);
+    #[cfg(test)]
+    {
+        return HEALTH_STORE_STUB.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let store = slot.as_mut()?;
+            if status == "ok" {
+                crate::channel_health::apply_success_to_store(store, &key);
+                None
+            } else {
+                crate::channel_health::apply_failure_to_store(
+                    store,
+                    &key,
+                    billing_source,
+                    class,
+                    error_msg,
+                    resets_at,
+                    Local::now().timestamp_millis(),
+                )
+            }
+        });
+    }
+    #[cfg(not(test))]
+    {
+        let Ok(root) = dispatch_data_root() else {
+            return None;
+        };
+        if status == "ok" {
+            crate::channel_health::record_success_at(&root, &key);
+            None
+        } else {
+            crate::channel_health::record_failure_at(
+                &root,
+                &key,
+                billing_source,
+                class,
+                error_msg,
+                resets_at,
+            )
+        }
+    }
 }
 
 fn resource_models_snapshot() -> Vec<crate::resources::ResourceModel> {
@@ -2838,6 +3111,7 @@ fn record_quota_hit(agent: &str, provider: &str, model: &str, resets_at: Option<
     }
 }
 
+#[cfg(test)]
 fn classify_attempt_quota(status: &str, raw_stderr: &str, error: &str, exit_code: Option<i32>) -> Option<channels::QuotaHit> {
     if status != "error" {
         return None;
@@ -2881,6 +3155,7 @@ fn rewrite_blind_slot_paths(text: &str, archive_workdir: &Path, exec_workdir: &P
     rewritten
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_one_attempt(
     run_id: &str,
     project: &Path,
@@ -2893,6 +3168,7 @@ fn run_one_attempt(
     fallback_skip_reason: &str,
     blocked: Option<String>,
     activity: &ProcessActivity,
+    run_budget: Option<&crate::channel_health::RunBudget>,
 ) -> DispatchNodeResult {
     activity.reset_attempt();
     let stage = node.stage.max(1);
@@ -2955,6 +3231,13 @@ fn run_one_attempt(
     } else if let Some(reason) = blocked {
         // fix-fullcheck B2 / B3：资源库里已验证失败或未发现的目标不进通道。
         verify_error = reason;
+    } else if let Some(budget_err) = run_budget.and_then(|b| {
+        let is_paid = crate::recommend::is_per_call(&node.agent, &node.provider, &node.model);
+        b.try_acquire(is_paid).err()
+    }) {
+        // TASK-106 P0-2：达到单次任务总调用 / 按次计费调用 / 累计时长硬上限时，
+        // 在拉起任何外部 CLI 与验证请求前硬拦截。
+        verify_error = budget_err;
     } else {
         match first_use_verification(&node.agent, &node.provider, &node.model, &cancel_key) {
             crate::resources::FirstUseVerification::Skipped => {}
@@ -3505,13 +3788,35 @@ fn run_one_attempt(
 
     let mut quota_resets_at = verify_quota_resets_at;
     let mut resources_changed = false;
+    let mut attempt_error_class = crate::channel_health::ErrorClass::LocalOrRequestFatal;
     if status == "quota_exhausted" && !entered_channel {
+        attempt_error_class = crate::channel_health::ErrorClass::QuotaExhausted;
         resources_changed = record_quota_hit(&node.agent, &node.provider, &node.model, quota_resets_at.as_deref());
     } else if entered_channel {
-        if let Some(hit) = classify_attempt_quota(&status, &raw_stderr, &error, exit_code) {
-            status = "quota_exhausted".into();
-            quota_resets_at = hit.resets_at;
-            resources_changed = record_quota_hit(&node.agent, &node.provider, &node.model, quota_resets_at.as_deref());
+        if status != "ok" {
+            let (classified, maybe_hit) =
+                crate::channel_health::classify_failure(&status, &raw_stderr, &error, exit_code);
+            attempt_error_class = classified;
+            if classified == crate::channel_health::ErrorClass::QuotaExhausted {
+                status = "quota_exhausted".into();
+                quota_resets_at = maybe_hit.and_then(|h| h.resets_at);
+                resources_changed = record_quota_hit(&node.agent, &node.provider, &node.model, quota_resets_at.as_deref());
+            } else if classified == crate::channel_health::ErrorClass::TransientRateLimit {
+                // 瞬时并发 429：不落资源库长期额度耗尽、不连坐同 billing_source，只走单模型短冷却。
+                append_runner_note(&mut runner_note, "命中瞬时并发限流（429），仅单模型短冷却");
+            }
+        }
+        if let Some(health_note) = record_health_outcome(
+            &node.agent,
+            &node.provider,
+            &node.model,
+            &node.billing_source,
+            &status,
+            attempt_error_class,
+            &error,
+            quota_resets_at.as_deref(),
+        ) {
+            append_runner_note(&mut runner_note, &health_note);
         }
     }
 
@@ -3759,6 +4064,18 @@ fn run_one_attempt(
     )
     .unwrap_or_default();
 
+    let identity_evidence = crate::channel_health::identity_evidence(
+        &node.agent,
+        &node.provider,
+        &status,
+        &channel_output.identity,
+    )
+    .to_string();
+    let error_class = if status == "ok" {
+        String::new()
+    } else {
+        attempt_error_class.as_str().to_string()
+    };
     let result = DispatchNodeResult {
         node_id: node.node_id,
         stage,
@@ -3794,6 +4111,8 @@ fn run_one_attempt(
         fallback_skipped,
         vendor: node.vendor.clone(),
         quota_resets_at,
+        identity_evidence,
+        error_class,
         resources_changed,
         summary_notes,
     };
@@ -5358,6 +5677,9 @@ mod tests {
             review_material_validation: false,
             fix_round: false,
             interactive: false,
+            excluded_vendors: Vec::new(),
+            allow_paid_fallback: false,
+            allow_non_independent: false,
         }
     }
 
@@ -5401,6 +5723,8 @@ mod tests {
             nodes,
             settings: DispatchSettings::default(),
             accept_criteria: String::new(),
+            reviewed_vendor: String::new(),
+            run_budget: None,
         }
     }
 
@@ -7579,6 +7903,8 @@ mod tests {
                 nodes: vec![execute],
                 settings: settings.clone(),
                 accept_criteria: String::new(),
+            reviewed_vendor: String::new(),
+            run_budget: None,
             })
         .unwrap();
         let artifacts = execute_result.results[0]
@@ -7607,6 +7933,8 @@ mod tests {
                 nodes: vec![review],
                 settings,
                 accept_criteria: String::new(),
+            reviewed_vendor: String::new(),
+            run_budget: None,
             })
         .unwrap();
         let item = &review_result.results[0];
@@ -7667,6 +7995,8 @@ mod tests {
             nodes: vec![execute],
             settings: settings.clone(),
             accept_criteria: criteria.into(),
+            reviewed_vendor: String::new(),
+            run_budget: None,
         })
         .unwrap();
         assert!(!project.join("ACCEPT.md").exists(), "执行节点不应收到 ACCEPT.md");
@@ -7689,6 +8019,8 @@ mod tests {
             nodes: vec![review],
             settings,
             accept_criteria: criteria.into(),
+            reviewed_vendor: String::new(),
+            run_budget: None,
         })
         .unwrap();
         let item = &review_result.results[0];
@@ -7760,6 +8092,8 @@ mod tests {
                 nodes: vec![execute],
                 settings: settings.clone(),
                 accept_criteria: String::new(),
+            reviewed_vendor: String::new(),
+            run_budget: None,
             })
         .unwrap();
         let artifacts = execute_result.results[0]
@@ -7788,6 +8122,8 @@ mod tests {
                 nodes: vec![review],
                 settings,
                 accept_criteria: String::new(),
+            reviewed_vendor: String::new(),
+            run_budget: None,
             })
         .unwrap();
         let item = &review_result.results[0];
@@ -9003,7 +9339,7 @@ mod tests {
         request.model = "gemini-3.8-flash-low".into();
         request.prompt = format!("{quoted}\n\n{honest}\n{no_tools}");
         request.fallback = Some(FallbackSpec {
-            agent: "cc-switch".into(), provider: "p1".into(), model: "m".into(), vendor: String::new(),
+            agent: "cc-switch".into(), provider: "p1".into(), model: "m".into(), vendor: "OpenAI".into(),
         });
         RESOURCE_MODELS_STUB.with(|cell| *cell.borrow_mut() = Some(vec![crate::resources::ResourceModel {
             agent: "agy".into(), id: "gemini-3.8-flash-low".into(),
@@ -9424,7 +9760,7 @@ mod tests {
             agent: "missing-agent-b".into(),
             provider: String::new(),
             model: "m-back".into(),
-            ..FallbackSpec::default()
+            vendor: "OpenAI".into(),
         });
         let result = run_one(
             "fb-blind-run",
@@ -9508,7 +9844,7 @@ mod tests {
             agent: "missing-agent-b".into(),
             provider: String::new(),
             model: "m-back".into(),
-            ..FallbackSpec::default()
+            vendor: "OpenAI".into(),
         });
         let result = run_one(
             "fb-blind-rerun",
@@ -9620,6 +9956,8 @@ mod tests {
                 nodes: vec![a, b],
                 settings,
                 accept_criteria: String::new(),
+            reviewed_vendor: String::new(),
+            run_budget: None,
             })
         .unwrap();
         assert_eq!(result.results.len(), 2);
@@ -9794,6 +10132,9 @@ mod tests {
             review_material_validation: false,
             fix_round: false,
             interactive: false,
+            excluded_vendors: Vec::new(),
+            allow_paid_fallback: false,
+            allow_non_independent: false,
         }
     }
 
@@ -9811,6 +10152,9 @@ mod tests {
             swarm_limit: 4,
             acp_enabled: false,
             fix_round_limit: 1,
+            max_model_calls: 12,
+            max_paid_calls: 0,
+            max_total_secs: 3600,
         }
     }
 
@@ -9897,6 +10241,8 @@ mod tests {
                 nodes: original,
                 settings: live_settings(3),
                 accept_criteria: String::new(),
+            reviewed_vendor: String::new(),
+            run_budget: None,
             })
         .unwrap();
         println!("BLIND_RUN={} STATE={}", result.run_id, result.state_file);
@@ -9943,6 +10289,8 @@ mod tests {
                     )],
                     settings: live_settings(1),
                     accept_criteria: String::new(),
+            reviewed_vendor: String::new(),
+            run_budget: None,
                 })
             .unwrap();
             let item = &fallback.results[0];
@@ -9985,6 +10333,8 @@ mod tests {
                 )],
                 settings: live_settings(1),
                 accept_criteria: String::new(),
+            reviewed_vendor: String::new(),
+            run_budget: None,
             })
         .unwrap();
         let first_item = &first.results[0];
@@ -10024,6 +10374,8 @@ mod tests {
                 )],
                 settings: live_settings(1),
                 accept_criteria: String::new(),
+            reviewed_vendor: String::new(),
+            run_budget: None,
             })
         .unwrap();
         let second_item = &second.results[0];
@@ -10081,6 +10433,8 @@ mod tests {
                 nodes: vec![plan],
                 settings: live_settings(1),
                 accept_criteria: String::new(),
+            reviewed_vendor: String::new(),
+            run_budget: None,
             })
         .unwrap();
         let plan_item = &plan_result.results[0];
@@ -10103,6 +10457,8 @@ mod tests {
                 nodes: vec![execute],
                 settings: execute_settings,
                 accept_criteria: String::new(),
+            reviewed_vendor: String::new(),
+            run_budget: None,
             })
         .unwrap();
         let execute_item = &execute_result.results[0];
@@ -10133,6 +10489,8 @@ mod tests {
                 nodes: vec![accept],
                 settings: live_settings(1),
                 accept_criteria: String::new(),
+            reviewed_vendor: String::new(),
+            run_budget: None,
             })
         .unwrap();
         let accept_item = &accept_result.results[0];
@@ -10199,6 +10557,8 @@ mod tests {
                 nodes: vec![request],
                 settings,
                 accept_criteria: String::new(),
+            reviewed_vendor: String::new(),
+            run_budget: None,
             })
         .unwrap();
         assert_eq!(
@@ -10237,6 +10597,8 @@ mod tests {
                 nodes: vec![first, second],
                 settings: live_settings(2),
                 accept_criteria: String::new(),
+            reviewed_vendor: String::new(),
+            run_budget: None,
             })
         .unwrap();
         println!("ARENA_RUN={} STATE={}", arena.run_id, arena.state_file);
@@ -10300,6 +10662,8 @@ mod tests {
                 nodes: vec![arb],
                 settings: live_settings(1),
                 accept_criteria: String::new(),
+            reviewed_vendor: String::new(),
+            run_budget: None,
             })
         .unwrap();
         let arb = &arbitration.results[0];
@@ -11995,6 +12359,215 @@ print(json.dumps({'role': 'assistant', 'content': 'DONE'}))\n",
         assert_eq!(res.summary_notes, vec![expected_note.to_string()]);
         let record_text = fs::read_to_string(&res.dispatch_file).unwrap();
         assert!(record_text.contains(expected_note), "{record_text}");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn task106_blind_fallback_blocks_same_and_unknown_vendor_with_zero_launches() {
+        if channels::resolve_binary("python", None).is_err() {
+            return;
+        }
+        let root = crate::paths::test_temp_dir().join(format!("aicross-t106-blind-{}", Uuid::new_v4()));
+        let project = root.join("project");
+        let log_dir = root.join("logs");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&log_dir).unwrap();
+        let launch_log = root.join("launches.txt");
+        let stub = root.join("stub.py");
+        fs::write(
+            &stub,
+            format!(
+                "import pathlib, sys\np = sys.argv[sys.argv.index('--provider') + 1]\nf = pathlib.Path(r'{}')\nf.write_text((f.read_text() if f.exists() else '') + p + '\\n')\nif p == 'main-p':\n  print('HTTP 429 usage limit reached; resets at 2099-01-01T00:00:00+08:00', file=sys.stderr)\n  sys.exit(1)\nprint('SHOULD_NOT_RUN')\n",
+                launch_log.display()
+            ),
+        )
+        .unwrap();
+
+        let mut req = node(Vec::new());
+        req.agent = "cc-switch".into();
+        req.provider = "main-p".into();
+        req.model = "m-main".into();
+        req.vendor = "OpenAI".into();
+        req.excluded_vendors = vec!["Anthropic".into()];
+        // 显式备选为同被审厂商 Anthropic，资源库备选为未知厂商：两者均必须零启动、fail-closed。
+        req.fallback = Some(FallbackSpec {
+            agent: "cc-switch".into(),
+            provider: "same-author".into(),
+            model: "m-same".into(),
+            vendor: "Anthropic".into(),
+        });
+        RESOURCE_MODELS_STUB.with(|cell| {
+            *cell.borrow_mut() = Some(vec![
+                crate::resources::ResourceModel {
+                    agent: "cc-switch".into(),
+                    provider: "main-p".into(),
+                    id: "m-main".into(),
+                    vendor: "OpenAI".into(),
+                    fallback_order: vec!["cc-switch::unknown-p::m-unk".into()],
+                    ..Default::default()
+                },
+                crate::resources::ResourceModel {
+                    agent: "cc-switch".into(),
+                    provider: "unknown-p".into(),
+                    id: "m-unk".into(),
+                    vendor: String::new(),
+                    ..Default::default()
+                },
+            ]);
+        });
+        let settings = DispatchSettings {
+            cc_switch_path: stub.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let res = run_one("t106-blind", &project, &root.join("runs"), &log_dir, &settings, req);
+        RESOURCE_MODELS_STUB.with(|cell| *cell.borrow_mut() = None);
+
+        assert_eq!(res.status, "quota_exhausted");
+        assert!(res.fallback_to.is_empty(), "违规备选不得被启动");
+        assert_eq!(res.fallback_skipped, "无异厂商备选");
+        assert!(res.runner_note.contains("无可用异厂商备选，未降级至同厂商"), "{}", res.runner_note);
+        let launched = fs::read_to_string(&launch_log).unwrap_or_default();
+        assert_eq!(launched.lines().collect::<Vec<_>>(), vec!["main-p"]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn task106_parallel_blind_fallback_atomically_reserves_vendor() {
+        if channels::resolve_binary("python", None).is_err() {
+            return;
+        }
+        let root = crate::paths::test_temp_dir().join(format!("aicross-t106-par-{}", Uuid::new_v4()));
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let launch_log = root.join("launches.txt");
+        let stub = root.join("stub.py");
+        fs::write(
+            &stub,
+            format!(
+                "import pathlib, sys\np = sys.argv[sys.argv.index('--provider') + 1]\nf = pathlib.Path(r'{}')\nwith f.open('a', encoding='utf-8') as fh:\n  fh.write(p + '\\n')\nif p in ('p-a', 'p-b'):\n  print('HTTP 429 usage limit reached; resets at 2099-01-01T00:00:00+08:00', file=sys.stderr)\n  sys.exit(1)\nprint('fallback-google-ok')\n",
+                launch_log.display()
+            ),
+        )
+        .unwrap();
+
+        // 两路并行盲审（Anthropic 与 OpenAI）主均撞额度，显式备选均为同一家 Google：
+        // 原子厂商预留必须保证只有一路拿到 Google，另一路零启动并 fail-closed。
+        let mut n1 = node(Vec::new());
+        n1.node_id = "blind-1".into();
+        n1.agent = "cc-switch".into();
+        n1.provider = "p-a".into();
+        n1.model = "m-a".into();
+        n1.vendor = "Anthropic".into();
+        n1.fallback = Some(FallbackSpec {
+            agent: "cc-switch".into(),
+            provider: "p-google".into(),
+            model: "gemini-pro".into(),
+            vendor: "Google".into(),
+        });
+
+        let mut n2 = node(Vec::new());
+        n2.node_id = "blind-2".into();
+        n2.agent = "cc-switch".into();
+        n2.provider = "p-b".into();
+        n2.model = "m-b".into();
+        n2.vendor = "OpenAI".into();
+        n2.fallback = Some(FallbackSpec {
+            agent: "cc-switch".into(),
+            provider: "p-google".into(),
+            model: "gemini-pro".into(),
+            vendor: "Google".into(),
+        });
+
+        let stage_req = DispatchStageRequest {
+            run_id: format!("t106-par-{}", Uuid::new_v4()),
+            stage: 1,
+            project_dir: project.to_string_lossy().into_owned(),
+            nodes: vec![n1, n2],
+            settings: DispatchSettings {
+                cc_switch_path: stub.to_string_lossy().into_owned(),
+                write_project_dispatch: false,
+                concurrency: 2,
+                ..Default::default()
+            },
+            accept_criteria: String::new(),
+            reviewed_vendor: "DeepSeek".into(),
+            run_budget: None,
+        };
+        let stage_res = dispatch_stage_core(stage_req).unwrap();
+        let ok_count = stage_res.results.iter().filter(|r| r.status == "ok").count();
+        let fail_closed = stage_res
+            .results
+            .iter()
+            .filter(|r| r.fallback_skipped == "无异厂商备选")
+            .count();
+        assert_eq!(ok_count, 1, "只允许一路拿到共享备选厂商 Google：{:?}", stage_res.results);
+        assert_eq!(fail_closed, 1, "另一路必须 fail-closed：{:?}", stage_res.results);
+        let launched = fs::read_to_string(&launch_log).unwrap_or_default();
+        let google_launches = launched.lines().filter(|l| *l == "p-google").count();
+        assert_eq!(google_launches, 1, "Google 备选只能启动一次：{launched}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn task106_paid_fallback_intersection_and_transient_429_and_budget_cap() {
+        if channels::resolve_binary("python", None).is_err() {
+            return;
+        }
+        let root = crate::paths::test_temp_dir().join(format!("aicross-t106-paid-{}", Uuid::new_v4()));
+        let project = root.join("project");
+        let log_dir = root.join("logs");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&log_dir).unwrap();
+        let stub = root.join("stub.py");
+        fs::write(
+            &stub,
+            "import sys\n\
+print('HTTP 429: too many concurrent requests', file=sys.stderr)\n\
+sys.exit(1)\n",
+        )
+        .unwrap();
+
+        // 1) 瞬时并发 429 不归类为 quota_exhausted、不联动 billing_source、即使 allow_paid_fallback=true 也不切按次付费备选。
+        HEALTH_STORE_STUB.with(|c| *c.borrow_mut() = Some(crate::channel_health::ChannelHealthStore::default()));
+        let mut req = node(Vec::new());
+        req.agent = "cc-switch".into();
+        req.provider = "sub-pool".into();
+        req.model = "m-sub".into();
+        req.vendor = "Zhipu".into();
+        req.billing_source = "qwen-token-plan-cn".into();
+        req.allow_paid_fallback = true;
+        req.fallback = Some(FallbackSpec {
+            agent: "pi".into(),
+            provider: "deepseek".into(),
+            model: "deepseek-v4-flash".into(),
+            vendor: "DeepSeek".into(),
+        });
+        let settings = DispatchSettings {
+            cc_switch_path: stub.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let res = run_one("t106-429", &project, &root.join("runs"), &log_dir, &settings, req);
+        let billing_cool_empty = HEALTH_STORE_STUB.with(|c| {
+            c.borrow().as_ref().map(|s| s.billing_cooldowns.is_empty()).unwrap_or(false)
+        });
+        HEALTH_STORE_STUB.with(|c| *c.borrow_mut() = None);
+
+        assert_eq!(res.status, "error");
+        assert_eq!(res.error_class, "transient_rate_limit");
+        assert!(res.fallback_to.is_empty(), "瞬时并发 429 不得解锁按次付费备选");
+        assert!(res.runner_note.contains("按次计费备选未授权或非额度耗尽"), "{}", res.runner_note);
+        assert!(billing_cool_empty, "瞬时并发 429 不得联动冷却 billing_source");
+
+        // 2) 未授权按次计费主目标（max_paid_calls=0, allow_paid_fallback=false）由 RunBudget 在启动前硬拦截。
+        let mut paid_req = node(Vec::new());
+        paid_req.agent = "pi".into();
+        paid_req.provider = "deepseek".into();
+        paid_req.model = "deepseek-v4-flash".into();
+        paid_req.vendor = "DeepSeek".into();
+        let paid_res = run_one("t106-paid-cap", &project, &root.join("runs"), &log_dir, &DispatchSettings::default(), paid_req);
+        assert_eq!(paid_res.status, "error");
+        assert!(paid_res.error.contains("按次计费调用上限"), "{}", paid_res.error);
 
         let _ = fs::remove_dir_all(root);
     }

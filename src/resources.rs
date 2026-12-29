@@ -293,6 +293,10 @@ struct RawCcProvider {
     #[serde(default)]
     tier_models: HashMap<String, String>,
     #[serde(default)]
+    extra_models: Vec<String>,
+    #[serde(default)]
+    default_model: Option<String>,
+    #[serde(default)]
     has_token: bool,
 }
 
@@ -2038,6 +2042,8 @@ fn parse_cc_switch_hints(contents: &str) -> Result<Vec<CcSwitchHint>, String> {
         let mut ids = provider
             .tier_models
             .values()
+            .chain(provider.extra_models.iter())
+            .chain(provider.default_model.iter())
             .filter(|id| !id.trim().is_empty())
             .cloned()
             .collect::<Vec<_>>();

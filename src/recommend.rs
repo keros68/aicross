@@ -26,6 +26,16 @@ const BILLING_SUBSCRIPTION: &str = "订阅";
 const BILLING_PER_CALL: &str = "按次";
 const BILLING_UNKNOWN: &str = "未知";
 
+/// 外部调用查询模型计费方式（订阅 / 按次 / 未知），与推荐表共用 `model-tiers.json`。
+pub(crate) fn billing_of(agent: &str, provider: &str, model: &str) -> String {
+    TierTable::load().billing_of(agent, provider, model)
+}
+
+/// 该模型在内置计费表里是否标为「按次」计费。
+pub(crate) fn is_per_call(agent: &str, provider: &str, model: &str) -> bool {
+    billing_of(agent, provider, model) == BILLING_PER_CALL
+}
+
 /// 候选池里的一条模型。
 #[derive(Clone, Debug, PartialEq)]
 struct Candidate {

@@ -430,6 +430,9 @@ aicross stats --kind frontend 2>&1 | Out-String                                 
 aicross dispatch --host claude --project D:\work\project --kind frontend --text-file $s\dispatch.txt 2>&1 | Out-String  # 默认模式
 aicross dispatch --host claude --project D:\work\project --kind other --read-only-task --text-file $s\dispatch.txt 2>&1 | Out-String  # 明确只读分析任务
 aicross dispatch --host claude --project D:\work\project --preset blind --text-file $s\dispatch.txt 2>&1 | Out-String   # 指定模式
+aicross dispatch --host claude --project D:\work\project --preset blind --text-file $s\dispatch.txt --dry-run 2>&1 | Out-String   # 只预检风险与 plan_hash，不发起执行
+aicross dispatch --host claude --project D:\work\project --preset blind --text-file $s\dispatch.txt --confirm-plan <hash> 2>&1 | Out-String  # 核对参数未变化后再派发
+aicross resources health 2>&1 | Out-String                                                                                 # 查看通道冷却状态（--clear [<key>] 清理）
 aicross resources find claude 5.5 2>&1 | Out-String                                                                    # 用户点名模型时先找
 aicross dispatch --host claude --project D:\work\project --preset blind --seat 1.1=pi:opencode-go:claude-opus-5-5 --text-file $s\dispatch.txt 2>&1 | Out-String   # 这一次换人
 aicross dispatch --host claude --project D:\work\project --text-file $s\dispatch.txt --accept-file $s\accept.md 2>&1 | Out-String

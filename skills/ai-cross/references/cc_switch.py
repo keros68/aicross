@@ -33,29 +33,102 @@ def _conn():
     con.row_factory = sqlite3.Row
     return con
 
+def _table_columns(con, table):
+    try:
+        return {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
+    except Exception:
+        return set()
+
+
+def _parse_meta(raw):
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _direct_usability(app_type, meta, has_token, endpoint):
+    """判定该条目能否通过本桥按进程环境变量直连 claude -p。
+    向后兼容旧库：meta 或 apiFormat 缺失/为空时按原生 Anthropic 直连放行。"""
+    if app_type != "claude":
+        return False, f"app_type={app_type} 仅支持 claude/Anthropic 端点"
+    auth_binding = meta.get("authBinding") if isinstance(meta.get("authBinding"), dict) else {}
+    auth_source = (auth_binding.get("source") or "").strip().lower()
+    if auth_source == "managed_account":
+        return False, "该条目为托管 OAuth（managed_account），需走原生客户端或代理，不经此桥直连"
+    api_format = (meta.get("apiFormat") or "").strip().lower()
+    if api_format and api_format != "anthropic":
+        return False, f"该条目协议为 {api_format}（非原生 anthropic），需经代理转换，不经此桥直连"
+    if not (has_token and endpoint):
+        return False, "缺少 endpoint 或 token"
+    return True, ""
+
+
+def _api_key_field(meta):
+    field = (meta.get("apiKeyField") or "").strip()
+    if field == "ANTHROPIC_API_KEY":
+        return "ANTHROPIC_API_KEY"
+    return "ANTHROPIC_AUTH_TOKEN"
+
+
 def _providers(con):
     ep = {}
-    for r in con.execute("SELECT provider_id, url FROM provider_endpoints"):
-        ep.setdefault(r["provider_id"], []).append(r["url"])
+    ep_cols = _table_columns(con, "provider_endpoints")
+    has_ep_app = "app_type" in ep_cols
+    if ep_cols:
+        query = ("SELECT provider_id, app_type, url FROM provider_endpoints"
+                 if has_ep_app else "SELECT provider_id, url FROM provider_endpoints")
+        for r in con.execute(query):
+            key = (r["provider_id"], r["app_type"]) if has_ep_app else (r["provider_id"], None)
+            ep.setdefault(key, []).append(r["url"])
+    prov_cols = _table_columns(con, "providers")
+    has_meta = "meta" in prov_cols
+    select_sql = ("SELECT id, app_type, name, category, settings_config, meta FROM providers"
+                  if has_meta else "SELECT id, app_type, name, category, settings_config FROM providers")
     out = []
-    for r in con.execute("SELECT id, app_type, name, category, settings_config FROM providers"):
+    for r in con.execute(select_sql):
         try:
             cfg = json.loads(r["settings_config"])
         except Exception:
             cfg = {}
         env = cfg.get("env", {}) if isinstance(cfg, dict) else {}
+        meta = _parse_meta(r["meta"]) if has_meta else {}
         tier = {
             "haiku": env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL"),
             "sonnet": env.get("ANTHROPIC_DEFAULT_SONNET_MODEL"),
             "opus": env.get("ANTHROPIC_DEFAULT_OPUS_MODEL"),
         }
+        extra_models = [
+            m for m in (
+                env.get("ANTHROPIC_DEFAULT_FABLE_MODEL"),
+                env.get("CLAUDE_CODE_SUBAGENT_MODEL"),
+                env.get("ANTHROPIC_MODEL"),
+            ) if m and str(m).strip()
+        ]
+        ep_list = ep.get((r["id"], r["app_type"])) if has_ep_app else ep.get((r["id"], None))
+        endpoint = env.get("ANTHROPIC_BASE_URL") or ((ep_list or [None])[0])
+        has_token = bool(env.get("ANTHROPIC_AUTH_TOKEN") or env.get("ANTHROPIC_API_KEY"))
+        api_format = (meta.get("apiFormat") or "").strip().lower() or "anthropic"
+        auth_binding = meta.get("authBinding") if isinstance(meta.get("authBinding"), dict) else {}
+        auth_source = (auth_binding.get("source") or "").strip().lower() or "direct"
+        key_field = _api_key_field(meta)
+        direct_usable, direct_reason = _direct_usability(r["app_type"], meta, has_token, endpoint)
         out.append({
             "id": r["id"], "app_type": r["app_type"], "name": r["name"],
             "category": r["category"],
-            "endpoint": env.get("ANTHROPIC_BASE_URL") or (ep.get(r["id"], [None])[0]),
+            "endpoint": endpoint,
             "tier_models": {k: v for k, v in tier.items() if v},
-            "default_model": cfg.get("model") if isinstance(cfg, dict) else None,
-            "has_token": bool(env.get("ANTHROPIC_AUTH_TOKEN") or env.get("ANTHROPIC_API_KEY")),
+            "extra_models": extra_models,
+            "default_model": (cfg.get("model") if isinstance(cfg, dict) else None) or env.get("ANTHROPIC_MODEL"),
+            "has_token": has_token,
+            "api_format": api_format,
+            "auth_source": auth_source,
+            "api_key_field": key_field,
+            "direct_usable": direct_usable,
+            "direct_reason": direct_reason,
         })
     return out
 
@@ -67,11 +140,11 @@ def cmd_list(args):
     if not args.human:
         print(json.dumps(provs, ensure_ascii=False, indent=2))
         return
-    usable = [p for p in provs if p["has_token"] and p["endpoint"]]
+    usable = [p for p in provs if p.get("direct_usable")]
     print(f"cc-switch 中共 {len(provs)} 个 provider，其中 {len(usable)} 个可直接派发：\n")
     for p in usable:
         tiers = " / ".join(f"{k}={v}" for k, v in p["tier_models"].items()) or "(无档位映射)"
-        print(f"  [{p['app_type']}] {p['name']}")
+        print(f"  [{p['app_type']}] {p['name']} (id={p['id']})")
         print(f"      端点: {p['endpoint']}")
         print(f"      档位: {tiers}")
     skipped = [p for p in provs if p not in usable]
@@ -91,26 +164,71 @@ def cmd_exec(args):
     if not task or not task.strip():
         print("任务为空：需提供 --task 或 --task-file", file=sys.stderr); sys.exit(7)
     con = _conn()
-    row = None
-    for r in con.execute("SELECT app_type, settings_config FROM providers WHERE name=?", (args.provider,)):
-        row = r
-        break
+    prov_cols = _table_columns(con, "providers")
+    has_meta = "meta" in prov_cols
+    cols = "id, app_type, name, settings_config, meta" if has_meta else "id, app_type, name, settings_config"
+    provider_id = getattr(args, "provider_id", None)
+    rows = []
+    if provider_id:
+        rows = list(con.execute(
+            f"SELECT {cols} FROM providers WHERE id=? AND app_type='claude'", (provider_id,)
+        ))
+        if not rows:
+            other = list(con.execute(f"SELECT {cols} FROM providers WHERE id=?", (provider_id,)))
+            if other:
+                rows = [other[0]]
+    else:
+        rows = list(con.execute(
+            f"SELECT {cols} FROM providers WHERE name=? AND app_type='claude'", (args.provider,)
+        ))
+        if not rows:
+            # 没找到 claude 同名条目时，回查其它 app_type 以返回明确 exit 3 提示。
+            other = list(con.execute(f"SELECT {cols} FROM providers WHERE name=?", (args.provider,)))
+            if other:
+                rows = [other[0]]
+    ep_cols = _table_columns(con, "provider_endpoints")
+    ep_url = None
+    if len(rows) == 1 and ep_cols:
+        r0 = rows[0]
+        if "app_type" in ep_cols:
+            ep_row = con.execute(
+                "SELECT url FROM provider_endpoints WHERE provider_id=? AND app_type=? LIMIT 1",
+                (r0["id"], r0["app_type"]),
+            ).fetchone()
+        else:
+            ep_row = con.execute(
+                "SELECT url FROM provider_endpoints WHERE provider_id=? LIMIT 1",
+                (r0["id"],),
+            ).fetchone()
+        if ep_row:
+            ep_url = ep_row["url"]
     con.close()
-    if not row:
-        print(f"未找到 provider: {args.provider}\n"
-              f"提示: 先跑 `cc_switch.py list --human` 看可用名字（需与 cc-switch 里的名字完全一致）。",
+    label = provider_id or args.provider
+    if not rows:
+        print(f"未找到 provider: {label}\n"
+              f"提示: 先跑 `cc_switch.py list --human` 看可用名字或 id（优先用 --provider-id）。",
               file=sys.stderr); sys.exit(2)
+    if len(rows) > 1:
+        ids = ", ".join(str(r["id"]) for r in rows)
+        print(f"app_type=claude 下存在多条同名 provider「{args.provider}」：ids=[{ids}]。\n"
+              f"提示: 为避免凭据与端点错配，请改用 --provider-id <id> 精确指定。",
+              file=sys.stderr); sys.exit(2)
+    row = rows[0]
     if row["app_type"] != "claude":
         print(f"app_type={row['app_type']} 暂不支持经此桥派发（仅 claude/Anthropic 端点）。\n"
               f"提示: codex/gemini 官方订阅请直接用各自 CLI，见 channels.md。",
               file=sys.stderr); sys.exit(3)
+    meta = _parse_meta(row["meta"]) if has_meta else {}
     env_cfg = json.loads(row["settings_config"]).get("env", {})
-    base = env_cfg.get("ANTHROPIC_BASE_URL")
+    base = env_cfg.get("ANTHROPIC_BASE_URL") or ep_url
     token = env_cfg.get("ANTHROPIC_AUTH_TOKEN") or env_cfg.get("ANTHROPIC_API_KEY")
-    if not (base and token):
-        print(f"provider「{args.provider}」缺 endpoint 或 token（很可能是在 cc-switch 里建了条目但没填 key）。\n"
-              f"提示: 去 cc-switch 补上 API key 后重试，或走 setup.md 分支 B 手动配置。",
-              file=sys.stderr); sys.exit(4)
+    usable, reason = _direct_usability(row["app_type"], meta, bool(token), base)
+    if not usable:
+        if not (base and token):
+            print(f"provider「{label}」缺 endpoint 或 token（很可能是在 cc-switch 里建了条目但没填 key）。\n"
+                  f"提示: 去 cc-switch 补上 API key 后重试，或走 setup.md 分支 B 手动配置。",
+                  file=sys.stderr); sys.exit(4)
+        print(f"provider「{label}」不支持直连注入：{reason}", file=sys.stderr); sys.exit(3)
 
     if args.model:
         model = args.model
@@ -119,14 +237,17 @@ def cmd_exec(args):
     if not model:
         avail = ", ".join(k for k in ("haiku", "sonnet", "opus")
                           if env_cfg.get(f"ANTHROPIC_DEFAULT_{k.upper()}_MODEL")) or "无"
-        print(f"provider「{args.provider}」没有 {args.tier} 档的模型映射。可用档位: {avail}\n"
+        print(f"provider「{label}」没有 {args.tier} 档的模型映射。可用档位: {avail}\n"
               f"提示: 用 --model 直接指定模型 ID，或在 cc-switch 里补齐档位映射。",
               file=sys.stderr); sys.exit(5)
 
     child = dict(os.environ)
     child["ANTHROPIC_BASE_URL"] = base
-    child["ANTHROPIC_AUTH_TOKEN"] = token
+    key_field = _api_key_field(meta)
+    # 双向清理冲突鉴权环境变量，避免宿主环境残留干扰目标端点鉴权。
+    child.pop("ANTHROPIC_AUTH_TOKEN", None)
     child.pop("ANTHROPIC_API_KEY", None)
+    child[key_field] = token
     child["AI_CROSS_PEER"] = "1"  # 防套娃标记：被派方据此判定自己是子任务，不得再外派
     # token 只在 child 环境里，绝不打印
     # 注意：绝不能用 shell=True + 列表参数——Windows 下多行任务文本会在换行处被截断
@@ -198,7 +319,8 @@ def main():
     l = sub.add_parser("list")
     l.add_argument("--human", action="store_true", help="人类可读摘要（默认输出 JSON）")
     e = sub.add_parser("exec")
-    e.add_argument("--provider", required=True)
+    e.add_argument("--provider", help="provider 名称（同 app_type 重名时请改用 --provider-id）")
+    e.add_argument("--provider-id", dest="provider_id", help="稳定的 provider_id（优先于 --provider）")
     e.add_argument("--tier", default="haiku", choices=["haiku", "sonnet", "opus"])
     e.add_argument("--model")
     e.add_argument("--task")
@@ -212,6 +334,8 @@ def main():
     if a.cmd == "list":
         cmd_list(a)
     else:
+        if not (a.provider or a.provider_id):
+            p.error("exec 必须提供 --provider 或 --provider-id")
         cmd_exec(a)
 
 if __name__ == "__main__":

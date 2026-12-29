@@ -17,15 +17,35 @@ import cc_switch
 TOKEN = "sk-SECRET-NEVER-PRINT"
 
 
-def make_db(path, providers):
+def make_db(path, providers, endpoints=None, with_meta=True, ep_with_app_type=True):
+    if os.path.exists(path):
+        os.unlink(path)
     con = sqlite3.connect(path)
-    con.execute("CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, category TEXT, settings_config TEXT)")
-    con.execute("CREATE TABLE provider_endpoints (provider_id TEXT, url TEXT)")
-    for p in providers:
-        con.execute("INSERT INTO providers VALUES (?,?,?,?,?)",
-                    (p["id"], p["app_type"], p["name"], p.get("category", ""), json.dumps(p["cfg"])))
-    con.commit()
-    con.close()
+    try:
+        if with_meta:
+            con.execute("CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, category TEXT, settings_config TEXT, meta TEXT)")
+        else:
+            con.execute("CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, category TEXT, settings_config TEXT)")
+        if ep_with_app_type:
+            con.execute("CREATE TABLE provider_endpoints (provider_id TEXT, app_type TEXT, url TEXT)")
+        else:
+            con.execute("CREATE TABLE provider_endpoints (provider_id TEXT, url TEXT)")
+        for p in providers:
+            if with_meta:
+                meta = json.dumps(p["meta"]) if isinstance(p.get("meta"), dict) else p.get("meta")
+                con.execute("INSERT INTO providers VALUES (?,?,?,?,?,?)",
+                            (p["id"], p["app_type"], p["name"], p.get("category", ""), json.dumps(p["cfg"]), meta))
+            else:
+                con.execute("INSERT INTO providers VALUES (?,?,?,?,?)",
+                            (p["id"], p["app_type"], p["name"], p.get("category", ""), json.dumps(p["cfg"])))
+        for ep in (endpoints or []):
+            if ep_with_app_type:
+                con.execute("INSERT INTO provider_endpoints VALUES (?,?,?)", ep)
+            else:
+                con.execute("INSERT INTO provider_endpoints VALUES (?,?)", (ep[0], ep[2]))
+        con.commit()
+    finally:
+        con.close()
 
 
 GLM = {
@@ -136,6 +156,128 @@ class TestExec(Base):
         self.assertEqual(code, 0)
         cmd = call.args[0]
         self.assertEqual(cmd[cmd.index("--model") + 1], "glm-5.2[1m]")
+
+
+class TestTask106CompatAndSecurity(Base):
+    def test_cross_app_same_name_and_endpoint_isolation(self):
+        sentinel = "sk-SENTINEL-LEAK-CHECK-9999"
+        codex_same = {
+            "id": "shared-1", "app_type": "codex", "name": "SharedVendor",
+            "cfg": {"env": {}},
+        }
+        claude_same = {
+            "id": "shared-1", "app_type": "claude", "name": "SharedVendor",
+            "cfg": {"env": {
+                "ANTHROPIC_AUTH_TOKEN": sentinel,
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "glm-5-turbo",
+                "ANTHROPIC_DEFAULT_FABLE_MODEL": "glm-5-fable",
+                "ANTHROPIC_MODEL": "glm-5-main",
+            }},
+        }
+        make_db(
+            self.db,
+            [codex_same, claude_same],
+            endpoints=[
+                ("shared-1", "codex", "https://codex.invalid/v1"),
+                ("shared-1", "claude", "https://claude.invalid/anthropic"),
+            ],
+        )
+        out = io.StringIO()
+        with redirect_stdout(out):
+            cc_switch.cmd_list(Namespace(human=False))
+        raw = out.getvalue()
+        self.assertNotIn(sentinel, raw)
+        items = {(p["id"], p["app_type"]): p for p in json.loads(raw)}
+        c_item = items[("shared-1", "claude")]
+        self.assertEqual(c_item["endpoint"], "https://claude.invalid/anthropic")
+        self.assertTrue(c_item["direct_usable"])
+        self.assertIn("glm-5-fable", c_item["extra_models"])
+        self.assertIn("glm-5-main", c_item["extra_models"])
+
+        code, sout, serr, call = self.run_exec(provider="SharedVendor")
+        self.assertEqual(code, 0, serr)
+        self.assertEqual(call.kwargs["env"]["ANTHROPIC_BASE_URL"], "https://claude.invalid/anthropic")
+        self.assertEqual(call.kwargs["env"]["ANTHROPIC_AUTH_TOKEN"], sentinel)
+        self.assertNotIn(sentinel, sout + serr)
+
+    def test_duplicate_name_in_claude_rejects_and_provider_id_disambiguates(self):
+        sentinel = "sk-SENTINEL-DUP-8888"
+        a = {
+            "id": "dup-a", "app_type": "claude", "name": "DupClaude",
+            "cfg": {"env": {"ANTHROPIC_BASE_URL": "https://a.invalid", "ANTHROPIC_AUTH_TOKEN": sentinel,
+                            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "m-a"}},
+        }
+        b = {
+            "id": "dup-b", "app_type": "claude", "name": "DupClaude",
+            "cfg": {"env": {"ANTHROPIC_BASE_URL": "https://b.invalid", "ANTHROPIC_AUTH_TOKEN": sentinel,
+                            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "m-b"}},
+        }
+        make_db(self.db, [a, b])
+        code, sout, serr, call = self.run_exec(provider="DupClaude")
+        self.assertEqual(code, 2)
+        self.assertIsNone(call)
+        self.assertIn("dup-a", serr)
+        self.assertIn("dup-b", serr)
+        self.assertNotIn(sentinel, sout + serr)
+
+        code2, sout2, serr2, call2 = self.run_exec(provider=None, provider_id="dup-b")
+        self.assertEqual(code2, 0, serr2)
+        self.assertEqual(call2.kwargs["env"]["ANTHROPIC_BASE_URL"], "https://b.invalid")
+        self.assertNotIn(sentinel, sout2 + serr2)
+
+    def test_missing_meta_column_is_backward_compatible(self):
+        sentinel = "sk-SENTINEL-LEGACY-7777"
+        legacy = {
+            "id": "leg-1", "app_type": "claude", "name": "Legacy",
+            "cfg": {"env": {"ANTHROPIC_BASE_URL": "https://leg.invalid", "ANTHROPIC_AUTH_TOKEN": sentinel,
+                            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "m-leg"}},
+        }
+        make_db(self.db, [legacy], with_meta=False, ep_with_app_type=False)
+        code, sout, serr, call = self.run_exec(provider="Legacy")
+        self.assertEqual(code, 0, serr)
+        self.assertEqual(call.kwargs["env"]["ANTHROPIC_AUTH_TOKEN"], sentinel)
+        self.assertNotIn(sentinel, sout + serr)
+
+    def test_meta_rejects_non_anthropic_and_managed_account_and_cleans_env_bidirectionally(self):
+        sentinel = "sk-SENTINEL-META-6666"
+        non_anth = {
+            "id": "p-oai", "app_type": "claude", "name": "OpenAICompat",
+            "cfg": {"env": {"ANTHROPIC_BASE_URL": "https://oai.invalid", "ANTHROPIC_AUTH_TOKEN": sentinel,
+                            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "m"}},
+            "meta": {"apiFormat": "openai_chat"},
+        }
+        managed = {
+            "id": "p-oauth", "app_type": "claude", "name": "ManagedOAuth",
+            "cfg": {"env": {"ANTHROPIC_BASE_URL": "https://oauth.invalid", "ANTHROPIC_AUTH_TOKEN": sentinel,
+                            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "m"}},
+            "meta": {"authBinding": {"source": "managed_account"}},
+        }
+        api_key_card = {
+            "id": "p-key", "app_type": "claude", "name": "ApiKeyCard",
+            "cfg": {"env": {"ANTHROPIC_BASE_URL": "https://key.invalid", "ANTHROPIC_API_KEY": sentinel,
+                            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "m-key"}},
+            "meta": {"apiKeyField": "ANTHROPIC_API_KEY"},
+        }
+        make_db(self.db, [non_anth, managed, api_key_card])
+
+        for name in ("OpenAICompat", "ManagedOAuth"):
+            code, sout, serr, call = self.run_exec(provider=name)
+            self.assertEqual(code, 3, f"{name} should exit 3: {serr}")
+            self.assertIsNone(call)
+            self.assertNotIn(sentinel, sout + serr)
+
+        # 宿主环境残留 ANTHROPIC_AUTH_TOKEN 与 ANTHROPIC_BASE_URL 时，双向清理并覆写。
+        with mock.patch.dict(os.environ, {
+            "ANTHROPIC_AUTH_TOKEN": "sk-HOST-STALE-TOKEN",
+            "ANTHROPIC_BASE_URL": "https://stale.host.invalid",
+        }):
+            code, sout, serr, call = self.run_exec(provider="ApiKeyCard")
+        self.assertEqual(code, 0, serr)
+        env = call.kwargs["env"]
+        self.assertEqual(env["ANTHROPIC_API_KEY"], sentinel)
+        self.assertNotIn("ANTHROPIC_AUTH_TOKEN", env)
+        self.assertEqual(env["ANTHROPIC_BASE_URL"], "https://key.invalid")
+        self.assertNotIn(sentinel, sout + serr)
 
 
 if __name__ == "__main__":

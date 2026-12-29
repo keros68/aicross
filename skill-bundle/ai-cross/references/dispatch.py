@@ -1279,17 +1279,44 @@ def split_answer(answer):
             "\n".join(lines[advice + 1:]).strip())
 
 
+def _vendor_is_known(vendor):
+    v = (vendor or "").strip().lower()
+    return bool(v) and v not in ("unknown", "other", "未知", "其他")
+
+
 def select(args, data):
     """点名了条目就用点名的，否则按 manifest 的默认顺序选。"""
     if not args.entry:
         return inventory.choose_reviewers(data, args.host, args.author, args.n, args.tier)
     picked = [inventory.describe(inventory.find_entry(data, e), args.tier or "high") for e in args.entry]
     notes = ["审查者由用户点名。"]
-    vendors = [p["vendor"] for p in picked]
-    if len(set(vendors)) < len(vendors):
-        notes.append("点名的条目里有同一家厂商的，它们之间只算复核，不算交叉验证。")
     no_author = (args.author or "").strip().lower() in ("none", "无")
     author = None if no_author else (inventory.canon_vendor(args.author) or inventory.host_vendor_of(args.host, []))
+    allow_non_indep = bool(getattr(args, "allow_non_independent", False))
+    if not allow_non_indep:
+        seen_vendors = set()
+        for p in picked:
+            v = p.get("vendor")
+            if not _vendor_is_known(v):
+                inventory.fail(
+                    f"严格盲审不允许未知厂商条目：{p['id']}（vendor={v!r}）。如确需非独立复核，请显式加 --allow-non-independent。",
+                    1,
+                )
+            if not no_author and author and v == author:
+                inventory.fail(
+                    f"严格盲审不允许与被审产出同厂商：{p['id']}（{v} 与被审方 {author} 相同）。如确需同厂商复核，请显式加 --allow-non-independent。",
+                    1,
+                )
+            if v in seen_vendors:
+                inventory.fail(
+                    f"严格盲审不允许多个审查条目落在同一厂商（{v}）。如确需同厂商复核，请显式加 --allow-non-independent。",
+                    1,
+                )
+            seen_vendors.add(v)
+    else:
+        vendors = [p["vendor"] for p in picked]
+        if len(set(vendors)) < len(vendors):
+            notes.append("点名的条目里有同一家厂商的，它们之间只算复核，不算交叉验证。")
     return {"role": "reviewer", "host": args.host, "author_vendor": author, "picked": picked, "notes": notes,
             "no_author": no_author}
 
@@ -1865,6 +1892,8 @@ def main():
     r.add_argument("--timeout", type=int, help=f"每路最长等多少秒；默认 {DEFAULT_TIMEOUT}，agy {AGY_TIMEOUT}")
     r.add_argument("--json", action="store_true", help="结果按 JSON 输出")
     r.add_argument("--full", action="store_true", help="各路回答整篇显示；默认只显示「会出错」一节，其余在记录里")
+    r.add_argument("--allow-non-independent", action="store_true",
+                   help="显式允许点名同厂商或未知厂商条目按非独立复核运行")
     r.add_argument("--go", action="store_true", help="真的发送；不带它只出方案")
     x = sub.add_parser("run", help="把活派给执行者")
     x.add_argument("--host", required=True, help="当前宿主：claude-code（或 claude）/ codex / kimi / antigravity（或 agy）/ 其他名字")

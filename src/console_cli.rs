@@ -49,12 +49,13 @@ const USER_SUBCOMMANDS: [&str; 15] = [
     "resources", "stats", "leftovers", "config", "hosts", "skill", "slash", "preset",
 ];
 
-const VALUE_OPTIONS: [&str; 29] = [
+const VALUE_OPTIONS: [&str; 30] = [
     "--project", "--text-file", "--accept-file", "--preset", "--host", "--kind",
     "--seat", "--verdict-file", "--text", "--reason", "--tags", "--note",
     "--path", "--scope", "--file", "--name", "--mode", "--prefix", "--agent",
     "--model", "--provider", "--tier", "--thinking", "--fallback-agent",
     "--fallback-model", "--fallback-provider", "--timeout", "--index", "--focus",
+    "--confirm-plan",
 ];
 
 /// 子命令是否请求了 `--help` / `-h`：仅识别面向用户的 15 个子命令，
@@ -96,6 +97,10 @@ fn subcommand_usage(sub: &str) -> &'static str {
             "  --read-only-task       标明本次为只读任务\n",
             "  --with-decided         本次所有位置均附带项目 .aicross/decided.md（含盲审受约束复核）\n",
             "  --no-decided           本次所有位置均不附带项目 .aicross/decided.md\n",
+            "  --dry-run              只输出派发计划、风险标记与 plan_hash，不发起执行\n",
+            "  --confirm-plan <hash>  校验当前计划与预检 plan_hash 一致后再发起执行\n",
+            "  --allow-paid-fallback  显式允许在额度耗尽时切入按次计费备选\n",
+            "  --allow-non-independent 显式允许按非独立复核运行\n",
             "  --help, -h             显示此用法\n",
         ),
         "status" => concat!(
@@ -150,7 +155,8 @@ fn subcommand_usage(sub: &str) -> &'static str {
             "  aicross resources prune [--agent <agent>]\n",
             "  aicross resources note <agent>:<provider>:<model> [--tags <标签>] [--note <说明>]\n",
             "  aicross resources find <关键词>\n",
-            "  aicross resources set-path <agent> [<可执行文件路径>]\n\n",
+            "  aicross resources set-path <agent> [<可执行文件路径>]\n",
+            "  aicross resources health [--clear [<key>]]\n\n",
             "选项：\n",
             "  --help, -h             显示此用法\n",
         ),
@@ -369,6 +375,17 @@ fn run_at_with(
                     }
                     Err((code, message)) => { let _ = writeln!(stderr, "{message}"); return code; }
                 }
+            }
+            if args.iter().any(|arg| arg == "--dry-run") {
+                return match crate::engine::dry_run_dispatch(root, input) {
+                    Ok(response) => {
+                        let accepted = response.get("accepted").and_then(Value::as_bool) == Some(true);
+                        let _ = writeln!(stdout, "{}", serde_json::to_string(&response).unwrap_or_else(|_| "{}".into()));
+                        let _ = writeln!(stderr, "{}", if accepted { "派发预检完成（未发起执行）" } else { "派发预检未通过" });
+                        if accepted { 0 } else { 1 }
+                    }
+                    Err(crate::engine::StartError::Unavailable(message)) => { let _ = writeln!(stderr, "{message}"); 3 }
+                };
             }
             return match crate::engine::start_dispatch(root, input) {
                 Ok(response) => {
@@ -723,6 +740,48 @@ fn run_resources(
                     let _ = writeln!(stderr, "{message}");
                     2
                 }
+            }
+        }
+        Some("health") => {
+            if args.iter().any(|arg| arg == "--clear") {
+                let clear_pos = args.iter().position(|arg| arg == "--clear").unwrap_or(3);
+                let target = args
+                    .get(clear_pos + 1)
+                    .filter(|arg| !arg.starts_with('-'))
+                    .map(String::as_str);
+                match crate::channel_health::clear_health_at(root, target) {
+                    Ok(removed) => {
+                        let _ = writeln!(
+                            stdout,
+                            "{}",
+                            json!({ "cleared": removed, "target": target.unwrap_or("*") })
+                        );
+                        let _ = writeln!(stderr, "已清理 {removed} 条通道冷却记录");
+                        0
+                    }
+                    Err(message) => {
+                        let _ = writeln!(stderr, "{message}");
+                        1
+                    }
+                }
+            } else {
+                if let Some(message) = extra_arg_error(args, 3) {
+                    let _ = writeln!(stderr, "{message}");
+                    return 2;
+                }
+                let store = crate::channel_health::load_health_store(root);
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::to_string(&store).unwrap_or_else(|_| "{}".into())
+                );
+                let _ = writeln!(
+                    stderr,
+                    "已读取通道健康状态（{} 条模型记录，{} 条共享额度源冷却）",
+                    store.entries.len(),
+                    store.billing_cooldowns.len()
+                );
+                0
             }
         }
         Some("set-path") => {
@@ -1215,7 +1274,7 @@ enum SettingKind {
 fn setting_kind(key: &str) -> Option<SettingKind> {
     Some(match key {
         "timeoutSecs" | "execTimeoutSecs" | "idleTimeoutSecs" | "concurrency" | "maxRequests" | "fixRoundLimit" | "swarmLimit"
-        | "consoleRunLimit" => SettingKind::Number,
+        | "consoleRunLimit" | "maxModelCalls" | "maxPaidCalls" | "maxTotalSecs" => SettingKind::Number,
         "redact" | "writeProjectDispatch" | "acpEnabled" | "classifyProposals" => {
             SettingKind::Bool
         }
@@ -3127,6 +3186,9 @@ fn clamp_setting_value(key: &str, number: f64) -> Value {
         "maxRequests" => json!(settings.max_requests),
         "fixRoundLimit" => json!(settings.fix_round_limit),
         "swarmLimit" => json!(settings.swarm_limit),
+        "maxModelCalls" => json!(settings.max_model_calls),
+        "maxPaidCalls" => json!(settings.max_paid_calls),
+        "maxTotalSecs" => json!(settings.max_total_secs),
         _ => json!(settings.console_run_limit),
     }
 }
@@ -3598,11 +3660,25 @@ fn build_request(args: &[String]) -> Result<CliRequest, String> {
             if args.iter().any(|arg| arg == "--read-only-task") {
                 body["read_only_task"] = Value::Bool(true);
             }
-            for flag in ["--with-decided", "--no-decided"] {
+            for flag in ["--with-decided", "--no-decided", "--dry-run", "--allow-paid-fallback", "--allow-non-independent"] {
                 let prefix = format!("{flag}=");
                 if let Some(bad) = args.iter().find(|arg| arg.starts_with(&prefix)) {
                     return Err(format!("{flag} 不接受参数值：{bad}"));
                 }
+            }
+            if args.iter().any(|arg| arg == "--allow-paid-fallback") {
+                body["allow_paid_fallback"] = Value::Bool(true);
+            }
+            if args.iter().any(|arg| arg == "--allow-non-independent") {
+                body["allow_non_independent"] = Value::Bool(true);
+            }
+            if args.iter().any(|arg| arg == "--confirm-plan") {
+                let hash = option_value(args, "--confirm-plan")
+                    .ok_or_else(|| "缺少 --confirm-plan 的值".to_string())?;
+                body["confirm_plan"] = Value::String(hash);
+            }
+            if args.iter().any(|arg| arg == "--dry-run") && body.get("confirm_plan").is_some() {
+                return Err("--dry-run 与 --confirm-plan 不能同时使用".into());
             }
             let with_decided = args.iter().any(|arg| arg == "--with-decided");
             let no_decided = args.iter().any(|arg| arg == "--no-decided");
@@ -7779,6 +7855,105 @@ mod tests {
         );
         assert_eq!(code, 0, "{stderr}");
         assert!(!stdout.contains("用法："), "{stdout}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn task106_dry_run_plan_hash_drift_and_resources_health_and_caps() {
+        let root = fixture_root("t106-cli");
+        let project = root.join("proj");
+        fs::create_dir_all(&project).unwrap();
+        let text_file = root.join("task.md");
+        fs::write(&text_file, "请审阅此设计方案。").unwrap();
+
+        // 写入最小资源库与 modes.json（1 路按次计费 + 1 路订阅）
+        let store = json!({
+            "version": 1,
+            "agents": [{
+                "id": "claude", "name": "Claude Code", "detected": true, "version": "2.1.251",
+                "models": [{ "id": "opus", "agent": "claude", "provider": "", "vendor": "Anthropic", "status": "已接入", "verification": "verified" }]
+            }, {
+                "id": "pi", "name": "pi agent", "detected": true, "version": "0.84.2",
+                "models": [{ "id": "deepseek-v4-flash", "agent": "pi", "provider": "deepseek", "vendor": "DeepSeek", "status": "已接入", "verification": "verified" }]
+            }]
+        });
+        fs::write(root.join("resources.json"), serde_json::to_string(&store).unwrap()).unwrap();
+        let modes = json!({
+            "version": 2,
+            "hosts": {
+                "claude": {
+                    "defaultMode": "builtin-blind",
+                    "seats": {
+                        "builtin-blind": [[
+                            { "agent": "pi", "provider": "deepseek", "model": "deepseek-v4-flash", "thinking": "中", "origin": "manual" },
+                            { "agent": "claude", "provider": null, "model": "opus", "thinking": "中", "origin": "manual" }
+                        ]]
+                    }
+                }
+            }
+        });
+        fs::write(root.join("modes.json"), serde_json::to_string(&modes).unwrap()).unwrap();
+
+        // 1) --dry-run 返回 plan_hash 与 risk_flags（含 has_per_call），且不创建 runs/ 或 graphs/
+        let (code, stdout, stderr) = run_with(
+            &root,
+            &[
+                "aicross", "dispatch", "--host", "claude", "--preset", "blind",
+                "--project", project.to_str().unwrap(), "--text-file", text_file.to_str().unwrap(),
+                "--dry-run",
+            ],
+            &ResourcesOps::production(),
+        );
+        assert_eq!(code, 0, "stderr={stderr}");
+        let dry = parse_stdout(&stdout);
+        assert_eq!(dry["dry_run"], true);
+        assert_eq!(dry["accepted"], true);
+        let plan_hash = dry["plan_hash"].as_str().unwrap().to_string();
+        assert_eq!(plan_hash.len(), 64);
+        let flags: Vec<&str> = dry["risk_flags"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(flags.contains(&"has_per_call"), "flags={flags:?}");
+        assert!(!root.join("graphs").exists(), "dry-run 不得落图");
+
+        // 2) 修改任务文本后带旧 --confirm-plan <hash> 必须被拒绝
+        fs::write(&text_file, "已篡改的任务文本！").unwrap();
+        let (code2, stdout2, stderr2) = run_with(
+            &root,
+            &[
+                "aicross", "dispatch", "--host", "claude", "--preset", "blind",
+                "--project", project.to_str().unwrap(), "--text-file", text_file.to_str().unwrap(),
+                "--confirm-plan", &plan_hash,
+            ],
+            &ResourcesOps::production(),
+        );
+        assert_eq!(code2, 1, "篡改后旧 plan_hash 应被拒：stderr={stderr2}");
+        let rej = parse_stdout(&stdout2);
+        assert_eq!(rej["accepted"], false);
+        assert!(rej["reason"].as_str().unwrap().contains("plan_hash 不匹配"), "{rej}");
+
+        // 3) config set 新硬上限键（maxModelCalls / maxPaidCalls / maxTotalSecs）正常夹取与落盘
+        for (k, v, expect) in [("maxModelCalls", "200", 100), ("maxPaidCalls", "5", 5), ("maxTotalSecs", "30", 60)] {
+            let (c, out, err) = run_with(&root, &["aicross", "config", "set", k, v], &ResourcesOps::production());
+            assert_eq!(c, 0, "{k}: {err}");
+            assert_eq!(parse_stdout(&out)[k], expect);
+        }
+
+        // 4) resources health 与 resources health --clear
+        crate::channel_health::record_failure_at(
+            &root,
+            "pi:zai:glm-5",
+            "zai",
+            crate::channel_health::ErrorClass::TransientRateLimit,
+            "HTTP 429 concurrent",
+            None,
+        );
+        let (hc, hout, herr) = run_with(&root, &["aicross", "resources", "health"], &ResourcesOps::production());
+        assert_eq!(hc, 0, "{herr}");
+        assert!(parse_stdout(&hout)["entries"]["pi:zai:glm-5"].is_object());
+
+        let (cc, cout, cerr) = run_with(&root, &["aicross", "resources", "health", "--clear", "pi:zai:glm-5"], &ResourcesOps::production());
+        assert_eq!(cc, 0, "{cerr}");
+        assert_eq!(parse_stdout(&cout)["cleared"], 1);
+
         let _ = fs::remove_dir_all(root);
     }
 }

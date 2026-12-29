@@ -107,7 +107,7 @@ ACP 默认关闭，派发走各家 CLI 自带的续聊。要用 ACP 时执行
 
 claude 的 `fable` / `opus` / `sonnet` / `haiku` 是别名，真身记在
 `resolved_id`。额度用尽的模型标「额度用尽」并写恢复时间；有备选时按备选顺序
-改派，结果注明「主 X 额度用尽，已切备 Y」。
+改派，结果注明「主 X 额度用尽，已切备 Y」。盲审位置自动跳过同厂商与未知厂商备选，并行多路降级不会落到同一厂商，无可用异厂商备选时停止而不静默降级；按次计费备选须同时满足已授权且周期额度耗尽才会启用。单模型短冷却与连续失败冷却记在 `channel-health.json`，可用 `aicross resources health` 查看、`aicross resources health --clear` 清除。派发前可用 `aicross dispatch --dry-run` 预检人选、风险标记与 `plan_hash`，再带 `--confirm-plan <hash>` 确认参数未变后发起。
 
 按名字找模型：`aicross resources find claude 5.5` 在所有 agent 下找，不只看名字相同的 agent；同一个模型可能经 pi、Antigravity 等几个 agent 都能用。结果列出每个模型经哪个 agent 用、当前状态，以及可直接交给 `aicross dispatch --seat` 的目标；对上多个时由用户挑。skill 在用户点名模型时先跑它，再说有没有。
 
