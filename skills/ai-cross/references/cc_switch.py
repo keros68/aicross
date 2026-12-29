@@ -18,8 +18,26 @@ ai-cross 的 cc-switch 只读桥。两种模式：
 只读打开 db，绝不修改 cc-switch 数据，绝不使用其全局切换机制。
 """
 import sqlite3, os, json, sys, subprocess, argparse, shutil
+from urllib.parse import urlsplit, urlunsplit
 
 DB = os.path.expanduser("~/.cc-switch/cc-switch.db")
+
+
+def _sanitize_endpoint(url):
+    """输出展示前剥离 URL 中的 user:pass@、查询参数与片段，避免凭据随 endpoint 泄露。"""
+    if not url or not isinstance(url, str):
+        return url
+    try:
+        parts = urlsplit(url)
+        if not parts.scheme:
+            return url
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{host}:{parts.port}" if parts.port else host
+        return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    except Exception:
+        return url
 
 def _conn():
     if not os.path.exists(DB):
@@ -119,7 +137,7 @@ def _providers(con):
         out.append({
             "id": r["id"], "app_type": r["app_type"], "name": r["name"],
             "category": r["category"],
-            "endpoint": endpoint,
+            "endpoint": _sanitize_endpoint(endpoint),
             "tier_models": {k: v for k, v in tier.items() if v},
             "extra_models": extra_models,
             "default_model": (cfg.get("model") if isinstance(cfg, dict) else None) or env.get("ANTHROPIC_MODEL"),
@@ -191,17 +209,25 @@ def cmd_exec(args):
     if len(rows) == 1 and ep_cols:
         r0 = rows[0]
         if "app_type" in ep_cols:
-            ep_row = con.execute(
-                "SELECT url FROM provider_endpoints WHERE provider_id=? AND app_type=? LIMIT 1",
+            ep_rows = list(con.execute(
+                "SELECT url FROM provider_endpoints WHERE provider_id=? AND app_type=?",
                 (r0["id"], r0["app_type"]),
-            ).fetchone()
+            ))
         else:
-            ep_row = con.execute(
-                "SELECT url FROM provider_endpoints WHERE provider_id=? LIMIT 1",
+            ep_rows = list(con.execute(
+                "SELECT url FROM provider_endpoints WHERE provider_id=?",
                 (r0["id"],),
-            ).fetchone()
-        if ep_row:
-            ep_url = ep_row["url"]
+            ))
+            distinct_urls = {row["url"] for row in ep_rows if row["url"]}
+            if len(distinct_urls) > 1:
+                con.close()
+                print(
+                    f"旧表 provider_endpoints 缺少 app_type 且 provider_id={r0['id']} 对应多条不同端点，为避免跨应用错配已拒绝猜测。",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+        if ep_rows:
+            ep_url = ep_rows[0]["url"]
     con.close()
     label = provider_id or args.provider
     if not rows:
@@ -244,9 +270,15 @@ def cmd_exec(args):
     child = dict(os.environ)
     child["ANTHROPIC_BASE_URL"] = base
     key_field = _api_key_field(meta)
-    # 双向清理冲突鉴权环境变量，避免宿主环境残留干扰目标端点鉴权。
-    child.pop("ANTHROPIC_AUTH_TOKEN", None)
-    child.pop("ANTHROPIC_API_KEY", None)
+    # 双向清理冲突鉴权与云后端路由变量，避免宿主环境残留干扰第三方端点鉴权。
+    for conflict_var in (
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+    ):
+        child.pop(conflict_var, None)
     child[key_field] = token
     child["AI_CROSS_PEER"] = "1"  # 防套娃标记：被派方据此判定自己是子任务，不得再外派
     # token 只在 child 环境里，绝不打印

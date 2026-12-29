@@ -800,20 +800,27 @@
   grid-template-columns: 1fr 1fr;
   gap: 4px;
   padding: 0 6px;
-  border: 0;
   border-right: 1px solid var(--divider);
-  background: transparent;
   color: var(--text-3);
   font-size: 11px;
+  text-align: right;
+}
+
+.diff-line-no-btn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
   text-align: right;
   cursor: pointer;
 }
 
-.diff-line-no:disabled {
+.diff-line-no-btn:disabled {
   cursor: default;
 }
 
-.diff-line-no:not(:disabled):hover {
+.diff-line-no-btn:not(:disabled):hover {
   color: var(--text-1);
 }
 

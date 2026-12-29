@@ -39,5 +39,13 @@ describe('remapCommentLines', () => {
     expect(remapCommentLines(oldLines, deleted, { startLine: 3, endLine: 3 })).toBeNull();
     expect(remapCommentLines(oldLines, deleted, { startLine: 0, endLine: 1 })).toBeNull();
     expect(remapCommentLines(oldLines, deleted, { startLine: 2, endLine: 9 })).toBeNull();
+
+    // 盲审反例：删除函数 A 中的 `return x;`，绝不能重定位到函数 B 里未变动的另一处 `return x;`
+    const twoFuncsOld = ['f{', 'return x;', '}', 'g{', 'return x;', '}'];
+    const twoFuncsNew = ['f{', '}', 'g{', 'return x;', '}'];
+    expect(remapCommentLines(twoFuncsOld, twoFuncsNew, { startLine: 2, endLine: 2 })).toBeNull();
+
+    // 传入与旧文本不符的 anchorLines 时必须拒配
+    expect(remapCommentLines(oldLines, oldLines, { startLine: 1, endLine: 1, anchorLines: ['wrong'] })).toBeNull();
   });
 });

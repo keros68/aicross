@@ -36,6 +36,17 @@ pub(crate) fn is_per_call(agent: &str, provider: &str, model: &str) -> bool {
     billing_of(agent, provider, model) == BILLING_PER_CALL
 }
 
+/// 保守按次判定：内置计费表标「按次」，或第三方/cc-switch 提供方计费方式为「未知」时均按需付费授权处理，
+/// 防止未收录的按量计费供应商绕过付费上限。
+pub(crate) fn requires_paid_authorization(agent: &str, provider: &str, model: &str) -> bool {
+    let billing = billing_of(agent, provider, model);
+    if billing == BILLING_PER_CALL {
+        return true;
+    }
+    billing == BILLING_UNKNOWN
+        && (crate::channels::normalize_agent(agent) == "cc-switch" || !provider.trim().is_empty())
+}
+
 /// 候选池里的一条模型。
 #[derive(Clone, Debug, PartialEq)]
 struct Candidate {

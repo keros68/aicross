@@ -1909,25 +1909,41 @@ fn build_request(
                         .unwrap_or_default(),
                 });
             let (session_id, previous_runner) = continuation(graph, id);
-            let reviewed_for_node = if target.visibility == "盲" && is_review_node(target) {
-                node.parents
-                    .iter()
-                    .filter_map(|pid| graph.nodes.get(pid))
-                    .find(|parent| parent.target.is_some())
-                    .and_then(|parent| {
-                        parent
-                            .reply
-                            .as_ref()
-                            .and_then(|r| r.vendor.clone())
-                            .filter(|v| !v.trim().is_empty())
-                    })
-                    .unwrap_or_else(|| settings.host_vendor.clone())
-            } else {
-                String::new()
-            };
             let mut excluded_vendors = Vec::new();
-            if !reviewed_for_node.trim().is_empty() {
-                excluded_vendors.push(reviewed_for_node);
+            if target.visibility == "盲" && is_review_node(target) {
+                // 收集全部父节点厂商（多作者仲裁/复核不遗漏任何上游作者），缺 reply.vendor 时按父模型推断。
+                let mut parent_vendors = Vec::new();
+                for pid in &node.parents {
+                    let Some(parent) = graph.nodes.get(pid) else { continue };
+                    let Some(pt) = parent.target.as_ref() else { continue };
+                    let pv = parent
+                        .reply
+                        .as_ref()
+                        .and_then(|r| r.vendor.clone())
+                        .filter(|v| !v.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            models
+                                .iter()
+                                .find(|m| {
+                                    m.agent == pt.agent
+                                        && m.provider == pt.provider.clone().unwrap_or_default()
+                                        && m.id == pt.model
+                                })
+                                .map(|m| m.vendor.clone())
+                                .filter(|v| !v.trim().is_empty())
+                                .unwrap_or_else(|| crate::resources::infer_vendor(&pt.model).to_string())
+                        });
+                    if crate::channel_health::normalize_known_vendor(&pv).is_some()
+                        && !parent_vendors.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&pv))
+                    {
+                        parent_vendors.push(pv);
+                    }
+                }
+                if parent_vendors.is_empty() && !settings.host_vendor.trim().is_empty() {
+                    excluded_vendors.push(settings.host_vendor.clone());
+                } else {
+                    excluded_vendors.extend(parent_vendors);
+                }
             }
             Some(DispatchNodeRequest {
                 node_id: id.clone(),
@@ -4249,19 +4265,29 @@ fn build_plan_summary(
         risk_flags.push("has_validation_command");
     }
 
+    let effective_paid_limit = if settings.max_paid_calls > 0 {
+        settings.max_paid_calls
+    } else if input.allow_paid_fallback {
+        settings.max_model_calls.min(50)
+    } else {
+        0
+    };
     let canonical = serde_json::json!({
         "project": input.project,
         "head": head,
+        "host_vendor": host_vendor,
         "text_sha256": crate::channel_health::sha256_hex(input.text.as_bytes()),
         "accept_sha256": crate::channel_health::sha256_hex(input.accept_criteria.as_bytes()),
         "attachments": attachment_digests,
+        "decided_mode": input.decided_mode,
         "decided_bytes": if attaches_decided { decided_bytes } else { 0 },
         "decided_sha256": decided_digest,
         "validation_command": settings.validation_command,
+        "fix_round_limit": settings.fix_round_limit,
         "allow_paid_fallback": input.allow_paid_fallback,
         "allow_non_independent": input.allow_non_independent,
         "max_model_calls": settings.max_model_calls,
-        "max_paid_calls": settings.max_paid_calls,
+        "max_paid_calls": effective_paid_limit,
         "max_total_secs": settings.max_total_secs,
         "nodes": hash_nodes,
     });
@@ -4281,6 +4307,7 @@ fn build_plan_summary(
         "limits": {
             "maxModelCalls": settings.max_model_calls,
             "maxPaidCalls": settings.max_paid_calls,
+            "effectiveMaxPaidCalls": effective_paid_limit,
             "maxTotalSecs": settings.max_total_secs,
         },
         "notice": "plan_hash 用于参数防漂移与防误触校验，不替代宿主对话中的用户确认。",
@@ -4378,7 +4405,14 @@ fn start_dispatch_with(
         } => (graph, created, original, notes),
     };
     let host_name = host.clone().unwrap_or_default();
-    if let Some(expected_hash) = input.confirm_plan.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw_confirm) = input.confirm_plan.as_deref() {
+        let expected_hash = raw_confirm.trim();
+        if expected_hash.is_empty() {
+            return reject(
+                "提供了空的 --confirm-plan，已拒绝派发；请传入 --dry-run 返回的 plan_hash".into(),
+                graph.id.clone(),
+            );
+        }
         let host_vendor = host_vendor_of(root, &host_name);
         let summary = build_plan_summary(
             &input,
@@ -4950,6 +4984,11 @@ pub(crate) fn merge_worktree(
     if run.status == "running" {
         return Err("run 仍在运行，等它结束或先 aicross cancel".into());
     }
+    let settings = load_settings(root);
+    let timeout = Duration::from_secs(settings.timeout_secs.clamp(10, 3600));
+    let project = PathBuf::from(&run.project);
+    // 先持项目写锁再读图与核查状态，与 discard_worktree 严格串行，防止并发 merge/discard 竞态。
+    let _write_guard = crate::dispatch::acquire_project_write(&project, timeout, "")?;
     ensure_no_live_detached_child(root, run_id, node_id)?;
     let disk = load_graph_for_run(root, &run)?;
     let node = disk
@@ -4982,10 +5021,6 @@ pub(crate) fn merge_worktree(
     if artifacts.merge_status.as_deref() == Some("discarded") {
         return Err(format!("节点 {node_id} 已丢弃，无法合并"));
     }
-    let settings = load_settings(root);
-    let timeout = Duration::from_secs(settings.timeout_secs.clamp(10, 3600));
-    let project = PathBuf::from(&run.project);
-    let _write_guard = crate::dispatch::acquire_project_write(&project, timeout, "")?;
     let trial_parent = root.join("runs").join(run_id);
     let outcome = crate::worktree::merge_candidate_safely(
         &project,
@@ -5008,7 +5043,12 @@ pub(crate) fn merge_worktree(
         reply.adopted = Some(true);
     }
     next.updated_at = now();
-    merge_save_graph(root, Some(&disk), &next)?;
+    if let Err(save_err) = merge_save_graph(root, Some(&disk), &next) {
+        return Err(format!(
+            "代码已合并至主工作区（提交 {}），但回写图状态失败：{save_err}",
+            outcome.merged_commit
+        ));
+    }
     Ok(outcome)
 }
 
@@ -5023,6 +5063,14 @@ pub(crate) fn discard_worktree(
     if run.status == "running" {
         return Err("run 仍在运行，等它结束或先 aicross cancel".into());
     }
+    let settings = load_settings(root);
+    let timeout = Duration::from_secs(settings.timeout_secs.clamp(10, 3600));
+    let project = PathBuf::from(&run.project);
+    let _write_guard = if confirm {
+        Some(crate::dispatch::acquire_project_write(&project, timeout, "")?)
+    } else {
+        None
+    };
     ensure_no_live_detached_child(root, run_id, node_id)?;
     let disk = load_graph_for_run(root, &run)?;
     let node = disk
@@ -5042,9 +5090,7 @@ pub(crate) fn discard_worktree(
     let branch = artifacts.branch.as_deref().unwrap_or("");
     let base_commit = artifacts.base_commit.as_deref().unwrap_or("");
     let candidate_commit = artifacts.candidate_commit.as_deref().unwrap_or("");
-    let settings = load_settings(root);
-    let timeout = Duration::from_secs(settings.timeout_secs.clamp(10, 3600));
-    let project = PathBuf::from(&run.project);
+    let already_merged = artifacts.merge_status.as_deref() == Some("merged");
     let outcome = crate::worktree::discard_worktree_safely(
         &project,
         run_id,
@@ -5060,7 +5106,13 @@ pub(crate) fn discard_worktree(
         let mut next = disk.clone();
         if let Some(reply) = next.nodes.get_mut(node_id).and_then(|n| n.reply.as_mut()) {
             if let Some(art) = reply.artifacts.as_mut() {
-                art.merge_status = Some("discarded".into());
+                // 已经并入主工作区的节点清理目录时保留「已并入」状态，绝不覆盖为「已丢弃」。
+                if !already_merged {
+                    art.merge_status = Some("discarded".into());
+                }
+                if outcome.removed_worktree {
+                    art.worktree = None;
+                }
             }
         }
         next.updated_at = now();
@@ -5548,11 +5600,29 @@ pub(crate) fn recover_with_options(
             "model": target.map(|t| t.model.clone()).unwrap_or_default(),
             "write": target.map(|t| t.write.clone()).unwrap_or_default(),
         });
-        // TASK-107：核对节点执行意图与子进程物理身份。
-        let intent = crate::dispatch::read_node_intent(root, run_id, node_id);
+        // TASK-107：严格核对节点执行意图与子进程物理身份（损坏意图文件不得静默当作未发出）。
+        let intent_read = crate::dispatch::read_node_intent_strict(root, run_id, node_id);
         let mut blocked_by_detached = false;
+        let intent = match intent_read {
+            crate::dispatch::IntentRead::Missing => None,
+            crate::dispatch::IntentRead::Corrupt(err) => {
+                blocked_by_detached = true;
+                detached_alive.push(node_id.clone());
+                entry["phase"] = json!("corrupt");
+                entry["retryable"] = json!(false);
+                entry["status"] = json!("待核对（执行意图文件损坏）");
+                entry["error"] = Value::String(err.clone());
+                if rollback || kill_detached {
+                    failures.push(json!({ "node_id": node_id, "error": err }));
+                }
+                None
+            }
+            crate::dispatch::IntentRead::Found(intent) => Some(intent),
+        };
         if let Some(intent) = &intent {
             entry["phase"] = Value::String(intent.stage.clone());
+            entry["attempt"] = json!(intent.attempt);
+            entry["ever_dispatched"] = json!(intent.ever_dispatched);
             if !intent.runner.is_empty() {
                 entry["runner"] = Value::String(intent.runner.clone());
             }
@@ -5567,7 +5637,8 @@ pub(crate) fn recover_with_options(
             }
             match intent.stage.as_str() {
                 "preparing" => {
-                    entry["retryable"] = json!(true);
+                    // 一旦历史上越过派发边界（主备切换），永不退回可自动重试状态。
+                    entry["retryable"] = json!(!intent.ever_dispatched);
                 }
                 "dispatching" => {
                     entry["retryable"] = json!(false);
@@ -5576,9 +5647,13 @@ pub(crate) fn recover_with_options(
                             crate::process::ChildLiveness::Alive => {
                                 if kill_detached {
                                     match crate::process::terminate_verified_child(pid, &intent.child_started_at) {
-                                        Ok(killed) => {
-                                            entry["detached_killed"] = json!(killed);
+                                        Ok(true) => {
+                                            entry["detached_killed"] = json!(true);
                                             entry["child_state"] = json!("killed");
+                                        }
+                                        Ok(false) => {
+                                            entry["detached_killed"] = json!(false);
+                                            entry["child_state"] = json!("exited");
                                         }
                                         Err(err) => {
                                             blocked_by_detached = true;
@@ -5618,6 +5693,15 @@ pub(crate) fn recover_with_options(
                         }
                     } else {
                         entry["child_state"] = json!("not_recorded");
+                        // 已跨过派发边界但未记录 PID：若准备执行回滚，无法证明无孤儿子进程正在改文件，需阻断。
+                        if rollback {
+                            blocked_by_detached = true;
+                            detached_alive.push(node_id.clone());
+                            entry["status"] = json!("待核对（已越派发边界且未记录 PID）");
+                            let err = "节点已进入派发边界但未记录子进程 PID，无法确认无后台写入，已阻止回滚；请人工确认后再处理".to_string();
+                            entry["error"] = Value::String(err.clone());
+                            failures.push(json!({ "node_id": node_id, "error": err }));
+                        }
                     }
                 }
                 "completed" => {

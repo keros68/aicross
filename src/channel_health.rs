@@ -99,11 +99,8 @@ pub(crate) fn classify_failure(
     }
 
     let trimmed_err = error_msg.trim();
-    if is_local_or_request_error(trimmed_err, raw_stderr) {
-        return (ErrorClass::LocalOrRequestFatal, None);
-    }
-
     let combined = format!("{raw_stderr}\n{error_msg}");
+    // 先判明确的模型/真身失效与额度耗尽，再判本地错误，避免远端 invalid_request_error(余额不足/model_not_found) 被误吞。
     if is_model_broken_error(&combined) {
         return (ErrorClass::ModelOrIdentityBroken, None);
     }
@@ -112,18 +109,45 @@ pub(crate) fn classify_failure(
         return classify_quota_hit(&combined, Some(hit));
     }
 
+    let lower_combined = combined.to_ascii_lowercase();
+    if [
+        "credit balance is too low",
+        "insufficient_quota",
+        "insufficient balance",
+        "exceeded your current quota",
+    ]
+    .iter()
+    .any(|m| lower_combined.contains(m))
+    {
+        return (ErrorClass::QuotaExhausted, None);
+    }
+
+    if is_local_or_request_error(trimmed_err, raw_stderr) {
+        return (ErrorClass::LocalOrRequestFatal, None);
+    }
+
     (ErrorClass::TransientInfra, None)
 }
 
 fn classify_quota_hit(combined: &str, hit: Option<QuotaHit>) -> (ErrorClass, Option<QuotaHit>) {
     let lower = combined.to_ascii_lowercase();
-    let has_cycle_or_balance = hit
-        .as_ref()
-        .is_some_and(|h| h.reason == "balance" || h.resets_at.is_some())
+    let hard_quota_or_balance = hit.as_ref().is_some_and(|h| h.reason == "balance")
         || [
             "insufficient balance",
             "insufficient_quota",
             "quota exceeded",
+            "exceeded your current quota",
+            "credit balance is too low",
+            "402",
+            "欠费",
+            "余额不足",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker) || combined.contains(marker));
+
+    let has_cycle_or_balance = hard_quota_or_balance
+        || hit.as_ref().is_some_and(|h| h.resets_at.is_some())
+        || [
             "usage limit",
             "session limit",
             "monthly limit",
@@ -131,12 +155,10 @@ fn classify_quota_hit(combined: &str, hit: Option<QuotaHit>) -> (ErrorClass, Opt
             "daily limit",
             "credit",
             "billing",
-            "402",
             "额度",
             "限额",
             "配额",
             "余额",
-            "欠费",
             "上限",
         ]
         .iter()
@@ -157,25 +179,26 @@ fn classify_quota_hit(combined: &str, hit: Option<QuotaHit>) -> (ErrorClass, Opt
     .iter()
     .any(|marker| lower.contains(marker) || combined.contains(marker));
 
-    // 无明确周期重置时刻、且非余额/周期配额耗尽（或显式提及并发/瞬时限流）→ 归类为瞬时 429。
-    if !has_cycle_or_balance || (has_concurrency_or_burst && hit.as_ref().and_then(|h| h.resets_at.as_ref()).is_none() && !lower.contains("insufficient balance")) {
+    // 无明确周期重置时刻、且非硬余额/配额耗尽（或显式提及并发/瞬时限流）→ 归类为瞬时 429。
+    if !has_cycle_or_balance
+        || (has_concurrency_or_burst
+            && hit.as_ref().and_then(|h| h.resets_at.as_ref()).is_none()
+            && !hard_quota_or_balance)
+    {
         return (ErrorClass::TransientRateLimit, hit);
     }
 
     (ErrorClass::QuotaExhausted, hit)
 }
 
-fn is_local_or_request_error(error_msg: &str, raw_stderr: &str) -> bool {
+fn is_local_or_request_error(error_msg: &str, _raw_stderr: &str) -> bool {
+    // 只匹配引擎/本地明确产生的错误文本（不拿宽松子串去扫整个远端 stderr）。
     let local_markers = [
         "派发已取消",
         "已取消",
-        "找不到 ",
-        "启动 ",
-        "创建工作目录",
+        "创建工作目录失败",
         "创建盲审",
-        "创建 worktree",
-        "快照",
-        "回滚",
+        "创建 worktree 失败",
         "未指定 agent/model",
         "缺少模型",
         "未实测通道",
@@ -189,17 +212,18 @@ fn is_local_or_request_error(error_msg: &str, raw_stderr: &str) -> bool {
         "项目目录不存在",
         "路径不安全",
         "参数无效",
-        "invalid_request_error",
         "context_length_exceeded",
+        "未找到可执行文件",
+        "可执行文件不存在",
     ];
-    if local_markers
-        .iter()
-        .any(|marker| error_msg.contains(marker) || raw_stderr.contains(marker))
+    if local_markers.iter().any(|marker| error_msg.contains(marker))
+        || (error_msg.starts_with("启动 ") && error_msg.contains("失败："))
     {
         return true;
     }
     let lower = error_msg.to_ascii_lowercase();
-    lower.contains("enoent") || lower.contains("permission denied") && !lower.contains("api")
+    (lower.contains("enoent") || (lower.contains("permission denied") && !lower.contains("api")))
+        && !lower.contains("http")
 }
 
 fn is_model_broken_error(combined: &str) -> bool {
@@ -302,11 +326,18 @@ fn health_lock_file(root: &Path) -> PathBuf {
     root.join("channel-health.lock")
 }
 
+fn load_health_store_strict(root: &Path) -> Result<ChannelHealthStore, String> {
+    let path = health_file(root);
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| format!("解析通道健康文件 {} 失败：{e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ChannelHealthStore::default()),
+        Err(e) => Err(format!("读取通道健康文件 {} 失败：{e}", path.display())),
+    }
+}
+
 pub(crate) fn load_health_store(root: &Path) -> ChannelHealthStore {
-    let Ok(bytes) = fs::read(health_file(root)) else {
-        return ChannelHealthStore::default();
-    };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    load_health_store_strict(root).unwrap_or_default()
 }
 
 fn save_health_store_unlocked(root: &Path, store: &ChannelHealthStore) -> Result<(), String> {
@@ -338,7 +369,7 @@ fn update_health_store<T>(
     mutate: impl FnOnce(&mut ChannelHealthStore) -> T,
 ) -> Result<T, String> {
     let _lock = FileLock::acquire(&health_lock_file(root), HEALTH_LOCK_TIMEOUT)?;
-    let mut store = load_health_store(root);
+    let mut store = load_health_store_strict(root)?;
     let out = mutate(&mut store);
     save_health_store_unlocked(root, &store)?;
     Ok(out)
@@ -366,14 +397,90 @@ fn now_rfc3339_at(now_ms: i64) -> String {
         .unwrap_or_else(|| Local::now().to_rfc3339_opts(SecondsFormat::Secs, false))
 }
 
+/// 写入健康记录前先脱敏并截断：绝不把 API key、Bearer token、URL 凭据或查询参数落盘。
 fn truncate_reason(text: &str) -> String {
-    let trimmed = text.trim();
-    if trimmed.chars().count() <= 160 {
-        trimmed.to_string()
+    let mut cleaned = String::with_capacity(text.len().min(200));
+    let mut chars = text.trim().chars().peekable();
+    while let Some(ch) = chars.next() {
+        cleaned.push(ch);
+        if cleaned.len() > 400 {
+            break;
+        }
+    }
+    // 1) 脱敏 URL 中的 user:pass@ 与 ?query
+    let mut sanitized = String::with_capacity(cleaned.len());
+    for token in cleaned.split_whitespace() {
+        if !sanitized.is_empty() {
+            sanitized.push(' ');
+        }
+        let lower = token.to_ascii_lowercase();
+        if lower.starts_with("sk-")
+            || lower.starts_with("aiza")
+            || lower.starts_with("ghp_")
+            || lower.starts_with("xoxb-")
+            || lower.contains("api_key=")
+            || lower.contains("apikey=")
+            || lower.contains("token=")
+            || lower.contains("secret=")
+            || lower.contains("authorization:")
+        {
+            sanitized.push_str("[REDACTED]");
+            continue;
+        }
+        if let Some(scheme_pos) = token.find("://") {
+            let head = &token[..scheme_pos + 3];
+            let mut rest = &token[scheme_pos + 3..];
+            if let Some(at_pos) = rest.find('@') {
+                if !rest[..at_pos].contains('/') {
+                    rest = &rest[at_pos + 1..];
+                }
+            }
+            if let Some(q_pos) = rest.find('?') {
+                rest = &rest[..q_pos];
+            }
+            sanitized.push_str(head);
+            sanitized.push_str(rest);
+            continue;
+        }
+        sanitized.push_str(token);
+    }
+    // 2) 脱敏 `Bearer <secret>`
+    let mut out_tokens = Vec::new();
+    let mut redact_next = false;
+    for tok in sanitized.split_whitespace() {
+        if redact_next {
+            out_tokens.push("[REDACTED]");
+            redact_next = false;
+            continue;
+        }
+        if tok.eq_ignore_ascii_case("bearer") {
+            out_tokens.push(tok);
+            redact_next = true;
+            continue;
+        }
+        out_tokens.push(tok);
+    }
+    let joined = out_tokens.join(" ");
+    if joined.chars().count() <= 120 {
+        joined
     } else {
-        let mut s: String = trimmed.chars().take(160).collect();
+        let mut s: String = joined.chars().take(120).collect();
         s.push('…');
         s
+    }
+}
+
+/// 保证新冷却截止时间单调不缩水：不会用 90 秒短冷却覆盖尚未过期的 24 小时冷却。
+fn keep_longer_cooldown(existing: Option<&str>, proposed: &str, now_ms: i64) -> String {
+    let existing_ms = existing
+        .and_then(parse_rfc3339_ms)
+        .filter(|ts| *ts > now_ms)
+        .unwrap_or(0);
+    let proposed_ms = parse_rfc3339_ms(proposed).unwrap_or(0);
+    if existing_ms > proposed_ms {
+        existing.unwrap_or(proposed).to_string()
+    } else {
+        proposed.to_string()
     }
 }
 
@@ -393,7 +500,15 @@ pub(crate) fn apply_failure_to_store(
     }
     let now_str = now_rfc3339_at(now_ms);
     let entry = store.entries.entry(key.to_string()).or_default();
-    entry.last_error_class = class.as_str().to_string();
+    let active_model_broken = entry.last_error_class == ErrorClass::ModelOrIdentityBroken.as_str()
+        && entry
+            .cooldown_until
+            .as_deref()
+            .and_then(parse_rfc3339_ms)
+            .is_some_and(|ts| ts > now_ms);
+    if !active_model_broken {
+        entry.last_error_class = class.as_str().to_string();
+    }
     entry.last_error = truncate_reason(error_msg);
     entry.last_failed_at = now_str.clone();
     if !billing_source.trim().is_empty() {
@@ -403,26 +518,33 @@ pub(crate) fn apply_failure_to_store(
     match class {
         ErrorClass::LocalOrRequestFatal => None,
         ErrorClass::TransientRateLimit => {
-            // 瞬时并发 429：只短冷却当前模型，不连坐 billing_source，不拉高失败阈值误判。
+            // 瞬时并发 429：只短冷却当前模型，不连坐 billing_source，不缩水已有更长冷却。
             let idx = (entry.cooldown_level as usize).min(TRANSIENT_429_COOLDOWNS_SECS.len() - 1);
             let secs = TRANSIENT_429_COOLDOWNS_SECS[idx];
             entry.cooldown_level = entry.cooldown_level.saturating_add(1).min(10);
-            let until = format_future_rfc3339(now_ms, secs);
+            let proposed = format_future_rfc3339(now_ms, secs);
+            let until = keep_longer_cooldown(entry.cooldown_until.as_deref(), &proposed, now_ms);
             entry.cooldown_until = Some(until.clone());
             Some(format!("瞬时限流，单模型短冷却至 {until}"))
         }
         ErrorClass::QuotaExhausted => {
-            let until = resets_at
+            let proposed = resets_at
                 .filter(|v| parse_rfc3339_ms(v).is_some_and(|ts| ts > now_ms))
                 .map(str::to_string)
                 .unwrap_or_else(|| format_future_rfc3339(now_ms, DEFAULT_QUOTA_COOLDOWN_SECS));
+            let until = keep_longer_cooldown(entry.cooldown_until.as_deref(), &proposed, now_ms);
             entry.cooldown_until = Some(until.clone());
             entry.cooldown_level = entry.cooldown_level.saturating_add(1).min(10);
             if is_shared_billing_source(billing_source) {
+                let existing_bc = store
+                    .billing_cooldowns
+                    .get(billing_source.trim())
+                    .map(|b| b.cooldown_until.as_str());
+                let bc_until = keep_longer_cooldown(existing_bc, &until, now_ms);
                 store.billing_cooldowns.insert(
                     billing_source.trim().to_string(),
                     BillingCooldown {
-                        cooldown_until: until.clone(),
+                        cooldown_until: bc_until,
                         reason: truncate_reason(error_msg),
                         updated_at: now_str,
                     },
@@ -431,7 +553,8 @@ pub(crate) fn apply_failure_to_store(
             Some(format!("额度耗尽，冷却至 {until}"))
         }
         ErrorClass::ModelOrIdentityBroken => {
-            let until = format_future_rfc3339(now_ms, MODEL_BROKEN_COOLDOWN_SECS);
+            let proposed = format_future_rfc3339(now_ms, MODEL_BROKEN_COOLDOWN_SECS);
+            let until = keep_longer_cooldown(entry.cooldown_until.as_deref(), &proposed, now_ms);
             entry.cooldown_until = Some(until.clone());
             entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
             Some(format!("模型不可用或真身不符，冷却 24 小时至 {until}"))
@@ -442,7 +565,8 @@ pub(crate) fn apply_failure_to_store(
                 let idx = (entry.cooldown_level as usize).min(INFRA_COOLDOWNS_SECS.len() - 1);
                 let secs = INFRA_COOLDOWNS_SECS[idx];
                 entry.cooldown_level = entry.cooldown_level.saturating_add(1).min(10);
-                let until = format_future_rfc3339(now_ms, secs);
+                let proposed = format_future_rfc3339(now_ms, secs);
+                let until = keep_longer_cooldown(entry.cooldown_until.as_deref(), &proposed, now_ms);
                 entry.cooldown_until = Some(until.clone());
                 Some(format!(
                     "连续失败 {} 次，冷却至 {until}",
@@ -456,7 +580,18 @@ pub(crate) fn apply_failure_to_store(
 }
 
 pub(crate) fn apply_success_to_store(store: &mut ChannelHealthStore, key: &str) {
+    let now_ms = Local::now().timestamp_millis();
     if let Some(entry) = store.entries.get_mut(key) {
+        // 未过期的模型/真身失效 24h 锁不由并发迟到成功自动抹除，需手动 clear 或等过期。
+        if entry.last_error_class == ErrorClass::ModelOrIdentityBroken.as_str()
+            && entry
+                .cooldown_until
+                .as_deref()
+                .and_then(parse_rfc3339_ms)
+                .is_some_and(|ts| ts > now_ms)
+        {
+            return;
+        }
         entry.consecutive_failures = 0;
         entry.cooldown_level = 0;
         entry.cooldown_until = None;
@@ -638,6 +773,12 @@ impl RunBudget {
         } else {
             0
         }
+    }
+
+    /// 剩余任务墙钟时间，用于把每次外部调用超时钉死在 `max_total_secs` 内。
+    pub(crate) fn remaining_duration(&self) -> Option<Duration> {
+        let limit = Duration::from_secs(self.max_total_secs);
+        limit.checked_sub(self.started_at.elapsed())
     }
 
     /// 发起一次外部模型调用前原子申请名额。超限时返回明确中文原因并拒绝启动。
@@ -939,5 +1080,65 @@ mod tests {
         assert!(paid_budget.try_acquire(true).is_ok());
         assert!(paid_budget.try_acquire(true).is_err());
         assert_eq!(paid_budget.counts(), (1, 1));
+    }
+
+    #[test]
+    fn review_fixes_sanitize_secrets_preserve_longer_cooldown_and_classify_priority() {
+        let cleaned = truncate_reason(
+            "POST https://user:pw@relay.example/v1?api_key=abc failed: Bearer topsecret sk-live123456",
+        );
+        assert!(!cleaned.contains("pw"), "{cleaned}");
+        assert!(!cleaned.contains("api_key=abc"), "{cleaned}");
+        assert!(!cleaned.contains("topsecret"), "{cleaned}");
+        assert!(!cleaned.contains("sk-live123456"), "{cleaned}");
+
+        let mut store = ChannelHealthStore::default();
+        let now_ms = Local::now().timestamp_millis();
+        apply_failure_to_store(
+            &mut store,
+            "pi:p:m",
+            "p",
+            ErrorClass::ModelOrIdentityBroken,
+            "model_not_found",
+            None,
+            now_ms,
+        );
+        let until_24h = store.entries["pi:p:m"].cooldown_until.clone().unwrap();
+        apply_failure_to_store(
+            &mut store,
+            "pi:p:m",
+            "p",
+            ErrorClass::TransientRateLimit,
+            "HTTP 429 too many requests",
+            None,
+            now_ms + 1_000,
+        );
+        assert_eq!(store.entries["pi:p:m"].cooldown_until.as_deref(), Some(until_24h.as_str()));
+        apply_success_to_store(&mut store, "pi:p:m");
+        assert_eq!(store.entries["pi:p:m"].cooldown_until.as_deref(), Some(until_24h.as_str()));
+
+        let (c_bal, _) = classify_failure(
+            "error",
+            r#"{"type":"invalid_request_error","message":"Your credit balance is too low"}"#,
+            "api error",
+            Some(1),
+        );
+        assert_eq!(c_bal, ErrorClass::QuotaExhausted);
+
+        let (c_quota, _) = classify_failure(
+            "error",
+            "HTTP 429 Too Many Requests: insufficient_quota, exceeded your current quota",
+            "rate limit",
+            Some(1),
+        );
+        assert_eq!(c_quota, ErrorClass::QuotaExhausted);
+
+        let (c_model, _) = classify_failure(
+            "error",
+            r#"{"type":"invalid_request_error","code":"model_not_found"}"#,
+            "api error",
+            Some(1),
+        );
+        assert_eq!(c_model, ErrorClass::ModelOrIdentityBroken);
     }
 }

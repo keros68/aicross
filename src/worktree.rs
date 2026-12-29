@@ -54,6 +54,7 @@ pub(crate) struct DiscardOutcome {
     pub branch: String,
     pub candidate_commit: String,
     pub will_lose_files: Vec<String>,
+    pub modified_files: Vec<String>,
     pub untracked_files: Vec<String>,
     pub ignored_files: Vec<String>,
     pub reparse_points: Vec<String>,
@@ -93,6 +94,19 @@ fn is_git_work_tree(project: &Path, timeout: Duration) -> Result<bool, String> {
     Ok(!result.timed_out && result.code == Some(0) && result.stdout.trim() == "true")
 }
 
+/// 通过 `git rev-parse --git-path <name>` 解析仓库元数据路径（兼容子目录与 linked worktree）。
+fn git_path(repo: &Path, name: &str, timeout: Duration) -> Result<PathBuf, String> {
+    let raw = git_stdout_trimmed(repo, &["rev-parse", "--git-path", name], timeout, "解析 git 元数据路径失败")?;
+    let p = PathBuf::from(&raw);
+    Ok(if p.is_absolute() { p } else { repo.join(p) })
+}
+
+fn git_common_dir(repo: &Path, timeout: Duration) -> Result<PathBuf, String> {
+    let raw = git_stdout_trimmed(repo, &["rev-parse", "--git-common-dir"], timeout, "解析 git 公共目录失败")?;
+    let p = PathBuf::from(&raw);
+    Ok(if p.is_absolute() { p } else { repo.join(p) })
+}
+
 fn sanitize_ref_segment(raw: &str, max_len: usize) -> String {
     let mut out = String::new();
     for ch in raw.chars() {
@@ -119,48 +133,85 @@ pub(crate) fn controlled_branch_name(run_id: &str, node_id: &str) -> String {
     format!("aicross/{r}/{n}")
 }
 
-fn branch_exists(project: &Path, branch: &str, timeout: Duration) -> bool {
+fn is_controlled_branch(branch: &str) -> bool {
+    let b = branch.trim();
+    b.starts_with("aicross/") && b.len() > "aicross/".len() && !b.contains("..")
+}
+
+/// 区分分支存在 / 不存在 / Git 查询失败（绝不把超时或报错静默当成「分支不存在」）。
+fn check_branch_exists(project: &Path, branch: &str, timeout: Duration) -> Result<bool, String> {
     let ref_name = format!("refs/heads/{branch}");
-    git_run(project, &["show-ref", "--verify", "--quiet", &ref_name], timeout)
-        .is_ok_and(|res| !res.timed_out && res.code == Some(0))
+    let res = git_run(project, &["show-ref", "--verify", "--quiet", &ref_name], timeout)?;
+    if res.timed_out {
+        return Err(format!("查询分支 {branch} 超时"));
+    }
+    match res.code {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(git_err(&res, &format!("查询分支 {branch} 失败"))),
+    }
 }
 
-fn parse_porcelain_paths(stdout: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    for line in stdout.lines() {
-        if line.len() < 4 {
+#[derive(Debug, Default)]
+struct PorcelainZStatus {
+    modified: Vec<String>,
+    untracked: Vec<String>,
+    ignored: Vec<String>,
+    all_non_ignored: Vec<String>,
+}
+
+/// 解析 `git status --porcelain=v1 -z`（NUL 分隔，完整支持中文 UTF-8、空格、引号、` -> ` 与重命名源/目标双路径）。
+fn parse_porcelain_z(stdout: &str) -> PorcelainZStatus {
+    let mut out = PorcelainZStatus::default();
+    let mut iter = stdout.split('\0');
+    while let Some(entry) = iter.next() {
+        if entry.len() < 4 {
             continue;
         }
-        let body = &line[3..];
-        let path = if let Some((_, dst)) = body.split_once(" -> ") {
-            dst
+        let code = &entry[..2];
+        let path1 = entry[3..].replace('\\', "/");
+        if path1.is_empty() {
+            continue;
+        }
+        if code == "??" {
+            out.untracked.push(path1.clone());
+            out.all_non_ignored.push(path1);
+        } else if code == "!!" {
+            out.ignored.push(path1);
         } else {
-            body
-        };
-        let cleaned = path.trim().trim_matches('"').replace('\\', "/");
-        if !cleaned.is_empty() {
-            paths.push(cleaned);
+            out.modified.push(path1.clone());
+            out.all_non_ignored.push(path1);
+            // -z 格式下，重命名/复制（R/C）后紧跟一个 NUL 分隔的原始路径
+            let bytes = code.as_bytes();
+            if matches!(bytes[0], b'R' | b'C') || matches!(bytes[1], b'R' | b'C') {
+                if let Some(orig) = iter.next() {
+                    let orig_clean = orig.replace('\\', "/");
+                    if !orig_clean.is_empty() {
+                        out.modified.push(orig_clean.clone());
+                        out.all_non_ignored.push(orig_clean);
+                    }
+                }
+            }
         }
     }
-    paths.sort();
-    paths.dedup();
-    paths
+    for list in [&mut out.modified, &mut out.untracked, &mut out.ignored, &mut out.all_non_ignored] {
+        list.sort();
+        list.dedup();
+    }
+    out
 }
 
-fn parse_porcelain_by_prefix(stdout: &str, prefix: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    for line in stdout.lines() {
-        if !line.starts_with(prefix) || line.len() < 4 {
-            continue;
-        }
-        let cleaned = line[3..].trim().trim_matches('"').replace('\\', "/");
-        if !cleaned.is_empty() {
-            paths.push(cleaned);
-        }
+fn git_status_z(repo: &Path, include_ignored: bool, timeout: Duration) -> Result<PorcelainZStatus, String> {
+    let args: Vec<&str> = if include_ignored {
+        vec!["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"]
+    } else {
+        vec!["status", "--porcelain=v1", "-z", "--untracked-files=all"]
+    };
+    let res = git_run(repo, &args, timeout)?;
+    if res.timed_out || res.code != Some(0) {
+        return Err(git_err(&res, "读取 Git 工作区状态失败"));
     }
-    paths.sort();
-    paths.dedup();
-    paths
+    Ok(parse_porcelain_z(&res.stdout))
 }
 
 /// 在受控命名分支上创建 worktree，记录 `base_commit`；绝不复制 `.env` 或挂载共享软链。
@@ -175,18 +226,15 @@ pub(crate) fn create_controlled_worktree(
         return Err("项目不是 git 仓库".into());
     }
     let base_commit = git_stdout_trimmed(project, &["rev-parse", "HEAD"], timeout, "读取主仓 HEAD 失败")?;
-    let dirty_probe = git_run(project, &["status", "--porcelain", "--untracked-files=all"], timeout)?;
-    let warning = if !dirty_probe.timed_out
-        && dirty_probe.code == Some(0)
-        && !dirty_probe.stdout.trim().is_empty()
-    {
+    let dirty_status = git_status_z(project, false, timeout)?;
+    let warning = if !dirty_status.all_non_ignored.is_empty() {
         "主工作区存在未提交改动，worktree 基于 HEAD 创建（不包含主区未提交改动）".to_string()
     } else {
         String::new()
     };
 
     let base_branch = controlled_branch_name(run_id, node_id);
-    let branch = if branch_exists(project, &base_branch, timeout) {
+    let branch = if check_branch_exists(project, &base_branch, timeout)? {
         let suffix = &Uuid::new_v4().simple().to_string()[..6];
         format!("{base_branch}-{suffix}")
     } else {
@@ -222,11 +270,8 @@ pub(crate) fn freeze_candidate_snapshot(
     node_id: &str,
     timeout: Duration,
 ) -> Result<FrozenSnapshot, String> {
-    let status = git_run(worktree, &["status", "--porcelain", "--untracked-files=all"], timeout)?;
-    if status.timed_out || status.code != Some(0) {
-        return Err(git_err(&status, "读取 worktree 状态失败"));
-    }
-    if status.stdout.trim().is_empty() {
+    let status = git_status_z(worktree, false, timeout)?;
+    if status.all_non_ignored.is_empty() {
         // 检查代理是否在 worktree 里自己做了新提交
         let head = git_stdout_trimmed(worktree, &["rev-parse", "HEAD"], timeout, "读取 worktree HEAD 失败")?;
         if head != base_commit {
@@ -251,6 +296,8 @@ pub(crate) fn freeze_candidate_snapshot(
             "user.name=aicross",
             "-c",
             "user.email=aicross@local",
+            "-c",
+            "commit.gpgsign=false",
             "commit",
             "--no-verify",
             "-m",
@@ -269,64 +316,79 @@ pub(crate) fn freeze_candidate_snapshot(
     })
 }
 
+/// 使用 `git diff --name-status -z` 获取精确变动路径清单（含重命名源/目标双路径，零转义失真）。
 pub(crate) fn changed_files_between(
     repo: &Path,
     base_commit: &str,
     candidate_commit: &str,
     timeout: Duration,
 ) -> Result<Vec<String>, String> {
-    let out = git_stdout_trimmed(
+    let res = git_run(
         repo,
-        &["diff", "--name-only", base_commit, candidate_commit],
+        &["diff", "--name-status", "-z", base_commit, candidate_commit],
         timeout,
-        "计算候选改动文件清单失败",
     )?;
-    let mut files: Vec<String> = out
-        .lines()
-        .map(|l| l.trim().replace('\\', "/"))
-        .filter(|l| !l.is_empty())
-        .collect();
+    if res.timed_out || res.code != Some(0) {
+        return Err(git_err(&res, "计算候选改动文件清单失败"));
+    }
+    let mut files = Vec::new();
+    let mut iter = res.stdout.split('\0');
+    while let Some(status) = iter.next() {
+        if status.is_empty() {
+            continue;
+        }
+        let Some(p1) = iter.next() else { break };
+        if !p1.is_empty() {
+            files.push(p1.replace('\\', "/"));
+        }
+        if status.starts_with('R') || status.starts_with('C') {
+            if let Some(p2) = iter.next() {
+                if !p2.is_empty() {
+                    files.push(p2.replace('\\', "/"));
+                }
+            }
+        }
+    }
     files.sort();
     files.dedup();
     Ok(files)
 }
 
-/// 检测 worktree 验证失败是否属于「环境未就绪」（缺失依赖、未装工具等），
-/// 这类错误不应触发代码修正轮。
+/// 严格检测 worktree 验证失败是否属于「命令/执行器本身不存在」的环境未就绪。
+/// 绝不匹配 `node_modules`、`Cannot find module`、`ENOENT` 等可能由业务代码错误或测试断言堆栈触发的宽泛词。
 pub(crate) fn looks_like_env_not_ready(output: &str) -> bool {
     let lower = output.to_ascii_lowercase();
     const PATTERNS: &[&str] = &[
         "commandnotfoundexception",
-        "is not recognized as the name",
-        "command not found",
-        "cannot find module",
-        "err_module_not_found",
-        "modulenotfounderror",
-        "no module named",
-        "cannot find package",
-        "enoent: no such file or directory",
+        "is not recognized as the name of a cmdlet",
         "not recognized as an internal or external command",
-        "node_modules",
+        "command not found",
     ];
     PATTERNS.iter().any(|p| lower.contains(p))
 }
 
-/// 扫描目录内的符号链接与 Windows 重解析点（junction/symlink）。
-pub(crate) fn detect_reparse_points(root: &Path) -> Vec<String> {
+/// 严格扫描目录自身及全部子目录中的符号链接与 Windows 重解析点（junction/symlink）。
+/// 遇到读目录或读取元数据失败时立刻返回 Err（绝不静默跳过后放行删除）。
+pub(crate) fn detect_reparse_points(root: &Path) -> Result<Vec<String>, String> {
+    let root_meta = fs::symlink_metadata(root)
+        .map_err(|e| format!("检查目录 {} 元数据失败：{e}", root.display()))?;
+    if is_link_or_reparse(&root_meta) {
+        return Ok(vec![".".to_string()]);
+    }
     let mut found = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
+        let entries = fs::read_dir(&dir)
+            .map_err(|e| format!("扫描目录 {} 失败，已中止删除：{e}", dir.display()))?;
+        for entry_res in entries {
+            let entry = entry_res
+                .map_err(|e| format!("枚举目录 {} 条目失败，已中止删除：{e}", dir.display()))?;
             let path = entry.path();
             if entry.file_name() == ".git" {
                 continue;
             }
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("读取 {} 元数据失败，已中止删除：{e}", path.display()))?;
             if is_link_or_reparse(&meta) {
                 let rel = path
                     .strip_prefix(root)
@@ -342,7 +404,7 @@ pub(crate) fn detect_reparse_points(root: &Path) -> Vec<String> {
         }
     }
     found.sort();
-    found
+    Ok(found)
 }
 
 fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
@@ -361,8 +423,13 @@ fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
     }
 }
 
-/// 验证该目录确属 `project` 下的 Git worktree（防止误删任意目录）。
-fn verify_git_worktree_marker(project: &Path, worktree: &Path) -> Result<(), String> {
+/// 双向验证该目录确属 `project` 注册下的 Git worktree 且（若给了受控分支）当前检出该分支。
+fn verify_git_worktree_ownership(
+    project: &Path,
+    worktree: &Path,
+    expected_branch: &str,
+    timeout: Duration,
+) -> Result<(), String> {
     let git_file = worktree.join(".git");
     let meta = fs::symlink_metadata(&git_file)
         .map_err(|_| format!("{} 缺少 worktree .git 标记，拒绝删除", worktree.display()))?;
@@ -380,21 +447,127 @@ fn verify_git_worktree_marker(project: &Path, worktree: &Path) -> Result<(), Str
     } else {
         worktree.join(gitdir_path)
     };
-    let canon_project_git = fs::canonicalize(project.join(".git"))
-        .map_err(|e| format!("解析主仓 .git 路径失败：{e}"))?;
+    let common_git = git_common_dir(project, timeout)?;
+    let canon_common_git = fs::canonicalize(&common_git)
+        .map_err(|e| format!("解析主仓 git 公共目录失败：{e}"))?;
     let canon_gitdir = fs::canonicalize(&resolved_gitdir)
         .map_err(|e| format!("解析 worktree gitdir 失败：{e}"))?;
-    if !canon_gitdir.starts_with(canon_project_git.join("worktrees")) {
+    if !canon_gitdir.starts_with(canon_common_git.join("worktrees")) {
         return Err(format!(
             "worktree 指针 {} 不属于主仓 {}，拒绝删除",
             canon_gitdir.display(),
             project.display()
         ));
     }
+    // 反向校验：gitdir/gitdir 文件应指回本 worktree/.git
+    let back_ptr = resolved_gitdir.join("gitdir");
+    if let Ok(back_text) = fs::read_to_string(&back_ptr) {
+        let back_path = PathBuf::from(back_text.trim());
+        if let (Ok(canon_back), Ok(canon_git_file)) = (fs::canonicalize(&back_path), fs::canonicalize(&git_file)) {
+            if canon_back != canon_git_file {
+                return Err(format!(
+                    "worktree 双向指针不一致（{} != {}），拒绝删除",
+                    canon_back.display(),
+                    canon_git_file.display()
+                ));
+            }
+        }
+    }
+    // 若指定了受控分支，核对 worktree 当前检出的分支与预期一致（防止误删同仓其它工作树）
+    if !expected_branch.trim().is_empty() {
+        let checked_out = git_stdout_trimmed(
+            worktree,
+            &["symbolic-ref", "--short", "-q", "HEAD"],
+            timeout,
+            "",
+        )
+        .unwrap_or_default();
+        if !checked_out.is_empty() && checked_out != expected_branch.trim() {
+            return Err(format!(
+                "目录 {} 当前检出分支为 {}，与节点受控分支 {} 不一致，拒绝删除",
+                worktree.display(),
+                checked_out,
+                expected_branch
+            ));
+        }
+    }
     Ok(())
 }
 
-/// 在临时 worktree 试合并并可选跑验证；仅当全部通过且主工作区无重叠脏改动时才合入主区。
+/// 核查主仓是否已有未结束的 Git 操作（merge / cherry-pick / rebase）。
+fn ensure_no_in_progress_git_op(project: &Path, timeout: Duration) -> Result<(), String> {
+    for (marker, label) in [
+        ("MERGE_HEAD", "合并（merge）"),
+        ("CHERRY_PICK_HEAD", "拣选（cherry-pick）"),
+        ("REBASE_HEAD", "变基（rebase）"),
+        ("rebase-merge", "变基（rebase）"),
+        ("rebase-apply", "补丁/变基（rebase）"),
+    ] {
+        let path = git_path(project, marker, timeout)?;
+        if path.exists() {
+            return Err(format!(
+                "主工作区存在未完成的 Git {label} 操作，已中止合并（不会触碰您当前的进度）"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// RAII 临时试合并工作树守护：任何 `?` 提前返回都会自动尝试清理临时目录。
+struct TrialWorktreeGuard<'a> {
+    project: &'a Path,
+    trial_dir: PathBuf,
+    timeout: Duration,
+    cleaned: bool,
+}
+
+impl<'a> TrialWorktreeGuard<'a> {
+    fn cleanup(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+        let trial_str = self.trial_dir.to_string_lossy().into_owned();
+        let _ = git_run(self.project, &["worktree", "remove", "--force", &trial_str], self.timeout);
+        if self.trial_dir.exists() {
+            let _ = fs::remove_dir_all(&self.trial_dir);
+        }
+    }
+}
+
+impl Drop for TrialWorktreeGuard<'_> {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+fn check_main_overlap(
+    project: &Path,
+    candidate_files: &[String],
+    timeout: Duration,
+) -> Result<(), String> {
+    let main_status = git_status_z(project, true, timeout)?;
+    let main_dirty: HashSet<String> = main_status
+        .all_non_ignored
+        .iter()
+        .chain(main_status.ignored.iter())
+        .cloned()
+        .collect();
+    let overlapping: Vec<String> = candidate_files
+        .iter()
+        .filter(|path| main_dirty.contains(*path))
+        .cloned()
+        .collect();
+    if !overlapping.is_empty() {
+        return Err(format!(
+            "主工作区以下文件存在未提交改动或本地忽略文件，与候选改动重叠，已中止合并（主区未动）：{}",
+            overlapping.join("、")
+        ));
+    }
+    Ok(())
+}
+
+/// 在临时 worktree 试合并并可选跑验证；仅当全部通过、主仓分支/HEAD 未漂移且主区无重叠时才合入主区。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn merge_candidate_safely(
     project: &Path,
@@ -411,12 +584,19 @@ pub(crate) fn merge_candidate_safely(
     if !is_git_work_tree(project, timeout)? {
         return Err("主目录不是 git 仓库".into());
     }
+    if !is_controlled_branch(branch) {
+        return Err(format!("分支 {branch} 不在受控命名空间 aicross/ 内，拒绝合并"));
+    }
     if candidate_commit.trim().is_empty() {
         return Err("节点没有已冻结的候选快照提交，无法合并".into());
     }
     if candidate_commit == base_commit {
         return Err("候选快照与基准提交相同，没有可合并的改动".into());
     }
+
+    // 0) 绝不侵入用户主区已在进行中的 merge/rebase/cherry-pick
+    ensure_no_in_progress_git_op(project, timeout)?;
+
     // 1) 核验分支当前指向仍与冻结的 candidate_commit 一致
     let ref_name = format!("refs/heads/{branch}");
     let branch_head = git_stdout_trimmed(
@@ -431,48 +611,42 @@ pub(crate) fn merge_candidate_safely(
         ));
     }
 
-    // 2) 计算候选改动文件，并检查主工作区未提交/未跟踪文件是否与之重叠
+    // 2) 核验 base_commit 是主仓当前 HEAD 的祖先，防止跨分支误带入未经审阅的祖先提交
+    let ancestor = git_run(project, &["merge-base", "--is-ancestor", base_commit, "HEAD"], timeout)?;
+    if ancestor.timed_out || ancestor.code != Some(0) {
+        return Err(format!(
+            "候选基准提交 {base_commit} 不是主工作区当前 HEAD 的祖先（可能已切换分支或变基），为防带入未经审阅的提交已中止合并"
+        ));
+    }
+
+    // 3) 计算候选改动文件（-z 零转义失真），并核查主工作区脏改动与本地忽略文件重叠
     let candidate_files = changed_files_between(project, base_commit, candidate_commit, timeout)?;
     if candidate_files.is_empty() {
         return Err("候选快照没有改动文件，无需合并".into());
     }
-    let main_status = git_run(project, &["status", "--porcelain", "--untracked-files=all"], timeout)?;
-    if main_status.timed_out || main_status.code != Some(0) {
-        return Err(git_err(&main_status, "读取主工作区状态失败"));
-    }
-    let main_dirty: HashSet<String> = parse_porcelain_paths(&main_status.stdout).into_iter().collect();
-    let overlapping: Vec<String> = candidate_files
-        .iter()
-        .filter(|path| main_dirty.contains(*path))
-        .cloned()
-        .collect();
-    if !overlapping.is_empty() {
-        return Err(format!(
-            "主工作区以下文件存在未提交改动，与候选改动重叠，已中止合并（主区未动）：{}",
-            overlapping.join("、")
-        ));
-    }
+    check_main_overlap(project, &candidate_files, timeout)?;
 
-    // 3) 在临时 worktree 试合并，绝不先污染主工作区
-    let main_head = git_stdout_trimmed(project, &["rev-parse", "HEAD"], timeout, "读取主仓 HEAD 失败")?;
+    // 4) 记录主仓当前分支与 HEAD，在临时 worktree 试合并，绝不先污染主工作区
+    let main_branch_before = git_stdout_trimmed(project, &["symbolic-ref", "--short", "-q", "HEAD"], timeout, "")
+        .unwrap_or_default();
+    let main_head_before = git_stdout_trimmed(project, &["rev-parse", "HEAD"], timeout, "读取主仓 HEAD 失败")?;
     fs::create_dir_all(trial_parent)
         .map_err(|e| format!("创建试合并目录失败：{e}"))?;
     let trial_dir = trial_parent.join(format!("merge-trial-{}", Uuid::new_v4().simple()));
     let trial_str = trial_dir.to_string_lossy().into_owned();
     let add_trial = git_run(
         project,
-        &["worktree", "add", "--detach", &trial_str, &main_head],
+        &["worktree", "add", "--detach", &trial_str, &main_head_before],
         timeout,
     )?;
     if add_trial.timed_out || add_trial.code != Some(0) {
         return Err(git_err(&add_trial, "创建临时试合并 worktree 失败"));
     }
-
-    let cleanup_trial = || {
-        let _ = git_run(project, &["worktree", "remove", "--force", &trial_str], timeout);
-        if trial_dir.exists() {
-            let _ = fs::remove_dir_all(&trial_dir);
-        }
+    let mut trial_guard = TrialWorktreeGuard {
+        project,
+        trial_dir: trial_dir.clone(),
+        timeout,
+        cleaned: false,
     };
 
     let trial_merge = git_run(
@@ -482,9 +656,12 @@ pub(crate) fn merge_candidate_safely(
             "user.name=aicross",
             "-c",
             "user.email=aicross@local",
+            "-c",
+            "commit.gpgsign=false",
             "merge",
             "--no-commit",
             "--no-ff",
+            "--no-overwrite-ignore",
             candidate_commit,
         ],
         timeout,
@@ -497,7 +674,7 @@ pub(crate) fn merge_candidate_safely(
             "",
         )
         .unwrap_or_default();
-        cleanup_trial();
+        trial_guard.cleanup();
         if !conflicts.is_empty() {
             let list = conflicts.lines().collect::<Vec<_>>().join("、");
             return Err(format!("试合并存在冲突，已中止（主工作区未动）：{list}"));
@@ -508,7 +685,7 @@ pub(crate) fn merge_candidate_safely(
         ));
     }
 
-    // 4) 可选在临时试合并 worktree 中跑验证命令
+    // 5) 可选在临时试合并 worktree 中跑验证命令
     let mut validation_note = String::new();
     if !skip_validation && !validation_command.trim().is_empty() {
         let val = crate::dispatch::run_validation_for_worktree(validation_command, &trial_dir, timeout);
@@ -521,13 +698,13 @@ pub(crate) fn merge_candidate_safely(
                 };
             }
             crate::dispatch::WorktreeValidationResult::EnvNotReady(out) => {
-                cleanup_trial();
+                trial_guard.cleanup();
                 return Err(format!(
                     "试合并验证环境未就绪，已中止（主工作区未动）；确认后可加 --skip-validation 跳过：{out}"
                 ));
             }
             crate::dispatch::WorktreeValidationResult::Failed(out) => {
-                cleanup_trial();
+                trial_guard.cleanup();
                 return Err(format!("试合并验证未通过，已中止（主工作区未动）：{out}"));
             }
         }
@@ -535,9 +712,21 @@ pub(crate) fn merge_candidate_safely(
         validation_note = "已按 --skip-validation 跳过试合并验证".into();
     }
 
-    cleanup_trial();
+    trial_guard.cleanup();
 
-    // 5) 试合并与验证均通过，合入主工作区
+    // 6) 真合并前二次核验：主仓分支、HEAD、进行中操作与脏文件重叠均未在验证期间漂移
+    ensure_no_in_progress_git_op(project, timeout)?;
+    let main_branch_now = git_stdout_trimmed(project, &["symbolic-ref", "--short", "-q", "HEAD"], timeout, "")
+        .unwrap_or_default();
+    let main_head_now = git_stdout_trimmed(project, &["rev-parse", "HEAD"], timeout, "复核主仓 HEAD 失败")?;
+    if main_branch_now != main_branch_before || main_head_now != main_head_before {
+        return Err(format!(
+            "试合并验证期间主工作区分支或 HEAD 已变化（{main_branch_before}@{main_head_before} -> {main_branch_now}@{main_head_now}），为确保合并与已验证版本一致已中止"
+        ));
+    }
+    check_main_overlap(project, &candidate_files, timeout)?;
+
+    // 7) 试合并与复核均通过，合入主工作区（--no-overwrite-ignore 保护本地被忽略文件）
     let msg = format!("aicross: merge {run_id}/{node_id}");
     let real_merge = git_run(
         project,
@@ -546,9 +735,12 @@ pub(crate) fn merge_candidate_safely(
             "user.name=aicross",
             "-c",
             "user.email=aicross@local",
+            "-c",
+            "commit.gpgsign=false",
             "merge",
             "--no-ff",
             "--no-verify",
+            "--no-overwrite-ignore",
             "-m",
             &msg,
             candidate_commit,
@@ -556,11 +748,17 @@ pub(crate) fn merge_candidate_safely(
         timeout,
     )?;
     if real_merge.timed_out || real_merge.code != Some(0) {
-        if project.join(".git").join("MERGE_HEAD").exists() {
-            let _ = git_run(project, &["merge", "--abort"], timeout);
-        }
+        let merge_head = git_path(project, "MERGE_HEAD", timeout).ok();
+        let abort_note = if merge_head.as_ref().is_some_and(|p| p.exists()) {
+            match git_run(project, &["merge", "--abort"], timeout) {
+                Ok(ab) if !ab.timed_out && ab.code == Some(0) => "已自动执行 git merge --abort 回滚",
+                _ => "注意：git merge --abort 未成功，请先检查主工作区状态",
+            }
+        } else {
+            "主工作区未进入合并态"
+        };
         return Err(format!(
-            "主工作区合并失败，已中止：{}",
+            "主工作区合并失败（{abort_note}）：{}",
             git_err(&real_merge, "git merge 失败")
         ));
     }
@@ -579,8 +777,8 @@ pub(crate) fn merge_candidate_safely(
 
 /// 预览或执行 worktree 与受控分支回收。
 /// - `confirm == false`：只读预览，绝不删文件或分支。
-/// - `confirm == true`：检测重解析点与未知被忽略文件，遇冲突或文件占用时保留现场报错；
-///   优先 Git 受控移除，分支走 CAS `update-ref --no-deref -d <ref> <expected_oid>`。
+/// - `confirm == true`：前置核验受控分支归属与预期 OID、严格扫描重解析点/被忽略文件/未提交人工改动，
+///   任一安全检查失败即中止；绝不无差别升级 `--force`，分支走 CAS 删除。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn discard_worktree_safely(
     project: &Path,
@@ -604,23 +802,15 @@ pub(crate) fn discard_worktree_safely(
     };
 
     if !base_commit.is_empty() && !candidate_commit.is_empty() && base_commit != candidate_commit {
-        if let Ok(files) = changed_files_between(project, base_commit, candidate_commit, timeout) {
-            outcome.will_lose_files = files;
-        }
+        outcome.will_lose_files = changed_files_between(project, base_commit, candidate_commit, timeout)?;
     }
 
     if worktree.is_dir() {
-        outcome.reparse_points = detect_reparse_points(worktree);
-        if let Ok(st) = git_run(
-            worktree,
-            &["status", "--porcelain", "--untracked-files=all", "--ignored=matching"],
-            timeout,
-        ) {
-            if !st.timed_out && st.code == Some(0) {
-                outcome.untracked_files = parse_porcelain_by_prefix(&st.stdout, "?? ");
-                outcome.ignored_files = parse_porcelain_by_prefix(&st.stdout, "!! ");
-            }
-        }
+        outcome.reparse_points = detect_reparse_points(worktree)?;
+        let st = git_status_z(worktree, true, timeout)?;
+        outcome.modified_files = st.modified;
+        outcome.untracked_files = st.untracked;
+        outcome.ignored_files = st.ignored;
     }
 
     if !confirm {
@@ -630,9 +820,40 @@ pub(crate) fn discard_worktree_safely(
         return Ok(outcome);
     }
 
-    // 确认模式：严格前置安全核查
+    // 确认模式：在执行任何破坏性删除前，先完成全部只读前置核验（避免删完目录才发现分支已变化）。
+    let has_branch_to_delete = if !branch.trim().is_empty() {
+        if !is_controlled_branch(branch) {
+            return Err(format!("分支 {branch} 不在受控命名空间 aicross/ 内，拒绝删除"));
+        }
+        check_branch_exists(project, branch, timeout)?
+    } else {
+        false
+    };
+    let expected_oid = if !candidate_commit.trim().is_empty() {
+        candidate_commit.trim()
+    } else {
+        base_commit.trim()
+    };
+    if has_branch_to_delete {
+        if expected_oid.is_empty() {
+            return Err(format!("缺少分支 {branch} 的预期提交号，拒绝执行清理"));
+        }
+        let ref_name = format!("refs/heads/{branch}");
+        let actual_oid = git_stdout_trimmed(
+            project,
+            &["rev-parse", "--verify", &ref_name],
+            timeout,
+            &format!("读取分支 {branch} 提交号失败"),
+        )?;
+        if actual_oid != expected_oid {
+            return Err(format!(
+                "分支 {branch} 的提交号已变化（预期 {expected_oid}，当前 {actual_oid}），CAS 删除已拒绝且未触碰 worktree"
+            ));
+        }
+    }
+
     if worktree.is_dir() {
-        verify_git_worktree_marker(project, worktree)?;
+        verify_git_worktree_ownership(project, worktree, branch, timeout)?;
         if !outcome.reparse_points.is_empty() {
             return Err(format!(
                 "worktree 内包含软链接/junction 重解析点，已保留现场拒绝删除：{}",
@@ -645,38 +866,35 @@ pub(crate) fn discard_worktree_safely(
                 outcome.ignored_files.join("、")
             ));
         }
-        let wt_str = worktree.to_string_lossy().into_owned();
-        // 先尝试非强制 git worktree remove；若仅因已预览过的未跟踪/已修改文件受阻，再执行受控移除，
-        // 若 Windows 文件被占用导致移除后目录仍残留，保留现场并报错。
-        let first = git_run(project, &["worktree", "remove", &wt_str], timeout)?;
-        if first.timed_out || first.code != Some(0) {
-            let force = git_run(project, &["worktree", "remove", "--force", &wt_str], timeout)?;
-            if force.timed_out || force.code != Some(0) || worktree.exists() {
-                return Err(format!(
-                    "移除 worktree 失败（可能文件被占用），已保留现场：{}",
-                    git_err(&force, "git worktree remove 失败")
-                ));
-            }
-        }
-        if worktree.exists() {
+        if !outcome.modified_files.is_empty() || !outcome.untracked_files.is_empty() {
+            let mut dirty = outcome.modified_files.clone();
+            dirty.extend(outcome.untracked_files.clone());
+            dirty.sort();
+            dirty.dedup();
             return Err(format!(
-                "worktree 目录 {} 移除后仍存在（可能文件被占用），已保留现场",
-                worktree.display()
+                "worktree 内存在冻结后的未提交改动或未跟踪文件，已保留现场拒绝强制删除：{}",
+                dirty.join("、")
+            ));
+        }
+        let wt_str = worktree.to_string_lossy().into_owned();
+        // 仅执行非强制 git worktree remove；遇到文件占用等失败时绝不盲目升级 --force。
+        let removed = git_run(project, &["worktree", "remove", &wt_str], timeout)?;
+        if removed.timed_out || removed.code != Some(0) || worktree.exists() {
+            let state = if worktree.exists() {
+                "目录仍存在（可能部分文件被占用，请人工核对剩余文件）"
+            } else {
+                "Git 返回错误"
+            };
+            return Err(format!(
+                "移除 worktree 失败（{state}）：{}",
+                git_err(&removed, "git worktree remove 失败")
             ));
         }
         outcome.removed_worktree = true;
     }
 
-    // CAS 删除受控分支：仅当分支仍指向预期提交时删除，绝不误删人工新增提交。
-    if !branch.trim().is_empty() && branch_exists(project, branch, timeout) {
-        let expected_oid = if !candidate_commit.trim().is_empty() {
-            candidate_commit.trim()
-        } else {
-            base_commit.trim()
-        };
-        if expected_oid.is_empty() {
-            return Err(format!("缺少分支 {branch} 的预期提交号，拒绝执行分支删除"));
-        }
+    // CAS 删除受控分支：仅当分支仍指向预期提交时删除，绝不误删并发新增提交。
+    if has_branch_to_delete {
         let ref_name = format!("refs/heads/{branch}");
         let del = git_run(
             project,
@@ -692,7 +910,12 @@ pub(crate) fn discard_worktree_safely(
         outcome.deleted_branch = true;
     }
 
-    outcome.message = "已安全移除 worktree 并清理受控分支".into();
+    outcome.message = match (outcome.removed_worktree, outcome.deleted_branch) {
+        (true, true) => "已安全移除 worktree 并清理受控分支".into(),
+        (true, false) => "已安全移除 worktree（分支已不存在）".into(),
+        (false, true) => "worktree 目录已不存在，已清理受控分支".into(),
+        (false, false) => "worktree 目录与受控分支均已不存在，无需清理".into(),
+    };
     Ok(outcome)
 }
 
@@ -1012,7 +1235,23 @@ mod tests {
         )
         .unwrap_err();
         assert!(cas_err.contains("CAS 删除已拒绝"), "{cas_err}");
-        assert!(branch_exists(&project, &wt.branch, t), "CAS 拒绝后分支必须保留");
+        assert!(check_branch_exists(&project, &wt.branch, t).unwrap(), "CAS 拒绝后分支必须保留");
+        assert!(wt_dir.is_dir(), "前置 CAS 拒绝时 worktree 目录也应完整保留");
+
+        // 非受控分支名（如 main）必须直接拒绝删除
+        let main_err = discard_worktree_safely(
+            &project,
+            "run108c",
+            "node3",
+            &wt_dir,
+            "main",
+            &wt.base_commit,
+            &wt.base_commit,
+            true,
+            t,
+        )
+        .unwrap_err();
+        assert!(main_err.contains("受控命名空间"), "{main_err}");
 
         // 用最新提交号可以干净 CAS 删除
         let latest_oid = git_stdout_trimmed(
@@ -1035,8 +1274,59 @@ mod tests {
         )
         .unwrap();
         assert!(cleaned.deleted_branch);
-        assert!(!branch_exists(&project, &wt.branch, t));
+        assert!(!check_branch_exists(&project, &wt.branch, t).unwrap());
 
+        let _ = fs::remove_dir_all(&work_root);
+        let _ = fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn task108_review_fixes_env_not_ready_and_merge_head_guard() {
+        // node_modules 堆栈与相对导入错误绝不误判为环境未就绪
+        assert!(!looks_like_env_not_ready("FAIL src/a.test.ts\n  at node_modules/vitest/dist/chunk.js:12"));
+        assert!(!looks_like_env_not_ready("Error: Cannot find module './missing-local-file'"));
+        assert!(looks_like_env_not_ready("foo : The term 'foo' is not recognized as the name of a cmdlet"));
+
+        // 主仓存在未完成 MERGE_HEAD 时绝不中止用户原有合并
+        let project = init_temp_repo("merge-head-guard");
+        let work_root = crate::paths::test_temp_dir().join(format!("aicross-wtrun-{}", Uuid::new_v4()));
+        let t = Duration::from_secs(15);
+        let wt_dir = work_root.join("wt");
+        let wt = create_controlled_worktree(&project, &wt_dir, "run108d", "node4", t).unwrap();
+        fs::write(wt_dir.join("app.txt"), "candidate\n").unwrap();
+        let frozen = freeze_candidate_snapshot(&wt_dir, &wt.base_commit, "run108d", "node4", t).unwrap();
+        let candidate = frozen.candidate_commit.unwrap();
+
+        let fake_merge_head = git_path(&project, "MERGE_HEAD", t).unwrap();
+        fs::write(&fake_merge_head, format!("{}\n", wt.base_commit)).unwrap();
+        let err = merge_candidate_safely(
+            &project,
+            &work_root,
+            "run108d",
+            "node4",
+            &wt.branch,
+            &wt.base_commit,
+            &candidate,
+            "",
+            true,
+            t,
+        )
+        .unwrap_err();
+        assert!(err.contains("未完成的 Git"), "{err}");
+        assert!(fake_merge_head.exists(), "不得删除用户原有的 MERGE_HEAD");
+
+        let _ = fs::remove_file(&fake_merge_head);
+        let _ = discard_worktree_safely(
+            &project,
+            "run108d",
+            "node4",
+            &wt_dir,
+            &wt.branch,
+            &wt.base_commit,
+            &candidate,
+            true,
+            t,
+        );
         let _ = fs::remove_dir_all(&work_root);
         let _ = fs::remove_dir_all(&project);
     }

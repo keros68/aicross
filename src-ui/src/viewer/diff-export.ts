@@ -54,10 +54,22 @@ export interface WorktreeCliCommands {
   discardConfirm: string;
 }
 
+const SAFE_CLI_ARG_RE = /^[A-Za-z0-9._-]+$/;
+
+function formatCliArg(value: string): string {
+  const cleaned = value.replace(/[\r\n\0]/g, '');
+  if (SAFE_CLI_ARG_RE.test(cleaned)) {
+    return cleaned;
+  }
+  return `'${cleaned.replace(/'/g, "''")}'`;
+}
+
 export function worktreeCliCommands(runId: string, nodeId: string): WorktreeCliCommands {
+  const r = formatCliArg(runId);
+  const n = formatCliArg(nodeId);
   return {
-    merge: `aicross merge ${runId} ${nodeId}`,
-    discardPreview: `aicross discard ${runId} ${nodeId}`,
-    discardConfirm: `aicross discard ${runId} ${nodeId} --yes`,
+    merge: `aicross merge ${r} ${n}`,
+    discardPreview: `aicross discard ${r} ${n}`,
+    discardConfirm: `aicross discard ${r} ${n} --yes`,
   };
 }

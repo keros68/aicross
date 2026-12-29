@@ -893,52 +893,63 @@ fn detect_http200_error_envelope(map: &serde_json::Map<String, Value>) -> Option
     {
         return None;
     }
-    if let Some(err_val) = map.get("error") {
-        match err_val {
-            Value::Object(inner) => {
-                let msg = inner
-                    .get("message")
-                    .or_else(|| inner.get("msg"))
-                    .or_else(|| inner.get("detail"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let kind = inner
-                    .get("type")
-                    .or_else(|| inner.get("code"))
-                    .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())));
-                if let Some(m) = msg {
-                    return Some(m.chars().take(240).collect());
-                }
-                if let Some(k) = kind {
-                    return Some(k);
-                }
-            }
-            Value::String(s) if !s.trim().is_empty() => {
-                let explicit_err = map.get("type").and_then(Value::as_str) == Some("error")
-                    || map.get("status").and_then(Value::as_str) == Some("error")
-                    || map.get("success").and_then(Value::as_bool) == Some(false)
-                    || map.get("ok").and_then(Value::as_bool) == Some(false)
-                    || map.get("code").and_then(Value::as_i64).is_some_and(|c| c >= 400)
-                    || map.get("statusCode").and_then(Value::as_i64).is_some_and(|c| c >= 400)
-                    || map.get("status_code").and_then(Value::as_i64).is_some_and(|c| c >= 400)
-                    || map.len() <= 2;
-                if explicit_err {
-                    return Some(s.trim().chars().take(240).collect());
-                }
-            }
-            _ => {}
+    // 明确标记成功的业务 JSON 绝不误杀。
+    if map.get("ok").and_then(Value::as_bool) == Some(true)
+        || map.get("success").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    // 只拦截无歧义的上游 API 错误信封（要求含明确的 HTTP >= 400 状态码或标准 API error type）。
+    let top_http_err = map
+        .get("code")
+        .or_else(|| map.get("statusCode"))
+        .or_else(|| map.get("status_code"))
+        .and_then(Value::as_i64)
+        .is_some_and(|c| c >= 400);
+    let is_api_error_type = |s: &str| {
+        let lower = s.trim().to_ascii_lowercase();
+        lower.ends_with("_error")
+            || matches!(
+                lower.as_str(),
+                "insufficient_quota"
+                    | "rate_limit_exceeded"
+                    | "overloaded"
+                    | "service_unavailable"
+                    | "bad_gateway"
+                    | "gateway_timeout"
+                    | "unauthorized"
+                    | "forbidden"
+            )
+    };
+    if let Some(Value::Object(inner)) = map.get("error") {
+        let msg = inner
+            .get("message")
+            .or_else(|| inner.get("msg"))
+            .or_else(|| inner.get("detail"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let inner_http_err = inner
+            .get("code")
+            .or_else(|| inner.get("status"))
+            .or_else(|| inner.get("statusCode"))
+            .and_then(Value::as_i64)
+            .is_some_and(|c| c >= 400);
+        let inner_api_type = inner
+            .get("type")
+            .or_else(|| inner.get("code"))
+            .and_then(Value::as_str)
+            .is_some_and(is_api_error_type);
+        if (top_http_err || inner_http_err || inner_api_type) && msg.is_some() {
+            return msg.map(|m| m.chars().take(240).collect());
         }
     }
-    let failed_flag = map.get("type").and_then(Value::as_str) == Some("error")
-        || map.get("status").and_then(Value::as_str) == Some("error")
-        || map.get("success").and_then(Value::as_bool) == Some(false)
-        || map.get("ok").and_then(Value::as_bool) == Some(false);
-    if failed_flag {
+    if top_http_err {
         if let Some(msg) = map
             .get("message")
             .or_else(|| map.get("msg"))
             .or_else(|| map.get("detail"))
+            .or_else(|| map.get("error"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1143,7 +1154,9 @@ fn claude_identity(value: &Value) -> String {
 
 fn parse_codex(result: &ProcessResult) -> Result<ChannelOutput, String> {
     let mut output = ChannelOutput::default();
-    let mut turn_error: Option<String> = None;
+    let mut hard_turn_error: Option<String> = None;
+    let mut soft_stream_error: Option<String> = None;
+    let mut turn_completed = false;
     for value in json_lines(&result.stdout) {
         match value.get("type").and_then(Value::as_str).unwrap_or("") {
             "thread.started" => {
@@ -1159,12 +1172,12 @@ fn parse_codex(result: &ProcessResult) -> Result<ChannelOutput, String> {
                     .or_else(|| value.get("message"))
                     .and_then(Value::as_str)
                     .unwrap_or("Codex 回合执行失败");
-                turn_error = Some(msg.to_string());
+                hard_turn_error = Some(msg.to_string());
             }
             "error" => {
                 if let Some(msg) = value.get("message").and_then(Value::as_str) {
                     if !msg.trim().is_empty() {
-                        turn_error = Some(msg.to_string());
+                        soft_stream_error = Some(msg.to_string());
                     }
                 }
             }
@@ -1189,6 +1202,7 @@ fn parse_codex(result: &ProcessResult) -> Result<ChannelOutput, String> {
                 {
                     return Err("Codex 输出因达到 token 上限被截断".into());
                 }
+                turn_completed = true;
                 let usage = value.get("usage").unwrap_or(&Value::Null);
                 output.usage.input = usage
                     .get("input_tokens")
@@ -1206,12 +1220,21 @@ fn parse_codex(result: &ProcessResult) -> Result<ChannelOutput, String> {
             _ => {}
         }
     }
-    if let Some(err) = turn_error {
+    if let Some(err) = hard_turn_error {
         return Err(err);
     }
     output.text = output.text.trim().to_string();
+    // 若中途出现过可恢复重连错误但最终 turn.completed 成功产出正文，保留结果不作废。
     if output.text.is_empty() {
+        if let Some(err) = soft_stream_error {
+            return Err(err);
+        }
         return Err(nonempty_error(result, "Codex 未返回正文"));
+    }
+    if !turn_completed {
+        if let Some(err) = soft_stream_error {
+            return Err(err);
+        }
     }
     Ok(output)
 }
@@ -2277,20 +2300,35 @@ mod tests {
     fn task107_deterministic_output_quality_catches_empty_envelope_and_truncation() {
         // 零宽/纯空白正文拦截
         assert!(check_deterministic_output_quality("   \n\t\u{200B}\u{FEFF}").is_err());
-        // 合法短答案绝不误杀
+        // 合法短答案与普通业务 JSON 绝不误杀
         assert!(check_deterministic_output_quality("无").is_ok());
         assert!(check_deterministic_output_quality("通过").is_ok());
         assert!(check_deterministic_output_quality(r#"{"verdict":"ok","issues":[]}"#).is_ok());
-        // HTTP 200 错误信封拦截
+        assert!(check_deterministic_output_quality(r#"{"error":"无"}"#).is_ok());
+        assert!(check_deterministic_output_quality(r#"{"ok":true,"error":"历史错误已处理"}"#).is_ok());
+        assert!(check_deterministic_output_quality(r#"{"success":false,"message":"样品未通过质检"}"#).is_ok());
+        assert!(check_deterministic_output_quality(r#"{"error":{"code":0,"message":"无错误"}}"#).is_ok());
+        // 明确上游 HTTP 200 API 错误信封拦截
         let env_err = check_deterministic_output_quality(
             r#"{"error":{"message":"insufficient quota","type":"insufficient_quota"}}"#,
         )
         .unwrap_err();
         assert!(env_err.contains("错误信封"), "{env_err}");
         assert!(
-            check_deterministic_output_quality(r#"{"success":false,"message":"upstream bad gateway"}"#)
+            check_deterministic_output_quality(r#"{"code":502,"message":"upstream bad gateway"}"#)
                 .is_err()
         );
+        // Codex 中途重连错误后若 turn.completed 成功产出正文，应保留结果不作废
+        let codex_recovered = parse_output(
+            "codex",
+            "",
+            "gpt-6.3-astra",
+            &result(
+                "{\"type\":\"error\",\"message\":\"Reconnecting... 1/5\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"final ok\"}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}",
+            ),
+        )
+        .unwrap();
+        assert_eq!(codex_recovered.text, "final ok");
         // Claude / Codex / Kimi 截断标记识别
         let claude_trunc = parse_output(
             "claude",

@@ -343,10 +343,16 @@ pub fn run_with_spawn_hook(
             client.process.terminate();
         }
         shared.pid.store(0, Ordering::Release);
-        drop(guard);
+        // 核对池中仍为同一个 Arc 槽位且当前槽位为空再移除，防止摘除已被并发重建的新客户端。
         if let Ok(mut clients) = pool().lock() {
-            clients.remove(&key);
+            let same_slot = clients
+                .get(&key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &shared));
+            if same_slot && guard.is_none() {
+                clients.remove(&key);
+            }
         }
+        drop(guard);
     }
     result
 }
@@ -1098,7 +1104,16 @@ impl AcpClient {
         }
         let sessions = self.sessions.keys().cloned().collect::<Vec<_>>();
         for session_id in sessions {
-            self.close_session_nonblocking(&session_id, timeout);
+            let id = self.next_id;
+            self.next_id += 1;
+            let sent = self.process.send_json_line_nonblocking(
+                &json!({"jsonrpc":"2.0","id":id,"method":"session/close","params":{"sessionId":session_id}}),
+                timeout,
+            );
+            // 首次写入超时说明对端 stdin 已堵塞，立即停止循环不再逐个累加等待。
+            if !sent {
+                break;
+            }
         }
         self.sessions.clear();
     }

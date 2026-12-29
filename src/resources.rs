@@ -298,6 +298,8 @@ struct RawCcProvider {
     default_model: Option<String>,
     #[serde(default)]
     has_token: bool,
+    #[serde(default)]
+    direct_usable: Option<bool>,
 }
 
 // ── 持久化 ────────────────────────────────────────────────────────────────
@@ -2039,6 +2041,10 @@ fn parse_cc_switch_hints(contents: &str) -> Result<Vec<CcSwitchHint>, String> {
         .map_err(|error| format!("解析 cc_switch.py list 输出失败：{error}"))?;
     let mut hints = Vec::new();
     for provider in raw {
+        // 与 cc_switch.py 保持一致：显式标为不可直连（非 Anthropic 协议或托管 OAuth）时不列入可派发模型。
+        if provider.direct_usable == Some(false) {
+            continue;
+        }
         let mut ids = provider
             .tier_models
             .values()

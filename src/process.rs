@@ -590,10 +590,15 @@ pub fn run_process_registered_with_options(
     let stdin_writer = input.and_then(|input| {
         child.stdin.take().map(|mut stdin| {
             let input = input.as_bytes().to_vec();
-            thread::spawn(move || match stdin.write_all(&input) {
-                Err(error) if error.kind() != ErrorKind::BrokenPipe => Some(error),
-                _ => None,
-            })
+            let (tx, rx) = mpsc::channel();
+            let handle = thread::spawn(move || {
+                let err = match stdin.write_all(&input) {
+                    Err(error) if error.kind() != ErrorKind::BrokenPipe => Some(error),
+                    _ => None,
+                };
+                let _ = tx.send(err);
+            });
+            (handle, rx)
         })
     });
     let mut timed_out = false;
@@ -628,7 +633,26 @@ pub fn run_process_registered_with_options(
         finish_bounded_reader(stdout_reader, drain_deadline);
     let (stderr, stderr_truncated, stderr_drain_timed_out) =
         finish_bounded_reader(stderr_reader, drain_deadline);
-    let stdin_error = stdin_writer.and_then(|writer| writer.join().ok().flatten());
+    let (stdin_error, stdin_drain_timed_out) = match stdin_writer {
+        Some((handle, rx)) => {
+            let rem = drain_deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(rem) {
+                Ok(err) => {
+                    let _ = handle.join();
+                    (err, false)
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    drop(handle);
+                    (None, true)
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = handle.join();
+                    (None, false)
+                }
+            }
+        }
+        None => (None, false),
+    };
     if let Some(error) = stdin_error {
         return Err(format!("写入子进程 stdin 失败：{error}"));
     }
@@ -642,7 +666,7 @@ pub fn run_process_registered_with_options(
         timeout,
         idle_timed_out,
         idle_timeout: options.idle_timeout,
-        drain_timed_out: stdout_drain_timed_out || stderr_drain_timed_out,
+        drain_timed_out: stdout_drain_timed_out || stderr_drain_timed_out || stdin_drain_timed_out,
     })
 }
 
@@ -907,16 +931,20 @@ pub fn process_started_at_by_pid(pid: u32) -> String {
         let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
             return String::new();
         };
-        // stat 字段 3 对应 after_comm 第 0 项，starttime 是字段 22（索引 19）。
-        return after_comm
-            .split_whitespace()
-            .nth(19)
-            .unwrap_or("")
-            .to_string();
+        let mut fields = after_comm.split_whitespace();
+        let state = fields.next().unwrap_or("");
+        // 僵尸/已死进程不再视为存活
+        if matches!(state, "Z" | "X" | "x") {
+            return String::new();
+        }
+        // stat 字段 3 已消耗，starttime 是字段 22（剩余第 18 项）。
+        return fields.nth(18).unwrap_or("").to_string();
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         let Ok(out) = Command::new("ps")
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
             .args(["-o", "lstart=", "-p", &pid.to_string()])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -957,27 +985,30 @@ pub fn verify_child_liveness(pid: u32, recorded_started_at: &str) -> ChildLivene
     }
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, STILL_ACTIVE};
+        use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
         use windows::Win32::System::Threading::{
             GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
         };
         let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
             Ok(h) => h,
             Err(err) => {
-                if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
-                    return ChildLiveness::Unknown;
+                // 仅在内核明确报进程不存在（ERROR_INVALID_PARAMETER）时判 Dead，其余权限/系统错误一律判 Unknown。
+                if err.code() == ERROR_INVALID_PARAMETER.to_hresult() {
+                    return ChildLiveness::Dead;
                 }
-                return ChildLiveness::Dead;
+                return ChildLiveness::Unknown;
             }
         };
         let mut exit_code = 0u32;
-        let exited = unsafe { GetExitCodeProcess(handle, &mut exit_code) }.is_ok()
-            && exit_code != STILL_ACTIVE.0 as u32;
+        let exit_query = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
         let creation = windows_process_creation_time(handle);
         unsafe {
             let _ = CloseHandle(handle);
         }
-        if exited {
+        if exit_query.is_err() {
+            return ChildLiveness::Unknown;
+        }
+        if exit_code != STILL_ACTIVE.0 as u32 {
             return ChildLiveness::Dead;
         }
         if recorded_started_at.trim().is_empty() {
@@ -1025,19 +1056,90 @@ pub fn verify_child_liveness(pid: u32, recorded_started_at: &str) -> ChildLivene
 }
 
 /// TASK-107：仅在物理身份二次核验确认为 `Alive` 时终止子进程；身份为 `Unknown` 时拒绝终止。
+/// Windows 侧在同一进程句柄保持打开期间完成核验与终止，消除核验→终止之间的 PID 复用窗口。
 pub fn terminate_verified_child(pid: u32, recorded_started_at: &str) -> Result<bool, String> {
-    match verify_child_liveness(pid, recorded_started_at) {
-        ChildLiveness::Alive => {
-            if terminate_process_id(pid) {
-                Ok(true)
-            } else {
-                Err(format!("终止子进程 PID={pid} 失败，请手动检查"))
+    if pid == 0 {
+        return Ok(false);
+    }
+    if recorded_started_at.trim().is_empty() {
+        return Err(format!(
+            "无法确认子进程 PID={pid} 的身份（缺少启动时间或权限不足），拒绝终止，请人工核对"
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_TERMINATE,
+        };
+        let handle = match unsafe {
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, false, pid)
+        } {
+            Ok(h) => h,
+            Err(err) => {
+                if err.code() == ERROR_INVALID_PARAMETER.to_hresult() {
+                    return Ok(false);
+                }
+                return Err(format!(
+                    "无法确认子进程 PID={pid} 的身份（权限不足或系统拒绝打开句柄），拒绝终止，请人工核对"
+                ));
+            }
+        };
+        let mut exit_code = 0u32;
+        let exit_ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) }.is_ok();
+        let creation = windows_process_creation_time(handle);
+        if !exit_ok {
+            unsafe { let _ = CloseHandle(handle); }
+            return Err(format!("无法读取子进程 PID={pid} 退出状态，拒绝终止"));
+        }
+        if exit_code != STILL_ACTIVE.0 as u32 {
+            unsafe { let _ = CloseHandle(handle); }
+            return Ok(false);
+        }
+        match creation {
+            Some(c) if c.to_string() == recorded_started_at.trim() => {
+                // 保持进程句柄打开，内核在 CloseHandle 前不会回收该 PID，安全结束整个进程树。
+                let tree_ok = terminate_process_id(pid);
+                let direct_ok = if tree_ok {
+                    true
+                } else {
+                    unsafe { TerminateProcess(handle, 1) }.is_ok()
+                };
+                unsafe { let _ = CloseHandle(handle); }
+                if direct_ok {
+                    Ok(true)
+                } else {
+                    Err(format!("终止子进程 PID={pid} 失败，请手动检查"))
+                }
+            }
+            Some(_) => {
+                unsafe { let _ = CloseHandle(handle); }
+                Ok(false)
+            }
+            None => {
+                unsafe { let _ = CloseHandle(handle); }
+                Err(format!(
+                    "无法确认子进程 PID={pid} 的身份（读不到启动时间），拒绝终止，请人工核对"
+                ))
             }
         }
-        ChildLiveness::Dead => Ok(false),
-        ChildLiveness::Unknown => Err(format!(
-            "无法确认子进程 PID={pid} 的身份（缺少启动时间或权限不足），拒绝终止，请人工核对"
-        )),
+    }
+    #[cfg(not(windows))]
+    {
+        match verify_child_liveness(pid, recorded_started_at) {
+            ChildLiveness::Alive => {
+                if terminate_process_id(pid) {
+                    Ok(true)
+                } else {
+                    Err(format!("终止子进程 PID={pid} 失败，请手动检查"))
+                }
+            }
+            ChildLiveness::Dead => Ok(false),
+            ChildLiveness::Unknown => Err(format!(
+                "无法确认子进程 PID={pid} 的身份（缺少启动时间或权限不足），拒绝终止，请人工核对"
+            )),
+        }
     }
 }
 

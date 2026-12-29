@@ -262,6 +262,12 @@ pub(crate) struct NodeExecutionIntent {
     pub node_id: String,
     /// `"preparing"` | `"dispatching"` | `"completed"`
     pub stage: String,
+    /// 第几次尝试（主=1，备=2...）；新尝试开启时清零旧子进程身份，防旧 PID 残留。
+    #[serde(default)]
+    pub attempt: u32,
+    /// 该节点是否曾经越过外部派发边界；一旦为 true 永不退回可自动重试状态。
+    #[serde(default)]
+    pub ever_dispatched: bool,
     /// `"cli"` | `"acp"` | `""`
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub runner: String,
@@ -273,6 +279,13 @@ pub(crate) struct NodeExecutionIntent {
     pub child_started_at: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub updated_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IntentRead {
+    Missing,
+    Found(NodeExecutionIntent),
+    Corrupt(String),
 }
 
 pub(crate) fn node_intent_path(root: &Path, run_id: &str, node_id: &str) -> PathBuf {
@@ -288,10 +301,23 @@ pub(crate) fn write_node_intent(root: &Path, intent: &NodeExecutionIntent) -> Re
     write_atomic(&path, &bytes)
 }
 
-pub(crate) fn read_node_intent(root: &Path, run_id: &str, node_id: &str) -> Option<NodeExecutionIntent> {
+pub(crate) fn read_node_intent_strict(root: &Path, run_id: &str, node_id: &str) -> IntentRead {
     let path = node_intent_path(root, run_id, node_id);
-    let data = fs::read(path).ok()?;
-    serde_json::from_slice(&data).ok()
+    match fs::read(&path) {
+        Ok(data) => match serde_json::from_slice::<NodeExecutionIntent>(&data) {
+            Ok(intent) => IntentRead::Found(intent),
+            Err(err) => IntentRead::Corrupt(format!("解析执行意图 {} 失败：{err}", path.display())),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => IntentRead::Missing,
+        Err(err) => IntentRead::Corrupt(format!("读取执行意图 {} 失败：{err}", path.display())),
+    }
+}
+
+pub(crate) fn read_node_intent(root: &Path, run_id: &str, node_id: &str) -> Option<NodeExecutionIntent> {
+    match read_node_intent_strict(root, run_id, node_id) {
+        IntentRead::Found(intent) => Some(intent),
+        IntentRead::Missing | IntentRead::Corrupt(_) => None,
+    }
 }
 
 fn persist_node_intent_stage(
@@ -301,15 +327,32 @@ fn persist_node_intent_stage(
     stage: &str,
     runner: &str,
     child_pid: Option<u32>,
-) {
+    new_attempt: bool,
+) -> Result<(), String> {
     let Some(root) = intent_root else {
-        return;
+        return Ok(());
     };
     let mut intent = read_node_intent(root, run_id, node_id).unwrap_or_else(|| NodeExecutionIntent {
         run_id: run_id.to_string(),
         node_id: node_id.to_string(),
         ..NodeExecutionIntent::default()
     });
+    if new_attempt {
+        intent.attempt = intent.attempt.saturating_add(1);
+        intent.child_pid = None;
+        intent.child_pgid = None;
+        intent.child_started_at.clear();
+        intent.runner.clear();
+    }
+    if stage == "dispatching" {
+        intent.ever_dispatched = true;
+        if child_pid.is_none() {
+            // 新一次越界派发前先清掉上一次尝试的旧 PID，防止新进程尚未回调前崩溃误判旧 PID。
+            intent.child_pid = None;
+            intent.child_pgid = None;
+            intent.child_started_at.clear();
+        }
+    }
     intent.stage = stage.to_string();
     if !runner.is_empty() {
         intent.runner = runner.to_string();
@@ -320,7 +363,7 @@ fn persist_node_intent_stage(
         intent.child_started_at = crate::process::process_started_at_by_pid(pid);
     }
     intent.updated_at = Local::now().to_rfc3339();
-    let _ = write_node_intent(root, &intent);
+    write_node_intent(root, &intent)
 }
 
 fn default_stage() -> u32 {
@@ -1035,6 +1078,7 @@ pub(crate) fn dispatch_stage_core(
         &status,
         &[],
     )?;
+    let stage_resource_models = resource_models_snapshot();
     let mut initial_vendors: Vec<String> = Vec::new();
     if !request.reviewed_vendor.trim().is_empty() {
         initial_vendors.push(request.reviewed_vendor.clone());
@@ -1043,14 +1087,43 @@ pub(crate) fn dispatch_stage_core(
         for v in &node.excluded_vendors {
             initial_vendors.push(v.clone());
         }
-        if is_strict_blind_review(node) {
-            let v = effective_candidate_vendor(&node.vendor, &node.model, &[]);
-            if !v.is_empty() {
-                initial_vendors.push(v);
-            }
-        }
     }
     let vendor_registry = Arc::new(crate::channel_health::StageVendorRegistry::new(initial_vendors));
+    // TASK-106 复审修复：严格盲审对主选同样执行同阶段原子厂商预留，杜绝主选同厂商自审或两路主选撞厂。
+    let mut primary_vendor_blocks: HashMap<String, String> = HashMap::new();
+    for node in &request.nodes {
+        if !is_strict_blind_review(node) {
+            continue;
+        }
+        let has_blind_context = !request.reviewed_vendor.trim().is_empty()
+            || !node.excluded_vendors.is_empty()
+            || request.nodes.iter().filter(|n| is_strict_blind_review(n)).count() > 1;
+        if !has_blind_context {
+            continue;
+        }
+        let eff_vendor = effective_candidate_vendor_full(
+            &node.agent,
+            &node.provider,
+            &node.vendor,
+            &node.model,
+            &stage_resource_models,
+        );
+        if crate::channel_health::normalize_known_vendor(&eff_vendor).is_none() {
+            if !request.reviewed_vendor.trim().is_empty() || !node.excluded_vendors.is_empty() {
+                primary_vendor_blocks.insert(
+                    node.node_id.clone(),
+                    format!("严格盲审不允许未知厂商主选（{}）；如需非独立复核请加 --allow-non-independent", route_name(&node.agent, &node.provider, &node.model)),
+                );
+            }
+            continue;
+        }
+        if !vendor_registry.try_reserve(&eff_vendor) {
+            primary_vendor_blocks.insert(
+                node.node_id.clone(),
+                format!("严格盲审主选与被审方或同阶段其他盲审同厂商（{eff_vendor}），已阻断启动"),
+            );
+        }
+    }
     let any_paid_allowed = request.nodes.iter().any(|node| node.allow_paid_fallback);
     let run_budget = request.run_budget.clone().unwrap_or_else(|| {
         Arc::new(crate::channel_health::RunBudget::new(
@@ -1120,6 +1193,7 @@ pub(crate) fn dispatch_stage_core(
                 .intent_root
                 .clone()
                 .or_else(|| dispatch_data_root().ok());
+            let primary_vendor_block = primary_vendor_blocks.get(&node.node_id).cloned();
             thread::spawn(move || {
                 let activity = ProcessActivity::new();
                 let result = run_one_with_guards(
@@ -1134,6 +1208,7 @@ pub(crate) fn dispatch_stage_core(
                     &vendor_registry,
                     &run_budget,
                     intent_root.as_deref(),
+                    primary_vendor_block,
                 );
                 let _ = tx.send((agents, single_writer, result));
             });
@@ -2646,11 +2721,21 @@ fn is_strict_blind_review(node: &DispatchNodeRequest) -> bool {
         && !node.allow_non_independent
 }
 
-fn effective_candidate_vendor(
+fn effective_candidate_vendor_full(
+    agent: &str,
+    provider: &str,
     explicit_vendor: &str,
     model_id: &str,
     models: &[crate::resources::ResourceModel],
 ) -> String {
+    if let Some(found) = models.iter().find(|m| {
+        crate::channels::normalize_agent(&m.agent) == crate::channels::normalize_agent(agent)
+            && m.provider == provider
+            && m.id == model_id
+            && crate::channel_health::normalize_known_vendor(&m.vendor).is_some()
+    }) {
+        return found.vendor.trim().to_string();
+    }
     if crate::channel_health::normalize_known_vendor(explicit_vendor).is_some() {
         return explicit_vendor.trim().to_string();
     }
@@ -2681,7 +2766,7 @@ fn run_one_with_activity(
 ) -> DispatchNodeResult {
     let mut initial = node.excluded_vendors.clone();
     if is_strict_blind_review(&node) {
-        let v = effective_candidate_vendor(&node.vendor, &node.model, &[]);
+        let v = effective_candidate_vendor_full(&node.agent, &node.provider, &node.vendor, &node.model, &[]);
         if !v.is_empty() {
             initial.push(v);
         }
@@ -2705,6 +2790,7 @@ fn run_one_with_activity(
         &vendor_registry,
         &run_budget,
         None,
+        None,
     )
 }
 
@@ -2721,6 +2807,7 @@ fn run_one_with_guards(
     vendor_registry: &crate::channel_health::StageVendorRegistry,
     run_budget: &crate::channel_health::RunBudget,
     intent_root: Option<&Path>,
+    primary_vendor_block: Option<String>,
 ) -> DispatchNodeResult {
     let cancel_key = registry_key(run_id, &node.node_id);
     // 可写节点只在额度用尽时切备选，并在每次切换前回滚该次尝试的改动。
@@ -2730,13 +2817,14 @@ fn run_one_with_guards(
         .as_ref()
         .map(|f| !f.agent.trim().is_empty() && !f.model.trim().is_empty())
         .unwrap_or(false);
-    // 一次派发只读一次资源库与健康表：主尝试开始后的变化在下一次派发生效。
+    // 一次派发只读一次资源库：主尝试开始后的变化在下一次派发生效（健康表在挑备选前实时刷新）。
     let resource_models = resource_models_snapshot();
-    let health_store = health_store_snapshot();
     let configured = resource_fallback_models(&resource_models, &node.agent, &node.provider, &node.model);
     let has_fallback = explicit || !configured.is_empty();
     let writable = node.visibility != "盲" && node.write != "只读";
     let strict_blind = is_strict_blind_review(&node);
+    let primary_block = primary_vendor_block
+        .or_else(|| resource_block(&resource_models, &node.agent, &node.provider, &node.model));
     let primary = run_one_attempt(
         run_id,
         project,
@@ -2748,7 +2836,7 @@ fn run_one_with_guards(
         "主",
         // 05B：可写节点非额度失败不切备选，留痕与结果都标原因；额度用尽的情况在下面回滚后切，不标。
         if writable && has_fallback { "可写节点" } else { "" },
-        resource_block(&resource_models, &node.agent, &node.provider, &node.model),
+        primary_block,
         &activity,
         Some(run_budget),
         intent_root,
@@ -2795,8 +2883,10 @@ fn run_one_with_guards(
         quota_notes.push(format!("主 {previous_route} 额度用尽"));
         if let Some(value) = result.quota_resets_at.clone() { quota_resets.push(value); }
     }
-    let now_ms = Local::now().timestamp_millis();
     for (candidate, is_explicit, exhausted_until, login, cand_billing_source) in candidates {
+        // 每次挑备选前重读最新健康快照，确保主选刚写入的共享额度冷却立即生效。
+        let health_store = health_store_snapshot();
+        let now_ms = Local::now().timestamp_millis();
         let is_transient_429 = result.error_class == crate::channel_health::ErrorClass::TransientRateLimit.as_str();
         let eligible = if writable {
             result.status == "quota_exhausted"
@@ -2848,18 +2938,31 @@ fn run_one_with_guards(
         // TASK-106 P0-2：按次计费备选保护阀（交集规则）：必须同时满足
         // ① 用户已显式授权按次备选（--allow-paid-fallback 或显式配置且 max_paid_calls > 0）
         // ② 前置失败确属周期额度耗尽（quota_exhausted，绝不含瞬时并发 429 或普通 5xx）。
-        if crate::recommend::is_per_call(&candidate.agent, &candidate.provider, &candidate.model) {
+        // TASK-106 P0-2：按次计费备选保护阀（交集规则）：必须同时满足
+        // ① 用户已显式授权按次备选（--allow-paid-fallback 或显式配置且 max_paid_calls > 0）
+        // ② 前置失败确属周期额度耗尽（quota_exhausted，绝不含瞬时并发 429 或普通 5xx）。
+        // 未收录计费方式（「未知」）的自动备选同样需要显式授权，防止按量第三方供应商静默绕过。
+        let needs_paid_gate = crate::recommend::is_per_call(&candidate.agent, &candidate.provider, &candidate.model)
+            || (!is_explicit
+                && crate::recommend::requires_paid_authorization(&candidate.agent, &candidate.provider, &candidate.model));
+        if needs_paid_gate {
             let paid_authorized = node.allow_paid_fallback || (is_explicit && settings.max_paid_calls > 0);
             let is_confirmed_quota = result.status == "quota_exhausted"
-                && result.error_class != crate::channel_health::ErrorClass::TransientRateLimit.as_str();
+                && result.error_class == crate::channel_health::ErrorClass::QuotaExhausted.as_str();
             if !(paid_authorized && is_confirmed_quota) {
-                blocked_notes.push(format!("跳过 {next_route}（按次计费备选未授权或非额度耗尽）"));
+                blocked_notes.push(format!("跳过 {next_route}（按次或未知计费备选未授权或非周期额度耗尽）"));
                 continue;
             }
         }
         // TASK-106 P0-1：严格盲审硬排斥同厂商/未知厂商，并原子预留厂商防并发撞厂。
         if strict_blind {
-            let eff_vendor = effective_candidate_vendor(&candidate.vendor, &candidate.model, &resource_models);
+            let eff_vendor = effective_candidate_vendor_full(
+                &candidate.agent,
+                &candidate.provider,
+                &candidate.vendor,
+                &candidate.model,
+                &resource_models,
+            );
             if crate::channel_health::normalize_known_vendor(&eff_vendor).is_none() {
                 vendor_skip_notes.push(format!("跳过 {next_route}（盲审不允许未知厂商）"));
                 continue;
@@ -3268,7 +3371,7 @@ fn run_one_attempt(
     intent_root: Option<&Path>,
 ) -> DispatchNodeResult {
     activity.reset_attempt();
-    persist_node_intent_stage(intent_root, run_id, &node.node_id, "preparing", "", None);
+    let _ = persist_node_intent_stage(intent_root, run_id, &node.node_id, "preparing", "", None, true);
     let stage = node.stage.max(1);
     let started = Local::now();
     let timer = Instant::now();
@@ -3280,10 +3383,16 @@ fn run_one_attempt(
     // kimi、codex 的盲位置：加固用上了才记完整，走 ACP 或加固不可用时仍记部分。
     let hardening = if blind { channels::blind_hardening(&node.agent) } else { None };
     let mut isolation = channels::isolation_for(&node.agent, blind, false).to_string();
-    let timeout = Duration::from_secs(settings.timeout_secs.clamp(1, 3600));
+    let mut timeout = Duration::from_secs(settings.timeout_secs.clamp(1, 3600));
     let writable = node.write != "只读";
     let executable_writable = !blind && writable;
-    let channel_timeout = Duration::from_secs(if executable_writable { settings.exec_timeout_secs } else { settings.timeout_secs }.clamp(1, 3600));
+    let mut channel_timeout = Duration::from_secs(if executable_writable { settings.exec_timeout_secs } else { settings.timeout_secs }.clamp(1, 3600));
+    // TASK-106 复审修复：把单次外部调用超时收紧在任务剩余墙钟预算内。
+    if let Some(rem) = run_budget.and_then(|b| b.remaining_duration()) {
+        let bounded = rem.max(Duration::from_secs(1));
+        timeout = timeout.min(bounded);
+        channel_timeout = channel_timeout.min(bounded);
+    }
     // 09-15 口径：第三方端点的模型第一次被派发到时，先真发一个短请求核对真身，
     // 结果记进资源库。失败即本节点失败、不自动重试（用户可用 `aicross resources smoke`
     // 手动重验）；
@@ -3658,15 +3767,19 @@ fn run_one_attempt(
         append_runner_note(&mut runner_note, "本轮不走 ACP，旧 ACP 会话已重置，改一次性完整上下文");
     }
     if needs_oneshot && uses_acp {
+        // TASK-107 复审修复：派发前意图写盘失败必须中止，禁止越界启动外部 ACP。
+        if let Err(intent_err) = persist_node_intent_stage(intent_root, run_id, &node.node_id, "dispatching", "acp", None, false) {
+            error = format!("写入派发意图失败，已阻断启动：{intent_err}");
+            status = "error".into();
+            needs_oneshot = false;
+        } else {
         entered_channel = true;
-        // TASK-107：越过外部 ACP 派发边界前先原子落盘 dispatching 意图。
-        persist_node_intent_stage(intent_root, run_id, &node.node_id, "dispatching", "acp", None);
         let acp_spawn_hook = intent_root.map(|root| {
             let root = root.to_path_buf();
             let rid = run_id.to_string();
             let nid = node.node_id.clone();
             crate::process::SpawnHook::new(move |pid| {
-                persist_node_intent_stage(Some(&root), &rid, &nid, "dispatching", "acp", Some(pid));
+                let _ = persist_node_intent_stage(Some(&root), &rid, &nid, "dispatching", "acp", Some(pid), false);
             })
         });
         let sent_acp_outbound = match archive_workdir.as_deref().filter(|_| blind_slot_guard.is_some()) {
@@ -3759,6 +3872,7 @@ fn run_one_attempt(
                 append_runner_note(&mut runner_note, &failure_note);
                 needs_oneshot = false;
             }
+        }
         }
     }
 
@@ -3858,15 +3972,18 @@ fn run_one_attempt(
             Ok(invocation)
         }) {
             Ok(invocation) => {
+                // TASK-107 复审修复：越过外部 CLI 启动边界前意图写盘失败必须 fail-closed 阻断启动。
+                if let Err(intent_err) = persist_node_intent_stage(intent_root, run_id, &node.node_id, "dispatching", "cli", None, false) {
+                    error = format!("写入派发意图失败，已阻断启动：{intent_err}");
+                    status = "error".into();
+                } else {
                 entered_channel = true;
-                // TASK-107：越过外部 CLI 启动边界前先原子落盘 dispatching 意图，spawn 后立即补写子进程物理身份。
-                persist_node_intent_stage(intent_root, run_id, &node.node_id, "dispatching", "cli", None);
                 let cli_spawn_hook = intent_root.map(|root| {
                     let root = root.to_path_buf();
                     let rid = run_id.to_string();
                     let nid = node.node_id.clone();
                     crate::process::SpawnHook::new(move |pid| {
-                        persist_node_intent_stage(Some(&root), &rid, &nid, "dispatching", "cli", Some(pid));
+                        let _ = persist_node_intent_stage(Some(&root), &rid, &nid, "dispatching", "cli", Some(pid), false);
                     })
                 });
                 match crate::process::run_process_registered_with_options(
@@ -3926,13 +4043,14 @@ fn run_one_attempt(
                 }
                 Err(run_error) => error = run_error,
                 }
+                }
             },
             Err(build_error) => error = build_error,
         }
     }
 
     if entered_channel {
-        persist_node_intent_stage(intent_root, run_id, &node.node_id, "completed", &runner, None);
+        let _ = persist_node_intent_stage(intent_root, run_id, &node.node_id, "completed", &runner, None, false);
     }
 
     let mut quota_resets_at = verify_quota_resets_at;
@@ -3978,7 +4096,9 @@ fn run_one_attempt(
                     worktree_candidate_commit = frozen.candidate_commit;
                 }
                 Err(freeze_err) => {
-                    append_runner_note(&mut runner_note, &format!("冻结 worktree 候选快照失败：{freeze_err}"));
+                    status = "error".into();
+                    error = format!("冻结 worktree 候选快照失败：{freeze_err}");
+                    append_runner_note(&mut runner_note, &error);
                 }
             }
         }
@@ -12759,7 +12879,7 @@ sys.exit(1)\n",
         assert_eq!(res.status, "error");
         assert_eq!(res.error_class, "transient_rate_limit");
         assert!(res.fallback_to.is_empty(), "瞬时并发 429 不得解锁按次付费备选");
-        assert!(res.runner_note.contains("按次计费备选未授权或非额度耗尽"), "{}", res.runner_note);
+        assert!(res.runner_note.contains("未授权或非周期额度耗尽"), "{}", res.runner_note);
         assert!(billing_cool_empty, "瞬时并发 429 不得联动冷却 billing_source");
 
         // 2) 未授权按次计费主目标（max_paid_calls=0, allow_paid_fallback=false）由 RunBudget 在启动前硬拦截。

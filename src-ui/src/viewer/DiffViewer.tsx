@@ -1,6 +1,6 @@
 // TASK-109：桌面端轻量只读多文件 Diff 视图与行级批注导出（零 Monaco，不从窗口派发）。
 
-import { useMemo, useState, type MouseEvent } from 'react';
+import { useEffect, useMemo, useState, type MouseEvent } from 'react';
 import type { RunViewArtifacts } from '../tauri';
 import { parseUnifiedDiff, type DiffFile, type DiffLine } from './diff-parse';
 import {
@@ -30,10 +30,10 @@ function fileStatusLabel(status: DiffFile['status']): string {
   return '修改';
 }
 
-function mergeStatusLabel(status: string | undefined): string {
+function mergeStatusLabel(status: string | undefined, hasCandidate: boolean): string {
   if (status === 'merged') return '已并入';
   if (status === 'discarded') return '已丢弃';
-  return '待合并';
+  return hasCandidate ? '待合并' : '无候选改动';
 }
 
 async function copyText(text: string): Promise<boolean> {
@@ -43,7 +43,7 @@ async function copyText(text: string): Promise<boolean> {
       return true;
     }
   } catch {
-    // 浏览器安全上下文受限时静默回退
+    // 浏览器安全上下文受限时回退到只读文本框手动复制
   }
   return false;
 }
@@ -55,6 +55,15 @@ export function DiffViewer({ runId, nodeId, artifacts }: Props) {
   const [draftBody, setDraftBody] = useState('');
   const [comments, setComments] = useState<DiffComment[]>([]);
   const [copyFeedback, setCopyFeedback] = useState('');
+  const [manualCopyText, setManualCopyText] = useState('');
+
+  // 当候选提交或 diff 正文刷新变化时清空旧批注与选中行，防止旧行号错绑到新提交号。
+  useEffect(() => {
+    setComments([]);
+    setSelection(null);
+    setDraftBody('');
+    setManualCopyText('');
+  }, [runId, nodeId, artifacts.candidateCommit, artifacts.diff]);
 
   const cli = useMemo(() => worktreeCliCommands(runId, nodeId), [runId, nodeId]);
 
@@ -67,7 +76,13 @@ export function DiffViewer({ runId, nodeId, artifacts }: Props) {
 
   const handleCopy = async (text: string, label: string) => {
     const ok = await copyText(text);
-    flashCopy(ok ? label : '复制失败，请手动选中复制');
+    if (ok) {
+      setManualCopyText('');
+      flashCopy(label);
+    } else {
+      setManualCopyText(text);
+      flashCopy('无法自动写入剪贴板，请在下方文本框手动全选复制');
+    }
   };
 
   const toggleFile = (path: string) => {
@@ -82,22 +97,23 @@ export function DiffViewer({ runId, nodeId, artifacts }: Props) {
     setCollapsed(map);
   };
 
-  const handleSelectLine = (
+  const handleSelectSideLine = (
     event: MouseEvent<HTMLButtonElement>,
-    filePath: string,
+    file: DiffFile,
     line: DiffLine,
+    side: 'old' | 'new',
   ) => {
-    const lineNo = line.newLine ?? line.oldLine;
+    const lineNo = side === 'old' ? line.oldLine : line.newLine;
     if (lineNo === null) return;
-    const side: 'new' | 'old' = line.newLine !== null ? 'new' : 'old';
+    const filePath = side === 'old' && file.oldPath !== '' ? file.oldPath : file.path;
     if (event.shiftKey && selection && selection.filePath === filePath && selection.side === side) {
       const startLine = Math.min(selection.startLine, lineNo);
       const endLine = Math.max(selection.endLine, lineNo);
       setSelection({ filePath, startLine, endLine, side });
       return;
     }
+    // 切换目标行时保留尚未保存的草稿文字，避免误点丢失输入。
     setSelection({ filePath, startLine: lineNo, endLine: lineNo, side });
-    setDraftBody('');
   };
 
   const handleSaveComment = () => {
@@ -134,35 +150,41 @@ export function DiffViewer({ runId, nodeId, artifacts }: Props) {
 
   const worktree = artifacts.worktree ?? '';
   const hasCandidate = Boolean(artifacts.candidateCommit);
+  const canMerge = hasCandidate && artifacts.mergeStatus !== 'merged' && artifacts.mergeStatus !== 'discarded';
+  const canDiscard = worktree !== '' && artifacts.mergeStatus !== 'discarded';
 
   return (
     <div className="diff-viewer">
       {worktree !== '' && (
         <div className="diff-worktree-bar">
           <div className="diff-worktree-info">
-            <span className="diff-worktree-status">{mergeStatusLabel(artifacts.mergeStatus)}</span>
+            <span className="diff-worktree-status">{mergeStatusLabel(artifacts.mergeStatus, hasCandidate)}</span>
             {artifacts.branch && <span className="run-viewer-mono">分支 {artifacts.branch}</span>}
             {artifacts.candidateCommit && (
               <span className="run-viewer-mono">提交 {artifacts.candidateCommit.slice(0, 10)}</span>
             )}
             <span className="run-viewer-mono diff-worktree-path" title={worktree}>{worktree}</span>
           </div>
-          {hasCandidate && artifacts.mergeStatus !== 'merged' && artifacts.mergeStatus !== 'discarded' && (
+          {(canMerge || canDiscard) && (
             <div className="diff-worktree-actions">
-              <button
-                type="button"
-                className="btn small"
-                onClick={() => void handleCopy(cli.merge, '已复制合并命令')}
-              >
-                复制合并命令
-              </button>
-              <button
-                type="button"
-                className="btn small"
-                onClick={() => void handleCopy(cli.discardPreview, '已复制清理命令')}
-              >
-                复制清理命令
-              </button>
+              {canMerge && (
+                <button
+                  type="button"
+                  className="btn small"
+                  onClick={() => void handleCopy(cli.merge, '已复制合并命令')}
+                >
+                  复制合并命令
+                </button>
+              )}
+              {canDiscard && (
+                <button
+                  type="button"
+                  className="btn small"
+                  onClick={() => void handleCopy(cli.discardPreview, '已复制清理命令')}
+                >
+                  复制清理命令
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -171,7 +193,7 @@ export function DiffViewer({ runId, nodeId, artifacts }: Props) {
       {files.length > 0 && (
         <div className="diff-toolbar">
           <span className="diff-toolbar-meta">
-            共 {files.length} 个文件，点击行号写批注（按住 Shift 选行段）
+            共 {files.length} 个文件，点击旧/新行号写批注（按住 Shift 选行段）
           </span>
           <div className="diff-toolbar-actions">
             <button type="button" className="btn small" onClick={() => setAllCollapsed(false)}>
@@ -194,6 +216,26 @@ export function DiffViewer({ runId, nodeId, artifacts }: Props) {
       )}
 
       {copyFeedback !== '' && <div className="diff-copy-feedback">{copyFeedback}</div>}
+
+      {manualCopyText !== '' && (
+        <div className="diff-comment-editor">
+          <div className="diff-comment-editor-head">
+            <span>手动复制内容</span>
+          </div>
+          <textarea
+            className="diff-comment-input run-viewer-mono"
+            rows={4}
+            readOnly
+            value={manualCopyText}
+            onFocus={(event) => event.currentTarget.select()}
+          />
+          <div className="diff-comment-editor-actions">
+            <button type="button" className="btn small" onClick={() => setManualCopyText('')}>
+              收起
+            </button>
+          </div>
+        </div>
+      )}
 
       {selection !== null && (
         <div className="diff-comment-editor">
@@ -286,30 +328,46 @@ export function DiffViewer({ runId, nodeId, artifacts }: Props) {
                           <div className="diff-hunk-header run-viewer-mono">{hunk.header}</div>
                           <div className="diff-hunk-lines">
                             {hunk.lines.map((line, lineIdx) => {
-                              const lineNo = line.newLine ?? line.oldLine;
-                              const lineSide: 'new' | 'old' = line.newLine !== null ? 'new' : 'old';
-                              const selected = selection !== null
-                                && lineNo !== null
+                              const oldPath = file.oldPath !== '' ? file.oldPath : file.path;
+                              const selectedOld = selection !== null
+                                && line.oldLine !== null
+                                && selection.side === 'old'
+                                && selection.filePath === oldPath
+                                && line.oldLine >= selection.startLine
+                                && line.oldLine <= selection.endLine;
+                              const selectedNew = selection !== null
+                                && line.newLine !== null
+                                && selection.side === 'new'
                                 && selection.filePath === file.path
-                                && selection.side === lineSide
-                                && lineNo >= selection.startLine
-                                && lineNo <= selection.endLine;
+                                && line.newLine >= selection.startLine
+                                && line.newLine <= selection.endLine;
+                              const selected = selectedOld || selectedNew;
                               const prefix = line.kind === 'add' ? '+' : line.kind === 'remove' ? '-' : line.kind === 'context' ? ' ' : '';
                               return (
                                 <div
                                   key={`${hunkIdx}-${lineIdx}`}
                                   className={`diff-line diff-line-${line.kind}${selected ? ' selected' : ''}`}
                                 >
-                                  <button
-                                    type="button"
-                                    className="diff-line-no run-viewer-mono"
-                                    disabled={lineNo === null}
-                                    title={lineNo === null ? '' : '点击对该行写批注'}
-                                    onClick={(event) => handleSelectLine(event, file.path, line)}
-                                  >
-                                    <span>{line.oldLine ?? ''}</span>
-                                    <span>{line.newLine ?? ''}</span>
-                                  </button>
+                                  <div className="diff-line-no run-viewer-mono">
+                                    <button
+                                      type="button"
+                                      className="diff-line-no-btn run-viewer-mono"
+                                      disabled={line.oldLine === null}
+                                      title={line.oldLine === null ? '' : '点击对旧行写批注'}
+                                      onClick={(event) => handleSelectSideLine(event, file, line, 'old')}
+                                    >
+                                      {line.oldLine ?? ''}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="diff-line-no-btn run-viewer-mono"
+                                      disabled={line.newLine === null}
+                                      title={line.newLine === null ? '' : '点击对新行写批注'}
+                                      onClick={(event) => handleSelectSideLine(event, file, line, 'new')}
+                                    >
+                                      {line.newLine ?? ''}
+                                    </button>
+                                  </div>
                                   <span className="diff-line-sign run-viewer-mono">{prefix}</span>
                                   <span className="diff-line-code run-viewer-mono">{line.text}</span>
                                 </div>
