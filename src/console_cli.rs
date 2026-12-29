@@ -135,9 +135,10 @@ fn subcommand_usage(sub: &str) -> &'static str {
         ),
         "recover" => concat!(
             "用法：\n",
-            "  aicross recover <run_id> [--rollback]\n\n",
+            "  aicross recover <run_id> [--rollback] [--kill-detached]\n\n",
             "选项：\n",
             "  --rollback             将未完成单写者改动的项目文件恢复到派发前快照\n",
+            "  --kill-detached        二次核验子进程物理身份一致后终止孤立存活子进程\n",
             "  --help, -h             显示此用法\n",
         ),
         "open" => concat!(
@@ -3365,21 +3366,22 @@ pub(crate) fn config_set_at(
 
 // ── TASK-44：recover 子命令 ────────────────────────────────────────
 
-/// aicross recover <run_id> [--rollback]：崩溃后核对。参数错退出 2；读 run、
-/// 落图失败与仍在运行、回滚有失败退出 1；核对完成退出 0。
+/// aicross recover <run_id> [--rollback] [--kill-detached]：崩溃后核对。参数错退出 2；
+/// 读 run、落图失败、仍在运行、存在孤立子进程或回滚有失败退出 1；核对完成退出 0。
 fn run_recover(root: &Path, args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let Some(run_id) = positional(args, 2) else {
         let _ = writeln!(stderr, "缺少 run_id");
         return 2;
     };
     for arg in args.iter().skip(3) {
-        if arg != "--rollback" {
+        if arg != "--rollback" && arg != "--kill-detached" {
             let _ = writeln!(stderr, "不认识的参数：{arg}");
             return 2;
         }
     }
     let rollback = args.iter().any(|arg| arg == "--rollback");
-    return match crate::engine::recover(root, &run_id, rollback) {
+    let kill_detached = args.iter().any(|arg| arg == "--kill-detached");
+    return match crate::engine::recover_with_options(root, &run_id, rollback, kill_detached) {
         Ok(outcome) => {
             let _ = writeln!(stdout, "{}", serde_json::to_string(&outcome.report).unwrap_or_else(|_| "{}".into()));
             let _ = writeln!(stderr, "{}", outcome.message);

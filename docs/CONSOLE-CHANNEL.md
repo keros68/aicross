@@ -229,6 +229,15 @@ worktree 节点给 `worktree` 路径，原样保留；图上没有产物时按�
 只读核对不改项目文件、不改图；读取 run 时若判定引擎进程已退出，会把 run
 状态更新为失败、原因「引擎进程已退出」（与 `aicross status` 相同）。
 
+引擎在派发每个节点前先落盘阶段意图（`preparing` → 越过外部 CLI / ACP 边界前落
+`dispatching` → 通道返回后落 `completed`）并记录子进程物理身份（`child_pid`、
+`child_pgid`、`child_started_at`）。`aicross recover <run_id>` 据此区分：
+`preparing` 标记 `retryable: true`（可安全重派）；`dispatching` 若核验到子进程仍在运行，
+标为 `detached` 并退出 1（禁止直接回滚或重派）；若子进程身份无法确认（缺少启动时间或权限不足），
+标为「待核对（子进程状态无法确认）」并绝不自动终止或重派；已退出则标待核（`retryable: false`），
+防止重复扣费。需要显式终止孤立子进程时传 `aicross recover <run_id> --kill-detached`，
+仅在二次核验子进程物理身份一致时才执行终止。
+
 `aicross recover <run_id> --rollback` 在核对之后恢复项目文件：「执行中断」的
 节点按执行中快照恢复存了内容的文件、删掉新增，没存内容且有变化的文件不动，
 在输出与节点正文里列明（不算失败）；「执行已结束，结果未写回」的节点恢复到

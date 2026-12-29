@@ -4307,7 +4307,7 @@ model = "kimi-for-coding"
     fn task17_pi_status_fixtures_match_live_output_shape() {
         let result = |stdout: &str, code| ProcessResult {
             code: Some(code), stdout: stdout.to_string(), stderr: String::new(), timed_out: false,
-            truncated: false, stdout_truncated: false, timeout: Duration::from_secs(1), idle_timed_out: false, idle_timeout: None,
+            truncated: false, stdout_truncated: false, timeout: Duration::from_secs(1), idle_timed_out: false, idle_timeout: None, drain_timed_out: false,
         };
         assert_eq!(
             pi_login_from_check(Ok(result(include_str!("../fixtures/resources/pi_auth_check_ready.json"), 0))),
@@ -4521,6 +4521,7 @@ model = "kimi-for-coding"
             timeout: Duration::from_secs(1),
             idle_timed_out: false,
             idle_timeout: None,
+            drain_timed_out: false,
         };
         assert_eq!(pi_login_from_check(Ok(result)), ResourceLogin::LoggedOut);
     }
@@ -4616,6 +4617,7 @@ model = "kimi-for-coding"
             timeout: Duration::from_secs(20),
             idle_timed_out: false,
             idle_timeout: None,
+            drain_timed_out: false,
         };
         assert_eq!(process_error_summary(&timeout), "20 秒超时");
     }

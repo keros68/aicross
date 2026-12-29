@@ -221,6 +221,9 @@ pub fn supports(agent: &str, interactive: bool) -> bool {
     }
 }
 
+/// TASK-107：非阻塞 `session/cancel` / `session/close` 发送与清理宽限时间。
+const ACP_CANCEL_SEND_TIMEOUT: Duration = Duration::from_millis(500);
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     agent: &str,
@@ -236,6 +239,41 @@ pub fn run(
     interactive: bool,
     registry_key: &str,
     activity: ProcessActivity,
+) -> Result<AcpOutput, AcpError> {
+    run_with_spawn_hook(
+        agent,
+        provider,
+        model,
+        session_id,
+        prompt,
+        cwd,
+        timeout,
+        thinking,
+        writable,
+        blind,
+        interactive,
+        registry_key,
+        activity,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_spawn_hook(
+    agent: &str,
+    provider: &str,
+    model: &str,
+    session_id: Option<&str>,
+    prompt: &str,
+    cwd: &Path,
+    timeout: Duration,
+    thinking: &str,
+    writable: bool,
+    blind: bool,
+    interactive: bool,
+    registry_key: &str,
+    activity: ProcessActivity,
+    on_spawn: Option<&crate::process::SpawnHook>,
 ) -> Result<AcpOutput, AcpError> {
     if !supports(agent, interactive) {
         return Err(AcpError::new(
@@ -268,6 +306,9 @@ pub fn run(
         *guard = Some(client);
     }
     let client = guard.as_mut().expect("ACP slot initialized");
+    if let Some(hook) = on_spawn {
+        hook.notify(client.process.process_id());
+    }
     client.interactive = (interactive && !blind).then(|| registry_key.to_string());
     let result = client.prompt_with_activity(
         model,
@@ -291,13 +332,17 @@ pub fn run(
         }
         other => other,
     };
-    if result
-        .as_ref()
-        .is_err_and(|e| matches!(e.kind, AcpErrorKind::Process | AcpErrorKind::Timeout))
-    {
-        if let Some(client) = guard.as_mut() {
-            client.close_all_sessions(deadline);
+    if result.as_ref().is_err_and(|e| {
+        matches!(
+            e.kind,
+            AcpErrorKind::Process | AcpErrorKind::Timeout | AcpErrorKind::Cancelled
+        )
+    }) {
+        if let Some(mut client) = guard.take() {
+            client.close_all_sessions_nonblocking(ACP_CANCEL_SEND_TIMEOUT);
+            client.process.terminate();
         }
+        shared.pid.store(0, Ordering::Release);
         drop(guard);
         if let Ok(mut clients) = pool().lock() {
             clients.remove(&key);
@@ -1046,13 +1091,14 @@ impl AcpClient {
         }
     }
 
-    fn close_all_sessions(&mut self, deadline: Instant) {
+    fn close_all_sessions_nonblocking(&mut self, timeout: Duration) {
         if !self.can_close_session {
+            self.sessions.clear();
             return;
         }
         let sessions = self.sessions.keys().cloned().collect::<Vec<_>>();
         for session_id in sessions {
-            let _ = self.request("session/close", json!({"sessionId":session_id}), deadline, None, false, false, "", None);
+            self.close_session_nonblocking(&session_id, timeout);
         }
         self.sessions.clear();
     }
@@ -1078,9 +1124,17 @@ impl AcpClient {
         loop {
             if !cancel_key.is_empty() && crate::dispatch::is_cancelled(cancel_key) {
                 if let Some((session, _, _)) = output.as_mut() {
-                    let _=self.process.send_json_line(&json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}}));
-                    let session = (*session).to_string();
-                    self.close_session(&session);
+                    let session_id = (*session).to_string();
+                    let sent = self.process.send_json_line_nonblocking(
+                        &json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session_id}}),
+                        ACP_CANCEL_SEND_TIMEOUT,
+                    );
+                    if sent {
+                        self.close_session_nonblocking(&session_id, ACP_CANCEL_SEND_TIMEOUT);
+                    } else {
+                        self.sessions.remove(&session_id);
+                        self.process.terminate();
+                    }
                 }
                 return Err(AcpError::new(AcpErrorKind::Cancelled, "派发已取消"));
             }
@@ -1249,10 +1303,17 @@ impl AcpClient {
     }
 
     fn close_session(&mut self, session_id: &str) {
+        self.close_session_nonblocking(session_id, ACP_CANCEL_SEND_TIMEOUT);
+    }
+
+    fn close_session_nonblocking(&mut self, session_id: &str, timeout: Duration) {
         if self.can_close_session {
             let id = self.next_id;
             self.next_id += 1;
-            let _ = self.process.send_json_line(&json!({"jsonrpc":"2.0","id":id,"method":"session/close","params":{"sessionId":session_id}}));
+            let _ = self.process.send_json_line_nonblocking(
+                &json!({"jsonrpc":"2.0","id":id,"method":"session/close","params":{"sessionId":session_id}}),
+                timeout,
+            );
         }
         self.sessions.remove(session_id);
     }
@@ -1739,7 +1800,7 @@ fn close_and_terminate_slot(shared: &ClientSlot, wait_if_busy: bool) {
     match shared.client.try_lock() {
         Ok(mut slot) => {
             if let Some(mut client) = slot.take() {
-                client.close_all_sessions(Instant::now() + Duration::from_millis(100));
+                client.close_all_sessions_nonblocking(Duration::from_millis(100));
                 client.process.terminate();
             }
         }

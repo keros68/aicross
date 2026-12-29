@@ -825,9 +825,128 @@ pub fn parse_output(
         "cc-switch" => parse_cc_switch(result).map_err(ChannelParseError::new),
         _ => Err(ChannelParseError::new("无法解析未知通道输出")),
     }};
-    parsed.map_err(|error| if result.stdout_truncated && error.identity.is_empty() && error.kind == ChannelErrorKind::Output {
-        ChannelParseError::new("输出超过 4 MB，中间被截断")
-    } else { error })
+    parsed
+        .and_then(|output| {
+            check_deterministic_output_quality(&output.text)
+                .map(|()| output)
+                .map_err(|msg| ChannelParseError::with_identity(msg, String::new()))
+        })
+        .map_err(|error| if result.stdout_truncated && error.identity.is_empty() && error.kind == ChannelErrorKind::Output {
+            ChannelParseError::new("输出超过 4 MB，中间被截断")
+        } else { error })
+}
+
+/// TASK-107：确定性输出质量检查。只拦零歧义的无效输出：
+/// 1) 去除空白与零宽格式字符后为空正文；
+/// 2) 整段正文是单个标准 API 错误信封 JSON（如 HTTP 200 返回 `{"error":{"message":"..."}}`）。
+/// 合法短回答（如「无」「通过」）与普通业务 JSON 一律放行。
+pub(crate) fn check_deterministic_output_quality(text: &str) -> Result<(), String> {
+    let stripped: String = text
+        .chars()
+        .filter(|ch| {
+            !ch.is_whitespace()
+                && !matches!(
+                    *ch,
+                    '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'
+                )
+        })
+        .collect();
+    if stripped.is_empty() {
+        return Err("模型返回空正文".into());
+    }
+    let trimmed = text.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(err_msg) = detect_http200_error_envelope(&map) {
+                return Err(format!("上游返回错误信封：{err_msg}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn detect_http200_error_envelope(map: &serde_json::Map<String, Value>) -> Option<String> {
+    const ALLOWED_ENVELOPE_KEYS: &[&str] = &[
+        "error",
+        "type",
+        "code",
+        "status",
+        "statusCode",
+        "status_code",
+        "message",
+        "msg",
+        "detail",
+        "details",
+        "request_id",
+        "requestId",
+        "trace_id",
+        "traceId",
+        "success",
+        "ok",
+    ];
+    if map.is_empty() || map.len() > 8 {
+        return None;
+    }
+    if !map
+        .keys()
+        .all(|k| ALLOWED_ENVELOPE_KEYS.contains(&k.as_str()))
+    {
+        return None;
+    }
+    if let Some(err_val) = map.get("error") {
+        match err_val {
+            Value::Object(inner) => {
+                let msg = inner
+                    .get("message")
+                    .or_else(|| inner.get("msg"))
+                    .or_else(|| inner.get("detail"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let kind = inner
+                    .get("type")
+                    .or_else(|| inner.get("code"))
+                    .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())));
+                if let Some(m) = msg {
+                    return Some(m.chars().take(240).collect());
+                }
+                if let Some(k) = kind {
+                    return Some(k);
+                }
+            }
+            Value::String(s) if !s.trim().is_empty() => {
+                let explicit_err = map.get("type").and_then(Value::as_str) == Some("error")
+                    || map.get("status").and_then(Value::as_str) == Some("error")
+                    || map.get("success").and_then(Value::as_bool) == Some(false)
+                    || map.get("ok").and_then(Value::as_bool) == Some(false)
+                    || map.get("code").and_then(Value::as_i64).is_some_and(|c| c >= 400)
+                    || map.get("statusCode").and_then(Value::as_i64).is_some_and(|c| c >= 400)
+                    || map.get("status_code").and_then(Value::as_i64).is_some_and(|c| c >= 400)
+                    || map.len() <= 2;
+                if explicit_err {
+                    return Some(s.trim().chars().take(240).collect());
+                }
+            }
+            _ => {}
+        }
+    }
+    let failed_flag = map.get("type").and_then(Value::as_str) == Some("error")
+        || map.get("status").and_then(Value::as_str) == Some("error")
+        || map.get("success").and_then(Value::as_bool) == Some(false)
+        || map.get("ok").and_then(Value::as_bool) == Some(false);
+    if failed_flag {
+        if let Some(msg) = map
+            .get("message")
+            .or_else(|| map.get("msg"))
+            .or_else(|| map.get("detail"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(msg.chars().take(240).collect());
+        }
+    }
+    None
 }
 
 pub(crate) fn normalize_agent(agent: &str) -> &str {
@@ -954,6 +1073,19 @@ fn parse_claude(result: &ProcessResult) -> Result<ChannelOutput, String> {
             .unwrap_or("Claude 返回错误")
             .to_string());
     }
+    if value
+        .get("stop_reason")
+        .or_else(|| value.get("stopReason"))
+        .and_then(Value::as_str)
+        .is_some_and(|reason| matches!(reason, "max_tokens" | "length"))
+    {
+        return Err("Claude 输出因达到 token 上限被截断".into());
+    }
+    if let Some(subtype) = value.get("subtype").and_then(Value::as_str) {
+        if subtype.starts_with("error_") {
+            return Err(format!("Claude 执行异常结束：{subtype}"));
+        }
+    }
     let text = value
         .get("result")
         .and_then(Value::as_str)
@@ -1011,6 +1143,7 @@ fn claude_identity(value: &Value) -> String {
 
 fn parse_codex(result: &ProcessResult) -> Result<ChannelOutput, String> {
     let mut output = ChannelOutput::default();
+    let mut turn_error: Option<String> = None;
     for value in json_lines(&result.stdout) {
         match value.get("type").and_then(Value::as_str).unwrap_or("") {
             "thread.started" => {
@@ -1019,6 +1152,21 @@ fn parse_codex(result: &ProcessResult) -> Result<ChannelOutput, String> {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+            }
+            "turn.failed" => {
+                let msg = value
+                    .pointer("/error/message")
+                    .or_else(|| value.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Codex 回合执行失败");
+                turn_error = Some(msg.to_string());
+            }
+            "error" => {
+                if let Some(msg) = value.get("message").and_then(Value::as_str) {
+                    if !msg.trim().is_empty() {
+                        turn_error = Some(msg.to_string());
+                    }
+                }
             }
             "item.completed" => {
                 let item = value.get("item").unwrap_or(&Value::Null);
@@ -1032,6 +1180,15 @@ fn parse_codex(result: &ProcessResult) -> Result<ChannelOutput, String> {
                 }
             }
             "turn.completed" => {
+                if value
+                    .pointer("/incomplete_details/reason")
+                    .or_else(|| value.get("stop_reason"))
+                    .or_else(|| value.get("finish_reason"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| matches!(r, "max_output_tokens" | "max_tokens" | "length"))
+                {
+                    return Err("Codex 输出因达到 token 上限被截断".into());
+                }
                 let usage = value.get("usage").unwrap_or(&Value::Null);
                 output.usage.input = usage
                     .get("input_tokens")
@@ -1048,6 +1205,9 @@ fn parse_codex(result: &ProcessResult) -> Result<ChannelOutput, String> {
             }
             _ => {}
         }
+    }
+    if let Some(err) = turn_error {
+        return Err(err);
     }
     output.text = output.text.trim().to_string();
     if output.text.is_empty() {
@@ -1171,6 +1331,14 @@ fn parse_kimi(result: &ProcessResult) -> Result<ChannelOutput, String> {
             continue;
         }
         if role == Some("assistant") {
+            if value
+                .get("finish_reason")
+                .or_else(|| value.get("stop_reason"))
+                .and_then(Value::as_str)
+                .is_some_and(|r| matches!(r, "length" | "max_tokens"))
+            {
+                return Err("Kimi 输出因达到 token 上限被截断".into());
+            }
             if let Some(text) = value.get("content").and_then(Value::as_str) {
                 if !text.trim().is_empty() {
                     texts.push(text.to_string());
@@ -1482,6 +1650,7 @@ mod tests {
             timeout: Duration::from_secs(10),
             idle_timed_out: false,
             idle_timeout: None,
+            drain_timed_out: false,
         }
     }
 
@@ -2102,5 +2271,54 @@ mod tests {
         .unwrap();
         let tools_pos = with_notice.args.iter().position(|a| a == "--tools").unwrap();
         assert_eq!(with_notice.args[tools_pos + 1], "Read,Grep,Glob");
+    }
+
+    #[test]
+    fn task107_deterministic_output_quality_catches_empty_envelope_and_truncation() {
+        // 零宽/纯空白正文拦截
+        assert!(check_deterministic_output_quality("   \n\t\u{200B}\u{FEFF}").is_err());
+        // 合法短答案绝不误杀
+        assert!(check_deterministic_output_quality("无").is_ok());
+        assert!(check_deterministic_output_quality("通过").is_ok());
+        assert!(check_deterministic_output_quality(r#"{"verdict":"ok","issues":[]}"#).is_ok());
+        // HTTP 200 错误信封拦截
+        let env_err = check_deterministic_output_quality(
+            r#"{"error":{"message":"insufficient quota","type":"insufficient_quota"}}"#,
+        )
+        .unwrap_err();
+        assert!(env_err.contains("错误信封"), "{env_err}");
+        assert!(
+            check_deterministic_output_quality(r#"{"success":false,"message":"upstream bad gateway"}"#)
+                .is_err()
+        );
+        // Claude / Codex / Kimi 截断标记识别
+        let claude_trunc = parse_output(
+            "claude",
+            "",
+            "opus",
+            &result(r#"{"result":"partial","stop_reason":"max_tokens"}"#),
+        )
+        .unwrap_err();
+        assert!(claude_trunc.message.contains("截断"), "{}", claude_trunc.message);
+
+        let codex_trunc = parse_output(
+            "codex",
+            "",
+            "gpt-6.3-astra",
+            &result(
+                "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"half\"}}\n{\"type\":\"turn.completed\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}",
+            ),
+        )
+        .unwrap_err();
+        assert!(codex_trunc.message.contains("截断"), "{}", codex_trunc.message);
+
+        let kimi_trunc = parse_output(
+            "kimi",
+            "",
+            "k2",
+            &result(r#"{"role":"assistant","content":"half","finish_reason":"length"}"#),
+        )
+        .unwrap_err();
+        assert!(kimi_trunc.message.contains("截断"), "{}", kimi_trunc.message);
     }
 }

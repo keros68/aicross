@@ -194,7 +194,7 @@ pub enum RecvLineError {
 
 pub struct InteractiveProcess {
     child: std::process::Child,
-    stdin: std::process::ChildStdin,
+    stdin: Arc<Mutex<std::process::ChildStdin>>,
     stdout: mpsc::Receiver<InteractiveLine>,
     stdout_queued_bytes: Arc<AtomicUsize>,
     stderr: std::sync::Arc<Mutex<Vec<u8>>>,
@@ -211,12 +211,35 @@ impl InteractiveProcess {
         self.stdout_queued_bytes.load(Ordering::Acquire)
     }
     pub fn send_json_line(&mut self, value: &serde_json::Value) -> Result<(), String> {
-        serde_json::to_writer(&mut self.stdin, value)
+        let mut stdin = self
+            .stdin
+            .lock()
+            .map_err(|_| "ACP stdin 锁不可用".to_string())?;
+        serde_json::to_writer(&mut *stdin, value)
             .map_err(|error| format!("序列化 ACP 请求失败：{error}"))?;
-        self.stdin
+        stdin
             .write_all(b"\n")
-            .and_then(|_| self.stdin.flush())
+            .and_then(|_| stdin.flush())
             .map_err(|error| format!("写入 ACP 进程失败：{error}"))
+    }
+
+    /// TASK-107：非阻塞发送 JSON 行（如 `session/cancel`）。在独立线程写入并最多等待
+    /// `timeout`；若对端管道堵塞导致写超时，直接返回 `false`，不卡死取消流程。
+    pub fn send_json_line_nonblocking(&self, value: &serde_json::Value, timeout: Duration) -> bool {
+        let Ok(mut payload) = serde_json::to_vec(value) else {
+            return false;
+        };
+        payload.push(b'\n');
+        let stdin = Arc::clone(&self.stdin);
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let ok = stdin
+                .lock()
+                .ok()
+                .is_some_and(|mut guard| guard.write_all(&payload).and_then(|_| guard.flush()).is_ok());
+            let _ = tx.send(ok);
+        });
+        rx.recv_timeout(timeout).unwrap_or(false)
     }
 
     pub fn recv_line(&self, timeout: Duration) -> Result<String, RecvLineError> {
@@ -367,7 +390,7 @@ pub fn spawn_interactive(
     });
     Ok(InteractiveProcess {
         child,
-        stdin,
+        stdin: Arc::new(Mutex::new(stdin)),
         stdout: receiver,
         stdout_queued_bytes,
         stderr: stderr_bytes,
@@ -395,6 +418,31 @@ fn process_command(program: &Path, args: &[String]) -> Command {
     command
 }
 
+/// TASK-107：主子进程退出后等待 stdout/stderr 管道排空的上限，防止继承句柄的孙进程导致无限挂死。
+pub const POST_EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone)]
+pub struct SpawnHook(Arc<dyn Fn(u32) + Send + Sync>);
+
+impl SpawnHook {
+    pub fn new<F>(f: F) -> Self
+    where
+        F: Fn(u32) + Send + Sync + 'static,
+    {
+        Self(Arc::new(f))
+    }
+
+    pub fn notify(&self, pid: u32) {
+        (self.0)(pid);
+    }
+}
+
+impl std::fmt::Debug for SpawnHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SpawnHook(..)")
+    }
+}
+
 #[derive(Debug)]
 pub struct ProcessResult {
     pub code: Option<i32>,
@@ -406,6 +454,8 @@ pub struct ProcessResult {
     pub timeout: Duration,
     pub idle_timed_out: bool,
     pub idle_timeout: Option<Duration>,
+    /// TASK-107：主进程退出后 stdout/stderr 排空超过上限（通常由继承管道的孙进程持有）。
+    pub drain_timed_out: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -414,6 +464,10 @@ pub struct ProcessOptions {
     pub stdout_skip: Option<fn(&[u8]) -> bool>,
     /// 只给这个子进程加的环境变量。
     pub env: Vec<(String, String)>,
+    /// TASK-107：子进程 spawn 并绑进 Job 后立即回调（用于持久化子进程物理身份）。
+    pub on_spawn: Option<SpawnHook>,
+    /// TASK-107：进程退出后等待管道排空的上限；`None` 默认 `POST_EXIT_DRAIN_TIMEOUT`（2s）。
+    pub drain_timeout: Option<Duration>,
 }
 
 pub fn timeout_message(result: &ProcessResult) -> String {
@@ -512,6 +566,9 @@ pub fn run_process_registered_with_options(
     // 它正在等待的 CLI 子进程随之结束，不留继续扣额度的孤儿。孙进程按继承
     // 规则自动进入同一个 Job。非 Windows 无操作（保持现状，文档已注明）。
     assign_process_to_job(child.id());
+    if let Some(hook) = &options.on_spawn {
+        hook.notify(child.id());
+    }
     if let Some(key) = registry_key {
         if let Ok(mut running) = running_processes().lock() {
             running.insert(key.to_string(), child.id());
@@ -566,8 +623,11 @@ pub fn run_process_registered_with_options(
         }
     };
     remove_registered(registry_key);
-    let (stdout, stdout_truncated) = finish_bounded_reader(stdout_reader);
-    let (stderr, stderr_truncated) = finish_bounded_reader(stderr_reader);
+    let drain_deadline = Instant::now() + options.drain_timeout.unwrap_or(POST_EXIT_DRAIN_TIMEOUT);
+    let (stdout, stdout_truncated, stdout_drain_timed_out) =
+        finish_bounded_reader(stdout_reader, drain_deadline);
+    let (stderr, stderr_truncated, stderr_drain_timed_out) =
+        finish_bounded_reader(stderr_reader, drain_deadline);
     let stdin_error = stdin_writer.and_then(|writer| writer.join().ok().flatten());
     if let Some(error) = stdin_error {
         return Err(format!("写入子进程 stdin 失败：{error}"));
@@ -582,6 +642,7 @@ pub fn run_process_registered_with_options(
         timeout,
         idle_timed_out,
         idle_timeout: options.idle_timeout,
+        drain_timed_out: stdout_drain_timed_out || stderr_drain_timed_out,
     })
 }
 
@@ -637,16 +698,65 @@ pub fn version_with_arg(binary: &Path, version_arg: &str) -> Option<String> {
         })
 }
 
-type Reader = (thread::JoinHandle<()>, mpsc::Receiver<(Vec<u8>, bool)>);
+struct BoundedOutputState {
+    output: Vec<u8>,
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    overflow: bool,
+    line_prefix: Vec<u8>,
+}
 
-fn bounded_reader<R: Read + Send + 'static>(mut reader: R, activity: Option<ProcessActivity>, last_output: Arc<Mutex<Instant>>, skip: Option<fn(&[u8]) -> bool>) -> Reader {
+impl BoundedOutputState {
+    fn new() -> Self {
+        Self {
+            output: Vec::new(),
+            head: Vec::new(),
+            tail: std::collections::VecDeque::new(),
+            overflow: false,
+            line_prefix: Vec::with_capacity(128),
+        }
+    }
+
+    fn snapshot(&self) -> (Vec<u8>, bool) {
+        let mut output = self.output.clone();
+        let mut head = self.head.clone();
+        let mut tail = self.tail.clone();
+        let mut overflow = self.overflow;
+        if !self.line_prefix.is_empty() {
+            append_output(&self.line_prefix, &mut output, &mut head, &mut tail, &mut overflow);
+        }
+        if overflow {
+            if let Some(index) = tail.iter().position(|b| *b == b'\n') {
+                if index + 1 < tail.len() {
+                    for _ in 0..=index {
+                        tail.pop_front();
+                    }
+                }
+            }
+            head.extend(tail);
+            (head, true)
+        } else {
+            (output, false)
+        }
+    }
+}
+
+type Reader = (
+    thread::JoinHandle<()>,
+    mpsc::Receiver<(Vec<u8>, bool)>,
+    Arc<Mutex<BoundedOutputState>>,
+);
+
+fn bounded_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    activity: Option<ProcessActivity>,
+    last_output: Arc<Mutex<Instant>>,
+    skip: Option<fn(&[u8]) -> bool>,
+) -> Reader {
     let (sender, receiver) = mpsc::channel();
+    let state = Arc::new(Mutex::new(BoundedOutputState::new()));
+    let state_for_thread = Arc::clone(&state);
     let handle = thread::spawn(move || {
-        let mut output = Vec::new();
-        let mut head = Vec::new();
-        let mut tail = std::collections::VecDeque::new();
-        let mut overflow = false;
-        let mut line_prefix = Vec::with_capacity(128);
         let mut dropping = false;
         let mut decided_line = false;
         let mut chunk = [0_u8; 8192];
@@ -655,43 +765,45 @@ fn bounded_reader<R: Read + Send + 'static>(mut reader: R, activity: Option<Proc
             if read == 0 { break; }
             if let Ok(mut last) = last_output.lock() { *last = Instant::now(); }
             if let Some(activity) = &activity { activity.mark_output(); }
-            for &byte in &chunk[..read] {
-                if dropping {
-                    if byte == b'\n' { dropping = false; line_prefix.clear(); decided_line = false; }
-                    continue;
-                }
-                if decided_line {
-                    append_output(&[byte], &mut output, &mut head, &mut tail, &mut overflow);
-                    if byte == b'\n' { decided_line = false; }
-                    continue;
-                }
-                line_prefix.push(byte);
-                if byte == b'\n' || line_prefix.len() == 128 {
-                    if skip.is_some_and(|filter| filter(&line_prefix)) {
-                        dropping = byte != b'\n';
-                        line_prefix.clear();
+            if let Ok(mut guard) = state_for_thread.lock() {
+                let BoundedOutputState {
+                    output,
+                    head,
+                    tail,
+                    overflow,
+                    line_prefix,
+                } = &mut *guard;
+                for &byte in &chunk[..read] {
+                    if dropping {
+                        if byte == b'\n' { dropping = false; line_prefix.clear(); decided_line = false; }
                         continue;
                     }
-                    append_output(&line_prefix, &mut output, &mut head, &mut tail, &mut overflow);
-                    line_prefix.clear();
-                    decided_line = byte != b'\n';
+                    if decided_line {
+                        append_output(&[byte], output, head, tail, overflow);
+                        if byte == b'\n' { decided_line = false; }
+                        continue;
+                    }
+                    line_prefix.push(byte);
+                    if byte == b'\n' || line_prefix.len() == 128 {
+                        if skip.is_some_and(|filter| filter(line_prefix)) {
+                            dropping = byte != b'\n';
+                            line_prefix.clear();
+                            continue;
+                        }
+                        append_output(line_prefix, output, head, tail, overflow);
+                        line_prefix.clear();
+                        decided_line = byte != b'\n';
+                    }
                 }
             }
         }
-        if !line_prefix.is_empty() { append_output(&line_prefix, &mut output, &mut head, &mut tail, &mut overflow); }
-        let truncated = overflow;
-        if overflow {
-            if let Some(index) = tail.iter().position(|b| *b == b'\n') {
-                if index + 1 < tail.len() {
-                    for _ in 0..=index { tail.pop_front(); }
-                }
-            }
-            output = head;
-            output.extend(tail);
-        }
-        let _ = sender.send((output, truncated));
+        let final_out = state_for_thread
+            .lock()
+            .map(|guard| guard.snapshot())
+            .unwrap_or_default();
+        let _ = sender.send(final_out);
     });
-    (handle, receiver)
+    (handle, receiver, state)
 }
 
 fn append_output(bytes: &[u8], output: &mut Vec<u8>, head: &mut Vec<u8>, tail: &mut std::collections::VecDeque<u8>, overflow: &mut bool) {
@@ -711,11 +823,222 @@ fn append_output(bytes: &[u8], output: &mut Vec<u8>, head: &mut Vec<u8>, tail: &
     while tail.len() > TAIL { tail.pop_front(); }
 }
 
-fn finish_bounded_reader(reader: Reader) -> (Vec<u8>, bool) {
-    let (handle, receiver) = reader;
-    let output = receiver.recv().unwrap_or_default();
-    let _ = handle.join();
-    output
+fn finish_bounded_reader(reader: Reader, deadline: Instant) -> (Vec<u8>, bool, bool) {
+    let (handle, receiver, state) = reader;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match receiver.recv_timeout(remaining) {
+        Ok((output, truncated)) => {
+            let _ = handle.join();
+            (output, truncated, false)
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let (output, truncated) = state
+                .lock()
+                .map(|guard| guard.snapshot())
+                .unwrap_or_default();
+            // 不阻塞在被孙进程占用的管道读线程上；返回已累积输出并标记 drain_timed_out。
+            drop(handle);
+            (output, truncated, true)
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let (output, truncated) = state
+                .lock()
+                .map(|guard| guard.snapshot())
+                .unwrap_or_default();
+            let _ = handle.join();
+            (output, truncated, false)
+        }
+    }
+}
+
+/// TASK-107：子进程物理存活与身份核查结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildLiveness {
+    /// 进程仍在运行，且启动时间与记录一致。
+    Alive,
+    /// 进程已退出，或 PID 已被不同启动时间的新进程复用。
+    Dead,
+    /// 无法确认进程身份（如缺少记录的启动时间、权限不足或系统接口不可用）；禁止误杀或自动重派。
+    Unknown,
+}
+
+#[cfg(windows)]
+fn windows_process_creation_time(handle: windows::Win32::Foundation::HANDLE) -> Option<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetProcessTimes;
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    let ok = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+    if ok.is_err() {
+        return None;
+    }
+    Some(((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
+}
+
+/// 查询指定 PID 的启动时间标识（Windows 为 FILETIME 十进制串，Linux 为 `/proc/<pid>/stat` starttime，
+/// macOS 为 `ps -o lstart=` 裁剪串）；查不到返回空串。
+pub fn process_started_at_by_pid(pid: u32) -> String {
+    if pid == 0 {
+        return String::new();
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+        else {
+            return String::new();
+        };
+        let started = windows_process_creation_time(handle)
+            .map(|t| t.to_string())
+            .unwrap_or_default();
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return started;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return String::new();
+        };
+        let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+            return String::new();
+        };
+        // stat 字段 3 对应 after_comm 第 0 项，starttime 是字段 22（索引 19）。
+        return after_comm
+            .split_whitespace()
+            .nth(19)
+            .unwrap_or("")
+            .to_string();
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let Ok(out) = Command::new("ps")
+            .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return String::new();
+        };
+        if !out.status.success() {
+            return String::new();
+        }
+        return String::from_utf8_lossy(&out.stdout).trim().to_string();
+    }
+    #[cfg(all(not(windows), not(unix)))]
+    {
+        String::new()
+    }
+}
+
+/// 查询指定 PID 的进程组 ID（Unix 返回 `getpgid`；Windows 无 POSIX pgid，返回 `None`）。
+pub fn process_pgid(pid: u32) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        let pid = unix_pid(pid)?;
+        let pgid = unsafe { libc::getpgid(pid) };
+        (pgid > 0).then_some(pgid as u32)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// TASK-107：按 `(pid, recorded_started_at)` 严格核查子进程是否仍存活且身份一致。
+pub fn verify_child_liveness(pid: u32, recorded_started_at: &str) -> ChildLiveness {
+    if pid == 0 {
+        return ChildLiveness::Dead;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, STILL_ACTIVE};
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+            Ok(h) => h,
+            Err(err) => {
+                if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                    return ChildLiveness::Unknown;
+                }
+                return ChildLiveness::Dead;
+            }
+        };
+        let mut exit_code = 0u32;
+        let exited = unsafe { GetExitCodeProcess(handle, &mut exit_code) }.is_ok()
+            && exit_code != STILL_ACTIVE.0 as u32;
+        let creation = windows_process_creation_time(handle);
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        if exited {
+            return ChildLiveness::Dead;
+        }
+        if recorded_started_at.trim().is_empty() {
+            return ChildLiveness::Unknown;
+        }
+        match creation {
+            Some(c) if c.to_string() == recorded_started_at.trim() => ChildLiveness::Alive,
+            Some(_) => ChildLiveness::Dead,
+            None => ChildLiveness::Unknown,
+        }
+    }
+    #[cfg(unix)]
+    {
+        let Some(up) = unix_pid(pid) else {
+            return ChildLiveness::Dead;
+        };
+        let rc = unsafe { libc::kill(up, 0) };
+        if rc != 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            if errno == Some(libc::ESRCH) {
+                return ChildLiveness::Dead;
+            }
+            if errno == Some(libc::EPERM) {
+                return ChildLiveness::Unknown;
+            }
+        }
+        if recorded_started_at.trim().is_empty() {
+            return ChildLiveness::Unknown;
+        }
+        let current = process_started_at_by_pid(pid);
+        if current.is_empty() {
+            return ChildLiveness::Unknown;
+        }
+        if current == recorded_started_at.trim() {
+            ChildLiveness::Alive
+        } else {
+            ChildLiveness::Dead
+        }
+    }
+    #[cfg(all(not(windows), not(unix)))]
+    {
+        let _ = recorded_started_at;
+        ChildLiveness::Unknown
+    }
+}
+
+/// TASK-107：仅在物理身份二次核验确认为 `Alive` 时终止子进程；身份为 `Unknown` 时拒绝终止。
+pub fn terminate_verified_child(pid: u32, recorded_started_at: &str) -> Result<bool, String> {
+    match verify_child_liveness(pid, recorded_started_at) {
+        ChildLiveness::Alive => {
+            if terminate_process_id(pid) {
+                Ok(true)
+            } else {
+                Err(format!("终止子进程 PID={pid} 失败，请手动检查"))
+            }
+        }
+        ChildLiveness::Dead => Ok(false),
+        ChildLiveness::Unknown => Err(format!(
+            "无法确认子进程 PID={pid} 的身份（缺少启动时间或权限不足），拒绝终止，请人工核对"
+        )),
+    }
 }
 
 pub fn terminate_process_tree(child: &mut std::process::Child) {
@@ -1229,5 +1552,61 @@ mod tests {
     #[test]
     fn version_probe_timeout_leaves_headroom_for_parallel_cold_starts() {
         assert!(VERSION_PROBE_TIMEOUT >= Duration::from_secs(8));
+    }
+
+    #[test]
+    fn task107_post_exit_drain_timeout_unblocks_and_preserves_stdout() {
+        let Some(python) = crate::channels::resolve_binary("python", None).ok() else {
+            return;
+        };
+        let spawned_pid = Arc::new(Mutex::new(None));
+        let hook_pid = Arc::clone(&spawned_pid);
+        let started = Instant::now();
+        let script = "import subprocess, sys; print('before-exit-marker', flush=True); subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(4)'], close_fds=False); sys.exit(0)";
+        let result = run_process_registered_with_options(
+            &python,
+            &["-c".to_string(), script.to_string()],
+            None,
+            Duration::from_secs(10),
+            None,
+            None,
+            None,
+            ProcessOptions {
+                on_spawn: Some(SpawnHook::new(move |pid| {
+                    *hook_pid.lock().unwrap() = Some(pid);
+                })),
+                drain_timeout: Some(Duration::from_millis(250)),
+                ..ProcessOptions::default()
+            },
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(spawned_pid.lock().unwrap().is_some(), "on_spawn 回调未触发");
+        assert!(result.drain_timed_out, "孙进程占用管道应触发 drain_timed_out");
+        assert!(
+            result.stdout.contains("before-exit-marker"),
+            "drain 超时时不应丢失已读 stdout：{}",
+            result.stdout
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "drain 应在 250ms 附近返回而非卡住 4s（实际 {:?}）",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn task107_verify_child_liveness_distinguishes_alive_dead_and_unknown() {
+        let pid = std::process::id();
+        let started = process_started_at_by_pid(pid);
+        if !started.is_empty() {
+            assert_eq!(verify_child_liveness(pid, &started), ChildLiveness::Alive);
+            assert_eq!(verify_child_liveness(pid, "wrong-start-time"), ChildLiveness::Dead);
+        }
+        // 缺少 started_at 时必须判定 Unknown，且 terminate_verified_child 必须拒绝误杀。
+        assert_eq!(verify_child_liveness(pid, ""), ChildLiveness::Unknown);
+        let err = terminate_verified_child(pid, "").unwrap_err();
+        assert!(err.contains("拒绝终止"), "{err}");
+        assert_eq!(verify_child_liveness(0, "123"), ChildLiveness::Dead);
     }
 }

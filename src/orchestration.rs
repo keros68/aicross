@@ -16,7 +16,15 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+use crate::file_lock::FileLock;
 use crate::resources::{detected as detected_resources, ResourceModel};
+use std::time::Duration;
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+const GRAPH_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ── 对话图数据模型（A 节契约） ─────────────────────────────────────────────
 
@@ -43,6 +51,9 @@ pub struct Graph {
     /// TASK-16：`console` 表示图由控制台通道创建或继续。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
+    /// TASK-107：图文件单调修订号，受图级文件锁保护；为 0 时省略序列化，兼容既有夹具。
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub revision: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -929,15 +940,11 @@ pub(crate) fn save_presets_in(root: &Path, file: &PresetFile) -> Result<(), Stri
     write_json_atomic(&presets_path(root), file)
 }
 
-pub(crate) fn save_graph_in(root: &Path, graph: &Graph) -> Result<(), String> {
-    if graph.version != 1 {
-        return Err(format!("图 version 只支持 1，收到 {}", graph.version));
-    }
-    validate_graph_id(&graph.id)?;
-    write_json_atomic(&graphs_dir(root).join(format!("{}.json", graph.id)), graph)
+pub(crate) fn graph_lock_path(root: &Path, id: &str) -> PathBuf {
+    graphs_dir(root).join(format!("{id}.lock"))
 }
 
-pub(crate) fn load_graph_in(root: &Path, id: &str) -> Result<Option<Graph>, String> {
+fn load_graph_unlocked(root: &Path, id: &str) -> Result<Option<Graph>, String> {
     validate_graph_id(id)?;
     let path = graphs_dir(root).join(format!("{id}.json"));
     let contents = match fs::read_to_string(&path) {
@@ -954,6 +961,66 @@ pub(crate) fn load_graph_in(root: &Path, id: &str) -> Result<Option<Graph>, Stri
         ));
     }
     Ok(Some(graph))
+}
+
+fn save_graph_unlocked(root: &Path, graph: &Graph) -> Result<(), String> {
+    if graph.version != 1 {
+        return Err(format!("图 version 只支持 1，收到 {}", graph.version));
+    }
+    validate_graph_id(&graph.id)?;
+    write_json_atomic(&graphs_dir(root).join(format!("{}.json", graph.id)), graph)
+}
+
+pub(crate) fn save_graph_in(root: &Path, graph: &Graph) -> Result<(), String> {
+    validate_graph_id(&graph.id)?;
+    let _lock = FileLock::acquire(&graph_lock_path(root, &graph.id), GRAPH_LOCK_TIMEOUT)?;
+    save_graph_unlocked(root, graph)
+}
+
+/// TASK-107：在图级 `FileLock` 内完成「读最新图 → 合并/更新 → 单调递增 revision → 原子落盘」，
+/// 避免并发进程交错读写丢节点。
+pub(crate) fn update_graph_locked<F>(root: &Path, id: &str, update: F) -> Result<Graph, String>
+where
+    F: FnOnce(Option<Graph>) -> Result<Graph, String>,
+{
+    validate_graph_id(id)?;
+    let _lock = FileLock::acquire(&graph_lock_path(root, id), GRAPH_LOCK_TIMEOUT)?;
+    let current = load_graph_unlocked(root, id)?;
+    let current_revision = current.as_ref().map(|g| g.revision).unwrap_or(0);
+    let mut next = update(current)?;
+    if next.id != id {
+        return Err(format!("图 id 不一致：锁为 {id}，写入为 {}", next.id));
+    }
+    next.revision = current_revision.saturating_add(1);
+    save_graph_unlocked(root, &next)?;
+    Ok(next)
+}
+
+/// TASK-107：带 revision 校验的显式 CAS 落图；磁盘 revision 与预期不符时拒绝覆盖。
+#[allow(dead_code)]
+pub(crate) fn save_graph_with_revision(
+    root: &Path,
+    graph: &mut Graph,
+    expected_revision: u64,
+) -> Result<u64, String> {
+    validate_graph_id(&graph.id)?;
+    let _lock = FileLock::acquire(&graph_lock_path(root, &graph.id), GRAPH_LOCK_TIMEOUT)?;
+    let disk_revision = load_graph_unlocked(root, &graph.id)?
+        .map(|g| g.revision)
+        .unwrap_or(0);
+    if disk_revision != expected_revision {
+        return Err(format!(
+            "图 {} 已被其它进程更新（期望 revision={}，磁盘 revision={}），拒绝覆盖",
+            graph.id, expected_revision, disk_revision
+        ));
+    }
+    graph.revision = disk_revision.saturating_add(1);
+    save_graph_unlocked(root, graph)?;
+    Ok(graph.revision)
+}
+
+pub(crate) fn load_graph_in(root: &Path, id: &str) -> Result<Option<Graph>, String> {
+    load_graph_unlocked(root, id)
 }
 
 // ── 单元测试 ──────────────────────────────────────────────────────────────
@@ -1069,6 +1136,7 @@ mod tests {
             updated_at: "2026-09-13T10:02:00Z".into(),
             project: String::new(),
             source: String::new(),
+            revision: 0,
         }
     }
 
@@ -1650,10 +1718,61 @@ mod tests {
         assert_eq!(shaped, blind);
         // 不可调模式带 counts 也原样。
         let shared = preset_by("builtin-shared");
-        assert_eq!(
-            shaped_preset(&shared, Some(&section(IndexMap::from([("builtin-shared".into(), 3)])))),
-            shared
-        );
+        let shaped = shaped_preset(&shared, Some(&section(IndexMap::from([("builtin-shared".into(), 3)]))));
+        assert_eq!(shaped, shared);
+    }
+
+    #[test]
+    fn task107_concurrent_update_graph_locked_preserves_all_nodes_and_bumps_revision() {
+        let root = temp_root("task107-concurrent-graph");
+        let base = sample_graph();
+        save_graph_in(&root, &base).unwrap();
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let root = root.clone();
+            handles.push(std::thread::spawn(move || {
+                update_graph_locked(&root, "g-1", |disk| {
+                    let mut graph = disk.expect("graph exists");
+                    let id = format!("n-{idx}");
+                    graph.nodes.insert(
+                        id.clone(),
+                        GraphNode {
+                            id,
+                            kind: "turn".into(),
+                            ..GraphNode::default()
+                        },
+                    );
+                    Ok(graph)
+                })
+                .unwrap()
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let final_graph = load_graph_in(&root, "g-1").unwrap().unwrap();
+        assert_eq!(final_graph.revision, 8);
+        for idx in 0..8 {
+            assert!(
+                final_graph.nodes.contains_key(&format!("n-{idx}")),
+                "并发写丢失节点 n-{idx}"
+            );
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn task107_save_graph_with_revision_rejects_stale_writer() {
+        let root = temp_root("task107-cas-revision");
+        let mut g1 = sample_graph();
+        let rev1 = save_graph_with_revision(&root, &mut g1, 0).unwrap();
+        assert_eq!(rev1, 1);
+        let mut stale = sample_graph();
+        let err = save_graph_with_revision(&root, &mut stale, 0).unwrap_err();
+        assert!(err.contains("revision=1"), "{err}");
+        let rev2 = save_graph_with_revision(&root, &mut g1, rev1).unwrap();
+        assert_eq!(rev2, 2);
+        let _ = fs::remove_dir_all(root);
     }
 
 }

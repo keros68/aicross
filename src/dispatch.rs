@@ -242,6 +242,78 @@ pub struct DispatchStageRequest {
     /// TASK-106：跨阶段共享的单次任务硬上限追踪器（仅内存态，不序列化）。
     #[serde(skip)]
     pub(crate) run_budget: Option<Arc<crate::channel_health::RunBudget>>,
+    /// TASK-107：执行意图文件根目录（引擎传自身 root，缺省回退 `dispatch_data_root()`）。
+    #[serde(skip)]
+    pub(crate) intent_root: Option<PathBuf>,
+}
+
+/// TASK-107：单节点执行意图与子进程物理身份持久化记录。
+/// 落盘在 `<root>/runs/<run_id>.intents/<safe_node_id>.json`。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct NodeExecutionIntent {
+    pub run_id: String,
+    pub node_id: String,
+    /// `"preparing"` | `"dispatching"` | `"completed"`
+    pub stage: String,
+    /// `"cli"` | `"acp"` | `""`
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub runner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_pgid: Option<u32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub child_started_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub updated_at: String,
+}
+
+pub(crate) fn node_intent_path(root: &Path, run_id: &str, node_id: &str) -> PathBuf {
+    root.join("runs")
+        .join(format!("{}.intents", safe_name(run_id)))
+        .join(format!("{}.json", safe_name(node_id)))
+}
+
+pub(crate) fn write_node_intent(root: &Path, intent: &NodeExecutionIntent) -> Result<(), String> {
+    let path = node_intent_path(root, &intent.run_id, &intent.node_id);
+    let bytes = serde_json::to_vec_pretty(intent)
+        .map_err(|e| format!("序列化节点执行意图失败：{e}"))?;
+    write_atomic(&path, &bytes)
+}
+
+pub(crate) fn read_node_intent(root: &Path, run_id: &str, node_id: &str) -> Option<NodeExecutionIntent> {
+    let path = node_intent_path(root, run_id, node_id);
+    let data = fs::read(path).ok()?;
+    serde_json::from_slice(&data).ok()
+}
+
+fn persist_node_intent_stage(
+    intent_root: Option<&Path>,
+    run_id: &str,
+    node_id: &str,
+    stage: &str,
+    runner: &str,
+    child_pid: Option<u32>,
+) {
+    let Some(root) = intent_root else {
+        return;
+    };
+    let mut intent = read_node_intent(root, run_id, node_id).unwrap_or_else(|| NodeExecutionIntent {
+        run_id: run_id.to_string(),
+        node_id: node_id.to_string(),
+        ..NodeExecutionIntent::default()
+    });
+    intent.stage = stage.to_string();
+    if !runner.is_empty() {
+        intent.runner = runner.to_string();
+    }
+    if let Some(pid) = child_pid {
+        intent.child_pid = Some(pid);
+        intent.child_pgid = crate::process::process_pgid(pid);
+        intent.child_started_at = crate::process::process_started_at_by_pid(pid);
+    }
+    intent.updated_at = Local::now().to_rfc3339();
+    let _ = write_node_intent(root, &intent);
 }
 
 fn default_stage() -> u32 {
@@ -1037,6 +1109,10 @@ pub(crate) fn dispatch_stage_core(
             let log_dir = log_dir.clone();
             let vendor_registry = Arc::clone(&vendor_registry);
             let run_budget = Arc::clone(&run_budget);
+            let intent_root = request
+                .intent_root
+                .clone()
+                .or_else(|| dispatch_data_root().ok());
             thread::spawn(move || {
                 let activity = ProcessActivity::new();
                 let result = run_one_with_guards(
@@ -1050,6 +1126,7 @@ pub(crate) fn dispatch_stage_core(
                     activity,
                     &vendor_registry,
                     &run_budget,
+                    intent_root.as_deref(),
                 );
                 let _ = tx.send((agents, single_writer, result));
             });
@@ -2612,6 +2689,7 @@ fn run_one_with_activity(
         activity,
         &vendor_registry,
         &run_budget,
+        None,
     )
 }
 
@@ -2627,6 +2705,7 @@ fn run_one_with_guards(
     activity: ProcessActivity,
     vendor_registry: &crate::channel_health::StageVendorRegistry,
     run_budget: &crate::channel_health::RunBudget,
+    intent_root: Option<&Path>,
 ) -> DispatchNodeResult {
     let cancel_key = registry_key(run_id, &node.node_id);
     // 可写节点只在额度用尽时切备选，并在每次切换前回滚该次尝试的改动。
@@ -2657,6 +2736,7 @@ fn run_one_with_guards(
         resource_block(&resource_models, &node.agent, &node.provider, &node.model),
         &activity,
         Some(run_budget),
+        intent_root,
     );
     let main_record = (
         primary.dispatch_file.clone(),
@@ -2777,7 +2857,7 @@ fn run_one_with_guards(
         attempt_index += 1;
         let mut next = run_fallback_attempt(
             run_id, project, run_root, log_dir, settings, accept_criteria, &node, &candidate,
-            &format!("备 {attempt_index}"), &activity, Some(run_budget),
+            &format!("备 {attempt_index}"), &activity, Some(run_budget), intent_root,
         );
         next.fallback_from = previous_route.clone();
         next.fallback_to = next_route.clone();
@@ -2911,7 +2991,7 @@ fn run_fallback(
     activity: &ProcessActivity,
 ) -> DispatchNodeResult {
     let fallback = node.fallback.clone().unwrap_or_default();
-    run_fallback_attempt(run_id, project, run_root, log_dir, settings, "", node, &fallback, "备", activity, None)
+    run_fallback_attempt(run_id, project, run_root, log_dir, settings, "", node, &fallback, "备", activity, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2927,6 +3007,7 @@ fn run_fallback_attempt(
     attempt: &str,
     activity: &ProcessActivity,
     run_budget: Option<&crate::channel_health::RunBudget>,
+    intent_root: Option<&Path>,
 ) -> DispatchNodeResult {
     // 盲节点的隔离目录在第一次尝试时已铺过材料；重跑前清掉，否则 prepare_outbound
     // 会因目录非空而拒绝。
@@ -2964,7 +3045,7 @@ fn run_fallback_attempt(
     retry.fallback = None; // 备选不再套备选，最多重跑一次
     retry.session_id = String::new(); // 换通道不续接旧会话
     // 资源库拦截由调用方在挑备选时做（被拦的备选不进到这里，记跳过原因）。
-    let mut result = run_one_attempt(run_id, project, run_root, log_dir, settings, accept_criteria, retry, attempt, "", None, activity, run_budget);
+    let mut result = run_one_attempt(run_id, project, run_root, log_dir, settings, accept_criteria, retry, attempt, "", None, activity, run_budget, intent_root);
     // R2-1：这个 session 属于备选通道，而节点 target 仍是主目标；写回会让下游
     // 同目标「共享」子节点经 continuationSession 把它续到主通道（-S/-r 一个
     // 主通道不存在的会话）。备选作答 = 另起会话不续聊：结果 session 置空，
@@ -3169,8 +3250,10 @@ fn run_one_attempt(
     blocked: Option<String>,
     activity: &ProcessActivity,
     run_budget: Option<&crate::channel_health::RunBudget>,
+    intent_root: Option<&Path>,
 ) -> DispatchNodeResult {
     activity.reset_attempt();
+    persist_node_intent_stage(intent_root, run_id, &node.node_id, "preparing", "", None);
     let stage = node.stage.max(1);
     let started = Local::now();
     let timer = Instant::now();
@@ -3553,11 +3636,21 @@ fn run_one_attempt(
     }
     if needs_oneshot && uses_acp {
         entered_channel = true;
+        // TASK-107：越过外部 ACP 派发边界前先原子落盘 dispatching 意图。
+        persist_node_intent_stage(intent_root, run_id, &node.node_id, "dispatching", "acp", None);
+        let acp_spawn_hook = intent_root.map(|root| {
+            let root = root.to_path_buf();
+            let rid = run_id.to_string();
+            let nid = node.node_id.clone();
+            crate::process::SpawnHook::new(move |pid| {
+                persist_node_intent_stage(Some(&root), &rid, &nid, "dispatching", "acp", Some(pid));
+            })
+        });
         let sent_acp_outbound = match archive_workdir.as_deref().filter(|_| blind_slot_guard.is_some()) {
             Some(archive_dir) => rewrite_blind_slot_paths(&outbound, archive_dir, &workdir),
             None => outbound.clone(),
         };
-        let attempt = channels::acp::run(
+        let attempt = channels::acp::run_with_spawn_hook(
             &node.agent,
             &node.provider,
             &node.model,
@@ -3571,9 +3664,18 @@ fn run_one_attempt(
             node.interactive,
             &cancel_key,
             activity.clone(),
+            acp_spawn_hook.as_ref(),
         );
         match resolve_acp_attempt(attempt, is_cancelled(&cancel_key)) {
             AcpResolution::Use(output) => {
+                if let Err(quality_err) = channels::check_deterministic_output_quality(&output.channel.text) {
+                    raw_stdout = output.raw_stdout;
+                    raw_stderr = output.raw_stderr;
+                    status = "error".into();
+                    error = quality_err;
+                    runner = "acp".into();
+                    needs_oneshot = false;
+                } else {
                 channel_output = output.channel;
                 raw_stdout = output.raw_stdout;
                 raw_stderr = output.raw_stderr;
@@ -3593,6 +3695,7 @@ fn run_one_attempt(
                     runner_note.push_str(&output.runner_note);
                 }
                 needs_oneshot = false;
+                }
             }
             AcpResolution::Cancelled(reason) => {
                 error = reason;
@@ -3733,6 +3836,16 @@ fn run_one_attempt(
         }) {
             Ok(invocation) => {
                 entered_channel = true;
+                // TASK-107：越过外部 CLI 启动边界前先原子落盘 dispatching 意图，spawn 后立即补写子进程物理身份。
+                persist_node_intent_stage(intent_root, run_id, &node.node_id, "dispatching", "cli", None);
+                let cli_spawn_hook = intent_root.map(|root| {
+                    let root = root.to_path_buf();
+                    let rid = run_id.to_string();
+                    let nid = node.node_id.clone();
+                    crate::process::SpawnHook::new(move |pid| {
+                        persist_node_intent_stage(Some(&root), &rid, &nid, "dispatching", "cli", Some(pid));
+                    })
+                });
                 match crate::process::run_process_registered_with_options(
                 &invocation.program,
                 &invocation.args,
@@ -3741,7 +3854,13 @@ fn run_one_attempt(
                 Some(&workdir),
                 Some(&cancel_key),
                 Some(activity.clone()),
-                ProcessOptions { stdout_skip: invocation.stdout_skip, idle_timeout: channels::streams_output_for_seat(&node.agent, &node.visibility, &node.write).then(|| Duration::from_secs(settings.idle_timeout_secs.clamp(1, 3600))), env: invocation.env.clone() },
+                ProcessOptions {
+                    stdout_skip: invocation.stdout_skip,
+                    idle_timeout: channels::streams_output_for_seat(&node.agent, &node.visibility, &node.write).then(|| Duration::from_secs(settings.idle_timeout_secs.clamp(1, 3600))),
+                    env: invocation.env.clone(),
+                    on_spawn: cli_spawn_hook,
+                    drain_timeout: None,
+                },
             ) {
                 Ok(process) => {
                     raw_stdout = process.stdout.clone();
@@ -3749,6 +3868,9 @@ fn run_one_attempt(
                     exit_code = process.code;
                     truncated = process.truncated;
                     timed_out = process.timed_out;
+                    if process.drain_timed_out {
+                        append_runner_note(&mut runner_note, "子进程退出后管道未在 2 秒内关闭，已截取已读输出");
+                    }
                     if process.timed_out {
                         status = "timeout".into();
                         error = crate::process::timeout_message(&process);
@@ -3784,6 +3906,10 @@ fn run_one_attempt(
             },
             Err(build_error) => error = build_error,
         }
+    }
+
+    if entered_channel {
+        persist_node_intent_stage(intent_root, run_id, &node.node_id, "completed", &runner, None);
     }
 
     let mut quota_resets_at = verify_quota_resets_at;
@@ -5725,6 +5851,7 @@ mod tests {
             accept_criteria: String::new(),
             reviewed_vendor: String::new(),
             run_budget: None,
+            intent_root: None,
         }
     }
 
@@ -7033,7 +7160,7 @@ mod tests {
     fn r1_parse_output_populates_dispatch_cache_read() {
         let process = crate::process::ProcessResult {
             code: Some(0), stdout: "answer".into(), stderr: "[usage] input=2 cache_read=42 output=1".into(),
-            timed_out: false, truncated: false, stdout_truncated: false, timeout: Duration::from_secs(1), idle_timed_out: false, idle_timeout: None,
+            timed_out: false, truncated: false, stdout_truncated: false, timeout: Duration::from_secs(1), idle_timed_out: false, idle_timeout: None, drain_timed_out: false,
         };
         let output = channels::parse_output("cc-switch", "", "", &process).unwrap();
         let result = DispatchNodeResult { cache_read: output.usage.cache_read, ..DispatchNodeResult::default() };
@@ -7651,7 +7778,7 @@ mod tests {
         let failed = crate::process::ProcessResult {
             code: Some(1), stdout: String::new(), stderr: "ls-files failed".into(),
             timed_out: false, truncated: false, stdout_truncated: false, timeout: Duration::from_secs(30),
-            idle_timed_out: false, idle_timeout: None,
+            idle_timed_out: false, idle_timeout: None, drain_timed_out: false,
         };
         assert!(parse_snapshot_git_listing(&failed).is_none());
         assert_eq!(existing_project_files(&root).unwrap(), vec!["ordinary.txt"]);
@@ -7905,6 +8032,7 @@ mod tests {
                 accept_criteria: String::new(),
             reviewed_vendor: String::new(),
             run_budget: None,
+            intent_root: None,
             })
         .unwrap();
         let artifacts = execute_result.results[0]
@@ -7935,6 +8063,7 @@ mod tests {
                 accept_criteria: String::new(),
             reviewed_vendor: String::new(),
             run_budget: None,
+            intent_root: None,
             })
         .unwrap();
         let item = &review_result.results[0];
@@ -7997,6 +8126,7 @@ mod tests {
             accept_criteria: criteria.into(),
             reviewed_vendor: String::new(),
             run_budget: None,
+            intent_root: None,
         })
         .unwrap();
         assert!(!project.join("ACCEPT.md").exists(), "执行节点不应收到 ACCEPT.md");
@@ -8021,6 +8151,7 @@ mod tests {
             accept_criteria: criteria.into(),
             reviewed_vendor: String::new(),
             run_budget: None,
+            intent_root: None,
         })
         .unwrap();
         let item = &review_result.results[0];
@@ -8094,6 +8225,7 @@ mod tests {
                 accept_criteria: String::new(),
             reviewed_vendor: String::new(),
             run_budget: None,
+            intent_root: None,
             })
         .unwrap();
         let artifacts = execute_result.results[0]
@@ -8124,6 +8256,7 @@ mod tests {
                 accept_criteria: String::new(),
             reviewed_vendor: String::new(),
             run_budget: None,
+            intent_root: None,
             })
         .unwrap();
         let item = &review_result.results[0];
@@ -9958,6 +10091,7 @@ mod tests {
                 accept_criteria: String::new(),
             reviewed_vendor: String::new(),
             run_budget: None,
+            intent_root: None,
             })
         .unwrap();
         assert_eq!(result.results.len(), 2);
@@ -10243,6 +10377,7 @@ mod tests {
                 accept_criteria: String::new(),
             reviewed_vendor: String::new(),
             run_budget: None,
+            intent_root: None,
             })
         .unwrap();
         println!("BLIND_RUN={} STATE={}", result.run_id, result.state_file);
@@ -10291,6 +10426,7 @@ mod tests {
                     accept_criteria: String::new(),
             reviewed_vendor: String::new(),
             run_budget: None,
+            intent_root: None,
                 })
             .unwrap();
             let item = &fallback.results[0];
@@ -10335,6 +10471,7 @@ mod tests {
                 accept_criteria: String::new(),
             reviewed_vendor: String::new(),
             run_budget: None,
+            intent_root: None,
             })
         .unwrap();
         let first_item = &first.results[0];
@@ -10376,6 +10513,7 @@ mod tests {
                 accept_criteria: String::new(),
             reviewed_vendor: String::new(),
             run_budget: None,
+            intent_root: None,
             })
         .unwrap();
         let second_item = &second.results[0];
@@ -10435,6 +10573,7 @@ mod tests {
                 accept_criteria: String::new(),
             reviewed_vendor: String::new(),
             run_budget: None,
+            intent_root: None,
             })
         .unwrap();
         let plan_item = &plan_result.results[0];
@@ -10459,6 +10598,7 @@ mod tests {
                 accept_criteria: String::new(),
             reviewed_vendor: String::new(),
             run_budget: None,
+            intent_root: None,
             })
         .unwrap();
         let execute_item = &execute_result.results[0];
@@ -10491,6 +10631,7 @@ mod tests {
                 accept_criteria: String::new(),
             reviewed_vendor: String::new(),
             run_budget: None,
+            intent_root: None,
             })
         .unwrap();
         let accept_item = &accept_result.results[0];
@@ -10559,6 +10700,7 @@ mod tests {
                 accept_criteria: String::new(),
             reviewed_vendor: String::new(),
             run_budget: None,
+            intent_root: None,
             })
         .unwrap();
         assert_eq!(
@@ -10599,6 +10741,7 @@ mod tests {
                 accept_criteria: String::new(),
             reviewed_vendor: String::new(),
             run_budget: None,
+            intent_root: None,
             })
         .unwrap();
         println!("ARENA_RUN={} STATE={}", arena.run_id, arena.state_file);
@@ -10664,6 +10807,7 @@ mod tests {
                 accept_criteria: String::new(),
             reviewed_vendor: String::new(),
             run_budget: None,
+            intent_root: None,
             })
         .unwrap();
         let arb = &arbitration.results[0];
@@ -12493,6 +12637,7 @@ print(json.dumps({'role': 'assistant', 'content': 'DONE'}))\n",
             accept_criteria: String::new(),
             reviewed_vendor: "DeepSeek".into(),
             run_budget: None,
+            intent_root: None,
         };
         let stage_res = dispatch_stage_core(stage_req).unwrap();
         let ok_count = stage_res.results.iter().filter(|r| r.status == "ok").count();

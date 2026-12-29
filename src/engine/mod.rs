@@ -1976,6 +1976,7 @@ fn build_request(
         accept_criteria: String::new(),
         reviewed_vendor,
         run_budget: None,
+        intent_root: None,
     }
 }
 
@@ -4668,36 +4669,31 @@ fn merge_save_graph(
     committed: Option<&Graph>,
     next: &Graph,
 ) -> Result<Graph, String> {
-    let latest: Graph = match orchestration::load_graph_in(root, &next.id) {
-        Ok(Some(latest)) => latest,
-        // 磁盘上没有（TS：store 里没有就以上次提交的图为准；首笔提交即 next）。
-        Ok(None) => committed.cloned().unwrap_or_else(|| next.clone()),
-        Err(error) => return Err(error),
-    };
-    let changed: Vec<String> = next
-        .nodes
-        .keys()
-        .filter(|id| {
-            committed.is_none_or(|prev| prev.nodes.get(*id) != next.nodes.get(*id))
-        })
-        .cloned()
-        .collect();
-    let mut nodes = latest.nodes.clone();
-    for id in &changed {
-        if let Some(node) = next.nodes.get(id) {
-            nodes.insert(id.clone(), node.clone());
+    orchestration::update_graph_locked(root, &next.id, |disk| {
+        let latest = disk.unwrap_or_else(|| committed.cloned().unwrap_or_else(|| next.clone()));
+        let changed: Vec<String> = next
+            .nodes
+            .keys()
+            .filter(|id| {
+                committed.is_none_or(|prev| prev.nodes.get(*id) != next.nodes.get(*id))
+            })
+            .cloned()
+            .collect();
+        let mut nodes = latest.nodes.clone();
+        for id in &changed {
+            if let Some(node) = next.nodes.get(id) {
+                nodes.insert(id.clone(), node.clone());
+            }
         }
-    }
-    let merged = Graph {
-        root: next.root.clone(),
-        nodes,
-        project: next.project.clone(),
-        source: next.source.clone(),
-        updated_at: next.updated_at.clone(),
-        ..latest
-    };
-    orchestration::save_graph_in(root, &merged)?;
-    Ok(merged)
+        Ok(Graph {
+            root: next.root.clone(),
+            nodes,
+            project: next.project.clone(),
+            source: next.source.clone(),
+            updated_at: next.updated_at.clone(),
+            ..latest
+        })
+    })
 }
 
 struct FileSink<'a> {
@@ -4764,6 +4760,7 @@ impl PipelineSink for FileSink<'_> {
         // 记录型 sink 不在这里盖章，请求保持与夹具逐字一致。
         let mut outbound = request.clone();
         outbound.accept_criteria = self.run.accept_criteria.clone();
+        outbound.intent_root = Some(self.root.to_path_buf());
         dispatch::dispatch_stage_core(outbound)
     }
     fn note_in_flight(&mut self, ids: &[String]) {
@@ -5326,21 +5323,31 @@ fn rollback_inflight_snapshot(
 /// pending → 无派发前快照单列。`--rollback` 时单写者节点恢复项目文件，
 /// 全部停在半路的节点标 `failed` 落图，run 摘要刷新（状态保持，原因追加
 /// 「已核对」）。读 run 失败按 Err 返回，由命令行当业务失败处理。
+#[cfg(test)]
 pub(crate) fn recover(root: &Path, run_id: &str, rollback: bool) -> Result<RecoverOutcome, String> {
+    recover_with_options(root, run_id, rollback, false)
+}
+
+pub(crate) fn recover_with_options(
+    root: &Path,
+    run_id: &str,
+    rollback: bool,
+    kill_detached: bool,
+) -> Result<RecoverOutcome, String> {
     let run = read_run(root, run_id)?;
     let running_message = "run 仍在运行，等它结束或先 aicross cancel".to_string();
     if run.status == "running" {
         return Ok(RecoverOutcome {
             exit: 1,
             message: running_message,
-            report: json!({ "run_id": run_id, "status": run.status, "rollback": rollback }),
+            report: json!({ "run_id": run_id, "status": run.status, "rollback": rollback, "kill_detached": kill_detached }),
         });
     }
     if run.status == "done" {
         return Ok(RecoverOutcome {
             exit: 0,
             message: "无需核对".into(),
-            report: json!({ "run_id": run_id, "status": run.status, "rollback": rollback }),
+            report: json!({ "run_id": run_id, "status": run.status, "rollback": rollback, "kill_detached": kill_detached }),
         });
     }
     let graph = load_graph_for_run(root, &run)?;
@@ -5367,6 +5374,7 @@ pub(crate) fn recover(root: &Path, run_id: &str, rollback: bool) -> Result<Recov
     let mut no_snapshot: Vec<String> = Vec::new();
     let mut failures: Vec<Value> = Vec::new();
     let mut markings: Vec<(String, String)> = Vec::new();
+    let mut detached_alive: Vec<String> = Vec::new();
     for node_id in &stuck {
         let node = &graph.nodes[node_id];
         let target = node.target.as_ref();
@@ -5377,6 +5385,89 @@ pub(crate) fn recover(root: &Path, run_id: &str, rollback: bool) -> Result<Recov
             "model": target.map(|t| t.model.clone()).unwrap_or_default(),
             "write": target.map(|t| t.write.clone()).unwrap_or_default(),
         });
+        // TASK-107：核对节点执行意图与子进程物理身份。
+        let intent = crate::dispatch::read_node_intent(root, run_id, node_id);
+        let mut blocked_by_detached = false;
+        if let Some(intent) = &intent {
+            entry["phase"] = Value::String(intent.stage.clone());
+            if !intent.runner.is_empty() {
+                entry["runner"] = Value::String(intent.runner.clone());
+            }
+            if let Some(pid) = intent.child_pid {
+                entry["child_pid"] = json!(pid);
+            }
+            if let Some(pgid) = intent.child_pgid {
+                entry["child_pgid"] = json!(pgid);
+            }
+            if !intent.child_started_at.is_empty() {
+                entry["child_started_at"] = Value::String(intent.child_started_at.clone());
+            }
+            match intent.stage.as_str() {
+                "preparing" => {
+                    entry["retryable"] = json!(true);
+                }
+                "dispatching" => {
+                    entry["retryable"] = json!(false);
+                    if let Some(pid) = intent.child_pid {
+                        match crate::process::verify_child_liveness(pid, &intent.child_started_at) {
+                            crate::process::ChildLiveness::Alive => {
+                                if kill_detached {
+                                    match crate::process::terminate_verified_child(pid, &intent.child_started_at) {
+                                        Ok(killed) => {
+                                            entry["detached_killed"] = json!(killed);
+                                            entry["child_state"] = json!("killed");
+                                        }
+                                        Err(err) => {
+                                            blocked_by_detached = true;
+                                            detached_alive.push(node_id.clone());
+                                            entry["child_state"] = json!("detached");
+                                            entry["status"] = json!("detached");
+                                            entry["error"] = Value::String(err.clone());
+                                            failures.push(json!({ "node_id": node_id, "error": err }));
+                                        }
+                                    }
+                                } else {
+                                    blocked_by_detached = true;
+                                    detached_alive.push(node_id.clone());
+                                    entry["child_state"] = json!("detached");
+                                    entry["status"] = json!("detached");
+                                    entry["hint"] = json!(format!(
+                                        "子进程 PID={pid} 仍在运行，禁止重派或回滚；如需终止请运行 aicross recover {run_id} --kill-detached"
+                                    ));
+                                }
+                            }
+                            crate::process::ChildLiveness::Unknown => {
+                                blocked_by_detached = true;
+                                detached_alive.push(node_id.clone());
+                                entry["child_state"] = json!("unknown");
+                                entry["status"] = json!("待核对（子进程状态无法确认）");
+                                let err = format!(
+                                    "子进程 PID={pid} 身份无法确认（缺少启动时间或权限不足），拒绝自动终止或重派"
+                                );
+                                entry["error"] = Value::String(err.clone());
+                                if kill_detached || rollback {
+                                    failures.push(json!({ "node_id": node_id, "error": err }));
+                                }
+                            }
+                            crate::process::ChildLiveness::Dead => {
+                                entry["child_state"] = json!("exited");
+                            }
+                        }
+                    } else {
+                        entry["child_state"] = json!("not_recorded");
+                    }
+                }
+                "completed" => {
+                    entry["retryable"] = json!(false);
+                    entry["child_state"] = json!("completed");
+                }
+                _ => {}
+            }
+        }
+        if blocked_by_detached {
+            entries.push(entry);
+            continue;
+        }
         let write = target.map(|t| t.write.as_str()).unwrap_or("");
         match write {
             "单写者" => {
@@ -5550,8 +5641,14 @@ pub(crate) fn recover(root: &Path, run_id: &str, rollback: bool) -> Result<Recov
                 }
             }
             _ => {
-                entry["status"] =
-                    json!(if node.reply.is_none() { "未发出" } else { "执行中断" });
+                let status_label = match intent.as_ref().map(|i| i.stage.as_str()) {
+                    Some("preparing") => "未发出（准备阶段中断）",
+                    Some("dispatching") => "待核对（已进入派发边界）",
+                    Some("completed") => "执行已结束，结果未写回",
+                    _ if node.reply.is_none() => "未发出",
+                    _ => "执行中断",
+                };
+                entry["status"] = json!(status_label);
                 if rollback {
                     markings.push((node_id.clone(), "引擎中断".into()));
                 }
@@ -5560,7 +5657,13 @@ pub(crate) fn recover(root: &Path, run_id: &str, rollback: bool) -> Result<Recov
         entries.push(entry);
     }
 
-    let mut message = if stuck.is_empty() {
+    let mut message = if !detached_alive.is_empty() {
+        format!(
+            "发现 {} 个仍在运行或状态不明的孤立子进程节点：{}",
+            detached_alive.len(),
+            detached_alive.join("、")
+        )
+    } else if stuck.is_empty() {
         "没有停在半路的节点".to_string()
     } else {
         format!("发现 {} 个停在半路的节点", stuck.len())
@@ -5570,10 +5673,12 @@ pub(crate) fn recover(root: &Path, run_id: &str, rollback: bool) -> Result<Recov
         "status": run.status,
         "reason": run.reason,
         "rollback": rollback,
+        "kill_detached": kill_detached,
         "nodes": entries,
         "no_snapshot": no_snapshot,
+        "detached": detached_alive,
     });
-    let mut exit = 0;
+    let mut exit = if !detached_alive.is_empty() { 1 } else { 0 };
     let mut updated_graph = None;
     if rollback {
         if !markings.is_empty() {
@@ -6221,6 +6326,129 @@ mod recover_cmd {
         let graph = orchestration::load_graph_in(&f.root, "g1").unwrap().unwrap();
         assert_eq!(node_reply(&graph, &f.exec_node).status, "done");
         assert_eq!(node_reply(&graph, &f.foreign_node).status, "pending");
+        cleanup(&f);
+    }
+
+    #[test]
+    fn task107_recover_classifies_preparing_dispatching_detached_unknown_and_completed() {
+        let f = fixture("task107-intents");
+        write_run_file(&f, "running", u32::MAX);
+
+        // 1) preparing：未越过外部边界，允许安全重试
+        crate::dispatch::write_node_intent(
+            &f.root,
+            &crate::dispatch::NodeExecutionIntent {
+                run_id: f.run_id.clone(),
+                node_id: f.draft_node.clone(),
+                stage: "preparing".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // 2) dispatching + 无 pid（越过边界但进程已死/未记 pid）：待核对，禁止重试
+        crate::dispatch::write_node_intent(
+            &f.root,
+            &crate::dispatch::NodeExecutionIntent {
+                run_id: f.run_id.clone(),
+                node_id: f.ro_node.clone(),
+                stage: "dispatching".into(),
+                runner: "cli".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // 3) completed：执行已结束、结果未写回
+        crate::dispatch::write_node_intent(
+            &f.root,
+            &crate::dispatch::NodeExecutionIntent {
+                run_id: f.run_id.clone(),
+                node_id: f.ns_node.clone(),
+                stage: "completed".into(),
+                runner: "cli".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let outcome = recover_with_options(&f.root, &f.run_id, false, false).unwrap();
+        assert_eq!(outcome.exit, 0, "无存活孤立子进程时返回 0：{}", outcome.message);
+        let nodes = outcome.report["nodes"].as_array().unwrap();
+        let find = |id: &str| nodes.iter().find(|n| n["node_id"] == id).unwrap();
+        assert_eq!(find(&f.draft_node)["phase"], "preparing");
+        assert_eq!(find(&f.draft_node)["retryable"], true);
+        assert_eq!(find(&f.ro_node)["phase"], "dispatching");
+        assert_eq!(find(&f.ro_node)["retryable"], false);
+        assert_eq!(find(&f.ns_node)["phase"], "completed");
+        assert_eq!(find(&f.ns_node)["retryable"], false);
+
+        // 4) dispatching + 缺少 started_at 的活跃 PID：身份 Unknown，--kill-detached 也绝不误杀
+        crate::dispatch::write_node_intent(
+            &f.root,
+            &crate::dispatch::NodeExecutionIntent {
+                run_id: f.run_id.clone(),
+                node_id: f.ro_node.clone(),
+                stage: "dispatching".into(),
+                runner: "cli".into(),
+                child_pid: Some(std::process::id()),
+                child_started_at: String::new(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let unknown_out = recover_with_options(&f.root, &f.run_id, false, true).unwrap();
+        assert_eq!(unknown_out.exit, 1);
+        let ro_entry = unknown_out.report["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["node_id"] == f.ro_node)
+            .unwrap();
+        assert_eq!(ro_entry["child_state"], "unknown");
+        assert!(ro_entry["error"].as_str().unwrap().contains("无法确认"));
+
+        // 5) 真实存活的独立子进程：先标 detached 阻断回滚，再 --kill-detached 精准终止
+        if let Ok(python) = crate::channels::resolve_binary("python", None) {
+            let mut sleeper = std::process::Command::new(python)
+                .args(["-c", "import time; time.sleep(30)"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let pid = sleeper.id();
+            let started_at = crate::process::process_started_at_by_pid(pid);
+            if !started_at.is_empty() {
+                crate::dispatch::write_node_intent(
+                    &f.root,
+                    &crate::dispatch::NodeExecutionIntent {
+                        run_id: f.run_id.clone(),
+                        node_id: f.ro_node.clone(),
+                        stage: "dispatching".into(),
+                        runner: "cli".into(),
+                        child_pid: Some(pid),
+                        child_started_at: started_at,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let blocked = recover_with_options(&f.root, &f.run_id, false, false).unwrap();
+                assert_eq!(blocked.exit, 1);
+                let entry = blocked.report["nodes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|n| n["node_id"] == f.ro_node)
+                    .unwrap();
+                assert_eq!(entry["status"], "detached");
+
+                let killed = recover_with_options(&f.root, &f.run_id, false, true).unwrap();
+                assert_eq!(killed.exit, 0, "kill-detached 应成功终止并解除阻断：{}", killed.message);
+                let _ = sleeper.wait();
+            } else {
+                let _ = sleeper.kill();
+                let _ = sleeper.wait();
+            }
+        }
         cleanup(&f);
     }
 }

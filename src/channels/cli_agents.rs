@@ -457,6 +457,15 @@ fn parse_agy(result: &ProcessResult) -> Result<ChannelOutput, String> {
         .unwrap_or("")
         .trim()
         .to_string();
+    if status == "MAX_TOKENS"
+        || body
+            .get("finish_reason")
+            .or_else(|| body.get("finishReason"))
+            .and_then(Value::as_str)
+            .is_some_and(|r| r.eq_ignore_ascii_case("MAX_TOKENS") || r.eq_ignore_ascii_case("length"))
+    {
+        return Err("回答超过输出上限".into());
+    }
     if status != "SUCCESS" || response.is_empty() {
         let error = body
             .get("error")
@@ -516,6 +525,14 @@ fn parse_result_json(result: &ProcessResult, agent: &str) -> Result<ChannelOutpu
             text
         });
     }
+    if value
+        .get("stop_reason")
+        .or_else(|| value.get("finish_reason"))
+        .and_then(Value::as_str)
+        .is_some_and(|r| matches!(r, "max_tokens" | "length"))
+    {
+        return Err(format!("{agent} 输出因达到 token 上限被截断"));
+    }
     if text.is_empty() {
         return Err(format!("{agent} 未返回正文"));
     }
@@ -567,6 +584,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             idle_timed_out: false,
             idle_timeout: None,
+            drain_timed_out: false,
         }
     }
 
