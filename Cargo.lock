@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "aicross"
-version = "2.1.10"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "chrono",
